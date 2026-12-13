@@ -3,6 +3,7 @@
 #include "formats/language.hpp"
 #include "formats/utf8_bom.hpp"
 #include "platform/user_data.hpp"
+#include "platform/platform_info.hpp"
 
 #include "render/art_pack.hpp"
 
@@ -10,10 +11,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
 namespace d2k::platform {
+
+namespace {
+// A known language code in its canonical form ("ua" -> "uk", "ru-ai" -> "ru"); anything else as written.
+std::string canonicalLanguage(const std::string& v) {
+    const auto id = formats::lang::fromCode(v);
+    return id ? std::string(formats::lang::code(*id)) : v;
+}
+}  // namespace
 
 std::string Settings::path() {
     const std::string p = prefPath();  // platform/user_data.hpp: the same folder in every build
@@ -105,11 +115,18 @@ Settings Settings::load() {
         s.applyPreset(GraphicsPreset::Enhanced);
         s.hdrOutput = true;
         s.firstRunArtPackAsked = false;  // the welcome page once the game data is there
+        s.controlsChosen = false;        // then the controls question
         return s;
     }
+    return read(in);
+}
+
+Settings Settings::read(std::istream& in) {
+    Settings s;
     formats::skipUtf8Bom(in);  // Notepad / PowerShell 5 "UTF-8" (formats/utf8_bom.hpp)
     std::string line;
-    bool sawGraphics = false, legacyHq = false, sawShroud = false, sawLighting = false, sawQuality = false, sawCycleDefault = false, sawLimits = false, sawAttackMove = false, sawTacticalPause = false, sawAnnouncer = false, sawSmoothCamera = false, sawUpgradeReminder = false, sawSmoothDriving = false, sawPlacement = false, sawPlacementRev = false, sawReimagined = false, sawMovement = false, sawStarportRetry = false, sawBuildTopRow = false, sawWildlife = false, sawWildlifeRev = false, sawInfantryRev = false, sawFpsRev = false, sawMinimapRev = false, sawAutoSave = false;
+    bool sawGraphics = false, legacyHq = false, sawShroud = false, sawLighting = false, sawQuality = false, sawCycleDefault = false, sawLimits = false, sawAttackMove = false, sawTacticalPause = false, sawAnnouncer = false, sawSmoothCamera = false, sawUpgradeReminder = false, sawSmoothDriving = false, sawPlacement = false, sawPlacementRev = false, sawReimagined = false, sawMovement = false, sawStarportRetry = false, sawBuildTopRow = false, sawWallRepair = false, sawLastHarvesters = false, sawShowLastEnemies = false, sawWormsEatThumpers = false, sawFreeHarvester = false, sawModernAiRev = false, sawWildlife = false, sawWildlifeRev = false, sawInfantryRev = false, sawFpsRev = false, sawMinimapRev = false, sawAutoSave = false;
+    int legacyWorldScale = 0;  // "stereoWorldScale" (0.0.6-test1), folded into stereoSeparation at the end
     auto toF = [](const std::string& v, float def) {
         try { return std::clamp(std::stof(v), 0.0f, 1.0f); } catch (...) { return def; }
     };
@@ -122,8 +139,19 @@ Settings Settings::load() {
         if (eq == std::string::npos || line[0] == '#') continue;
         const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
         // (Own checks, not in the long chain below: MSVC stops at 128 nested blocks.)
+        if (k == "mpLobbyVersus") { s.mpLobbyVersus = v; continue; }
+        if (k == "mpLobbyCoop") { s.mpLobbyCoop = v; continue; }
+        if (k == "mpLobbyMission") { s.mpLobbyMission = v; continue; }
         if (k == "cursorSize") { s.cursorSize = v == "100" || v == "150" || v == "200" || v == "300" ? v : std::string("auto"); continue; }
         if (k == "shiftAddsGroup") { s.shiftAddsGroup = v != "0"; continue; }
+        if (k == "doubleClickSelect") { s.doubleClickRadius = doubleClickRadiusFrom(v); continue; }
+        if (k == "doubleClickOriginal") { s.doubleClickOriginal = v == "1"; continue; }
+        if (k == "boxSelectHarvesters") { s.boxSelectHarvesters = v != "0"; continue; }
+        if (k == "dragScroll") { s.dragScroll = v == "push" ? DragScroll::Push : v == "off" ? DragScroll::Off : DragScroll::Grab; continue; }
+        if (parseKeySetting(s.keys, k, v)) continue;  // keys.base / key.<action> (platform/keybindings.hpp)
+        if (parsePadSetting(s.pad, k, v)) continue;  // pad.preset / pad.<action> (platform/gamepad_bindings.hpp)
+        if (k == "tvMode") { s.tvMode = v == "on" ? Settings::TvMode::On : v == "off" ? Settings::TvMode::Off : Settings::TvMode::Auto; continue; }
+        if (false) continue;  // keys.base / key.<action> (platform/keybindings.hpp)
         if (k == "autoSave") { const int m = toI(v, 0); s.autoSave = m == 5 || m == 10 || m == 15 ? m : 0; sawAutoSave = true; continue; }
         bool rest = false;
         if (k == "dataDir") s.dataDir = expandPortablePath(v);
@@ -147,6 +175,7 @@ Settings Settings::load() {
         else if (k == "dustHaze") s.dustHaze = v == "on" || v == "1";
         else if (k == "groundDust") s.groundDust = v == "on" || v == "1";
         else if (k == "tiltWithZoom") s.tiltWithZoom = v == "on" || v == "1";
+        else if (k == "zoomLimit") s.zoomLimit = zoomLimitFrom(v);
         else if (k == "aerialHaze") s.aerialHaze = v == "on" || v == "1";
         else if (k == "sandDrift") s.sandDrift = v == "on" || v == "1";
         else if (k == "mapSurroundings") s.mapSurroundings = v == "on" || v == "1";
@@ -165,6 +194,7 @@ Settings Settings::load() {
         else if (k == "hdrOutput") s.hdrOutput = v == "on" || v == "1";
         else if (k == "msaa") { const int m = toI(v, 4); s.msaa = m >= 4 ? 4 : m >= 2 ? 2 : 1; sawQuality = true; }
         else if (k == "resolution3d") s.resolution3d = resolution3dFrom(v);
+        else if (k == "upscale3d") s.upscale3d = v == "sharp" ? Upscale3D::Sharp : Upscale3D::Smooth;
         else if (k == "aniso") { const int a = toI(v, 1); s.aniso = a >= 16 ? 16 : a >= 4 ? 4 : 1; }
         else if (k == "vsync") s.vsync = vsyncFrom(v);
         else if (k == "gpuDriver") s.gpuDriver = v == "vulkan" || v == "direct3d12" || v == "direct3d11" ? v : std::string("auto");
@@ -193,12 +223,17 @@ Settings Settings::load() {
         else if (k == "stormLightning") s.stormLightning = v == "on" || v == "1";
         else if (k == "shroud") { s.shroud = v == "classic" ? Shroud::Classic : Shroud::Soft; sawShroud = true; }
         else if (k == "panelTransparency") s.panelTransparency = panelTransparencyFrom(v);
-        else if (k == "healthBars") s.healthBars = v == "always" ? HealthBars::Always : v == "damaged-all" ? HealthBars::DamagedAll : v == "damaged" ? HealthBars::Damaged : HealthBars::Selected;
+        else if (k == "healthBars") s.healthBars = v == "hover" ? HealthBars::Hover : v == "always" ? HealthBars::Always : v == "damaged-all" ? HealthBars::DamagedAll : v == "damaged" ? HealthBars::Damaged : HealthBars::Selected;
         else if (k == "groupNumbers") s.groupNumbers = groupNumbersFrom(v);
         else if (k == "infantryScale") s.infantryScale = infantryScaleFrom(v);
         else if (k == "infantryRev") sawInfantryRev = true;
         else if (k == "fullscreen") s.fullscreen = v == "1";
         else if (k == "fullscreenScale") s.fullscreenScale = fullscreenScaleFrom(toI(v, 100));
+        else if (k == "stereo3d" || k == "stereo") s.stereo = stereoFrom(v);  // ("stereo": the PR's preview builds)
+        else if (k == "stereoSeparation") s.stereoSeparation = std::clamp(toI(v, 50), kMinStereoSeparation, kMaxStereoSeparation);
+        else if (k == "stereoWorldScale") legacyWorldScale = toI(v, 100);  // (0.0.6-test1; folded in below)
+        else if (k == "stereoConvergence") s.stereoConvergence = std::clamp(toI(v, 100), kMinStereoConvergence, kMaxStereoConvergence);
+        else if (k == "stereoSwap") s.stereoSwap = v == "on" || v == "1";
         else if (k == "musicVolume") s.musicVolume = toF(v, s.musicVolume);
         else rest = true;
         if (rest) {  // (the chain in two: MSVC C1061 "blocks nested too deeply" past ~128 else-ifs)
@@ -206,18 +241,32 @@ Settings Settings::load() {
             else if (k == "soundVolume") s.soundVolume = toF(v, s.soundVolume);
             else if (k == "gameSpeed") { s.gameSpeed = std::clamp(toI(v, 75), kMinGameSpeed, kMaxGameSpeed); s.speedFromFile = true; }
             else if (k == "scrollRate") s.scrollRate = std::clamp(toI(v, 20), kMinScrollRate, kMaxScrollRate);
+            else if (k == "controlsChosen") s.controlsChosen = v != "0";
             else if (k == "controls") s.controls = v == "modern" ? Controls::Modern : Controls::Original;
             else if (k == "smoothMotion") s.smoothMotion = v != "0";
             else if (k == "perfOverlay") s.perfOverlay = v == "1";
             else if (k == "deviceProfile") s.deviceProfile = v;
             else if (k == "renderResolution") s.renderResolution = renderResolutionFrom(v);
             else if (k == "productionQueue") s.productionQueue = v == "original" ? ProductionQueue::Original : ProductionQueue::Extended;
+            else if (k == "unitReadySpeech") s.unitReadySpeech = v == "order" ? UnitReadySpeech::OrderComplete : UnitReadySpeech::EveryUnit;
             else if (k == "cheats") s.cheats = v != "0";
             else if (k == "rallyPoints") s.rallyPoints = v != "0";
+            else if (k == "infantryTurns") s.infantryTurns = v == "moving";
             else if (k == "unitMovement") { s.modernMovement = v == "modern"; sawMovement = true; }
             else if (k == "starportRetry") { s.starportRetry = v != "0"; sawStarportRetry = true; }
             else if (k == "buildTopRow") { s.buildTopRow = v != "0"; sawBuildTopRow = true; }
+            else if (k == "wallRepair") { s.wallRepair = v != "0"; sawWallRepair = true; }
+            else if (k == "ignoreLastHarvesters") { s.ignoreLastHarvesters = v != "0"; sawLastHarvesters = true; }
+            else if (k == "showLastEnemies") { s.showLastEnemies = v != "0"; sawShowLastEnemies = true; }
+            else if (k == "showPartnerAwareness") s.showPartnerAwareness = v != "0";
+            else if (k == "mouseConfine") s.mouseConfine = v == "1" || v == "on";
+            else if (k == "wormsEatThumpers") { s.wormsEatThumpers = v != "0"; sawWormsEatThumpers = true; }
+            else if (k == "freeHarvester") { s.freeHarvester = v != "0"; sawFreeHarvester = true; }
+            else if (k == "coopEnemyStrength") s.coopEnemyStrength = std::clamp(std::atoi(v.c_str()), 0, 2);
             else if (k == "modernAi") s.modernAi = v != "0";
+            else if (k == "modernAiRev") sawModernAiRev = true;
+            else if (k == "starportOrderLimit") { const int n = toI(v, 6); s.starportOrderLimit = n == 10 || n == 15 || n == 20 || n == 0 ? n : 6; }
+            else if (k == "cdRules") s.cdRules = v == "1.00" ? Settings::CdRules::Installed : v == "1.06" ? Settings::CdRules::V106 : Settings::CdRules::Auto;
             else if (k == "scrollDevice") s.scrollDevice = scrollDeviceFrom(v);
             else if (k == "rightDragKeepsSelection") s.rightDragKeepsSelection = v != "0";
             else if (k == "attackMove") { s.attackMove = v != "0"; sawAttackMove = true; }
@@ -237,10 +286,16 @@ Settings Settings::load() {
             else if (k == "introOnStartup") s.introOnStartup = v != "0";
             else if (k == "introSeen") s.introSeen = v != "0";
             else if (k == "ps1Image") s.ps1Image = expandPortablePath(v);
-            else if (k == "language") s.language = v.empty() ? "en" : v;
-            else if (k == "languageText") s.languageText = v;
-            else if (k == "languageVoices") s.languageVoices = v;
-            else if (k == "languageMovies") s.languageMovies = v;
+            // Language codes in their canonical form: "ua" -> "uk", "ru-ai" (Русский (AI) before 0.0.6) -> "ru".
+            else if (k == "language") {
+                s.language = v.empty() ? "en" : canonicalLanguage(v);
+                if (s.language != "en") s.languageChosen = true;  // a saved pick from before "languageChosen"
+            }
+            else if (k == "languageChosen") s.languageChosen = s.languageChosen || v != "0";
+            else if (k == "ruRepackDismissed") s.ruRepackDismissed = v;
+            else if (k == "languageText") s.languageText = canonicalLanguage(v);
+            else if (k == "languageVoices") s.languageVoices = canonicalLanguage(v);
+            else if (k == "languageMovies") s.languageMovies = canonicalLanguage(v);
             else if (k == "translationDir") s.translationDir = expandPortablePath(v);
             else if (k == "aiVoicesDir") s.aiVoicesDir = expandPortablePath(v);
             else if (k == "russianText") s.russianText = formats::lang::ruTextFromCode(v) ? v : std::string("fixes");
@@ -252,7 +307,7 @@ Settings Settings::load() {
             else if (k == "quickBuildPins") s.quickBuildPins = v;
             else if (k == "quickBuildCounts") s.quickBuildCounts = v;
             else if (k == "skirmishMap") s.skirmishMap = v;
-            else if (k == "skirmishHouse") s.skirmishHouse = std::clamp(toI(v, 0), 0, 2);
+            else if (k == "skirmishHouse") s.skirmishHouse = std::clamp(toI(v, 0), 0, 3);  // (3: the Emperor, not original)
             else if (k == "skirmishAi") s.skirmishAi = std::clamp(toI(v, 1), 1, 7);
             else if (k == "skirmishTech") s.skirmishTech = std::clamp(toI(v, 7), 1, 9);
             else if (k == "skirmishCredits") s.skirmishCredits = std::clamp(toI(v, 5000), 0, 100000);
@@ -262,6 +317,18 @@ Settings Settings::load() {
             else if (k == "skirmishColour") s.skirmishColour = std::clamp(toI(v, 0), 0, 7);
             else if (k == "customColour") s.customColour = std::clamp(toI(v, 0), 0, 0xFFFFFF);
             else if (k == "skirmishCrates") s.skirmishCrates = v == "1";
+            else if (k == "skirmishTeam") s.skirmishTeam = std::clamp(toI(v, 0), 0, 4);
+            else if (k == "skirmishAiSlots") {
+                std::size_t i = 0, at = 0;
+                while (i < s.skirmishAiSlots.size() && at <= v.size()) {
+                    const std::size_t end = std::min(v.find(';', at), v.size());
+                    int h = -1, c = -1, t = 0, d = -1;
+                    if (std::sscanf(v.substr(at, end - at).c_str(), "%d,%d,%d,%d", &h, &c, &t, &d) == 4)
+                        s.skirmishAiSlots[i] = {std::clamp(h, -1, 3), std::clamp(c, -1, 7), std::clamp(t, 0, 4), std::clamp(d, -1, 2)};
+                    ++i;
+                    at = end + 1;
+                }
+            }
             else if (k == "playerName") s.playerName = v;
             else if (k == "mpLastIp") s.mpLastIp = v;
             else if (k == "mpPort") s.mpPort = std::clamp(toI(v, 47100), 1024, 65535);
@@ -332,6 +399,14 @@ Settings Settings::load() {
     if (s.graphicsPreset == GraphicsPreset::Enhanced || isThreeDPreset(s.graphicsPreset)) {
         if (!sawStarportRetry) s.starportRetry = true;
         if (!sawBuildTopRow) s.buildTopRow = true;
+        if (!sawWallRepair) s.wallRepair = true;  // ("Wall repair", 2026-12-08)
+        if (!sawLastHarvesters) s.ignoreLastHarvesters = true;  // ("Last enemy units", 2026-12-09)
+        // ("Show last enemies", 2026-12-09): off by default since 2026-12-11 (owner: optional, it can give a mission away)
+        if (!sawWormsEatThumpers) s.wormsEatThumpers = true;  // ("Worms eat thumpers", 2026-12-09)
+        if (!sawFreeHarvester) s.freeHarvester = true;  // ("Free harvester when none left", 2026-12-10)
+        // "AI: Modern" became these presets' default 2026-12-09; the key was always written ("modernAi=0" untouched),
+        // so a file from before the "modernAiRev" marker moves to Modern once (a choice saved with the marker stays).
+        if (!sawModernAiRev) s.modernAi = true;
     }
     if (!sawReimagined && s.graphicsPreset == GraphicsPreset::ThreeD && s.deviceProfile != "lite") s.reimagined = true;
     // Building placement: Drop-in was the Enhanced / 3D presets' default 2026-11-15, Assemble since 2026-11-16
@@ -358,6 +433,14 @@ Settings Settings::load() {
             s.terrain3d = now.terrain3d;
         }
     }
+    // 0.0.6-test1's World scale divided the eyes' distance: folded into Eye separation (newSeparation = separation * 100 /
+    // worldScale, rodion-dolin GitHub #75); the key is not written any more.
+    if (legacyWorldScale > 0) s.stereoSeparation = stereoSeparationFromWorldScale(s.stereoSeparation, legacyWorldScale);
+    // "lite" devices: the Enhanced / 3D presets draw the upscaled 2D terrain since 2026-12-09 (presetTerrain2d); a
+    // file saved before with the preset's baked terrain moves with the preset (a Custom choice stays).
+    if (s.deviceProfile == "lite" && (s.graphicsPreset == GraphicsPreset::Enhanced || isThreeDPreset(s.graphicsPreset)) &&
+        s.terrain2dBaked())
+        s.terrain2d = s.presetTerrain2d();
     return s;
 }
 
@@ -385,7 +468,7 @@ bool Settings::matchesPreset(GraphicsPreset p) const {
                         healthBars == HealthBars::Selected && panelTransparency == PanelTransparency::Off &&
                         classicView == ClassicView::Hold && timeOfDay == TimeOfDay::Cycle && lighting == Lighting::Modern &&
                         vehicleAnimation == VehicleAnimation::Modern;
-    if (p == GraphicsPreset::Enhanced) return common && graphics == Graphics::Enhanced && terrain2d == Terrain2D::Faithful;
+    if (p == GraphicsPreset::Enhanced) return common && graphics == Graphics::Enhanced && terrain2d == presetTerrain2d();
     const bool common3d = common && graphics == Graphics::ThreeD && shadows3d && models3d == Models3D::New;
     // 3D (Reimagined): Faithful terrain + the Reimagined look (the "lite" iPads: without it, as applyPreset).
     if (p == GraphicsPreset::ThreeD) return common3d && terrain3d == Terrain3D::Faithful && reimagined == (deviceProfile != "lite");
@@ -417,7 +500,13 @@ void Settings::applyPreset(GraphicsPreset p) {
         reimagined = false;
         tiltWithZoom = false;  // (3D only)
         starportRetry = buildTopRow = false;  // the original rules (blocked deliveries give up; row 0 stays empty)
+        wallRepair = false;  // the original never repairs walls
+        ignoreLastHarvesters = false;  // the original: any ground unit keeps a side in the game
+        showLastEnemies = false;  // nor points at the last enemies
+        wormsEatThumpers = false;  // the original worm only sits at a thumper
+        freeHarvester = false;  // the original: only a new refinery's free harvester (and mission scripts)
         modernAi = false;  // the original computer player
+        starportOrderLimit = 6;  // the original's 6 units per starport order (no preset raises it: balance)
         modernMovement = false;  // the original tile-by-tile movement (a per-game rule, new games)
     } else if (p == GraphicsPreset::Enhanced || isThreeDPreset(p)) {
         graphics = isThreeDPreset(p) ? Graphics::ThreeD : Graphics::Enhanced;
@@ -427,7 +516,7 @@ void Settings::applyPreset(GraphicsPreset p) {
             const std::string r = installedRedesign();
             artPack = r.empty() ? "original" : r;
         }
-        terrain2d = Terrain2D::Faithful;  // also the 3D mode's fallback without SDL_gpu
+        terrain2d = presetTerrain2d();  // also the 3D mode's fallback without SDL_gpu
         effects = Effects::Modern;
         shroud = Shroud::Soft;
         shroudLook = ShroudLook::Sandstorm;  // the drifting dust haze over the unexplored ground (render/shroud_haze.hpp)
@@ -449,9 +538,18 @@ void Settings::applyPreset(GraphicsPreset p) {
         vehicleAnimation = VehicleAnimation::Modern;
         applyQuality(Quality::High);
         starportRetry = buildTopRow = true;  // not original (PR #44; issue #28)
+        wallRepair = true;  // not original (Wolfblade / TAK02, Discord)
+        ignoreLastHarvesters = true;  // not original: a hidden last harvester does not hold a mission open (owner)
+        showLastEnemies = false;  // optional (owner 2026-12-11): the last enemy units pulse on the minimap
+        wormsEatThumpers = true;  // not original: a worm that reaches a deployed thumper eats it (X3M, Discord)
+        freeHarvester = true;  // not original: a side with a refinery and no harvester gets one (Module and TAK02)
+        modernAi = true;  // not original: massed attack waves (game/ai_modern.cpp; owner 2026-12-09)
         modernMovement = true;  // Unit movement: Modern for new games (game/modern_move.cpp; owner 2026-11-16)
         reimagined = false;
         tiltWithZoom = isThreeDPreset(p);  // Emperor-style camera in the 3D presets (owner 2026-12-03)
+        // Zoom-out limit (Nixon / Polf-h7t; TAK02: an option): 3D Classic - the original look in 3D - stops at a view a
+        // little wider than the 1998 battlefield; Enhanced / 3D keep the free zoom.
+        zoomLimit = p == GraphicsPreset::ThreeDClassic ? ZoomLimit::Wider : ZoomLimit::Free;
         if (p == GraphicsPreset::ThreeD) {
             terrain3d = Terrain3D::Faithful;
             shadows3d = true;
@@ -504,7 +602,7 @@ std::string Settings::previewCacheDir() {
 
 bool Settings::fullPixelDensity() const {
     if (renderResolution != RenderResolution::Auto) return renderResolution == RenderResolution::Full;
-    return !(kTouchPlatform && deviceTier() == DeviceTier::Low);
+    return !(kDevicePlatform && deviceTier() == DeviceTier::Low);
 }
 
 void Settings::applyLiteProfile() {
@@ -557,6 +655,7 @@ void Settings::write(std::ostream& out) const {
         << "dustHaze=" << (dustHaze ? "on" : "off") << "\n"
         << "groundDust=" << (groundDust ? "on" : "off") << "\n"
         << "tiltWithZoom=" << (tiltWithZoom ? "on" : "off") << "\n"
+        << "zoomLimit=" << zoomLimitName(zoomLimit) << "\n"
         << "aerialHaze=" << (aerialHaze ? "on" : "off") << "\n"
         << "sandDrift=" << (sandDrift ? "on" : "off") << "\n"
         << "mapSurroundings=" << (mapSurroundings ? "on" : "off") << "\n"
@@ -576,6 +675,7 @@ void Settings::write(std::ostream& out) const {
         << "msaa=" << msaa << "\n"
         << "aniso=" << aniso << "\n"
         << "resolution3d=" << (resolution3d > 0 ? std::to_string(resolution3d) : std::string("auto")) << "\n"
+        << "upscale3d=" << (upscale3d == Upscale3D::Sharp ? "sharp" : "smooth") << "\n"
         << "vsync=" << vsyncName(vsync) << "\n"
         << "gpuDriver=" << gpuDriver << "\n"
         << "fullscreenStyle=" << fullscreenStyle << "\n"
@@ -609,23 +709,41 @@ void Settings::write(std::ostream& out) const {
         << "panelTransparency=" << panelTransparencyName(panelTransparency) << "\n"
         << "fullscreen=" << (fullscreen ? 1 : 0) << "\n"
         << "fullscreenScale=" << fullscreenScale << "\n"
+        << "stereo3d=" << stereoName(stereo) << "\n"
+        << "stereoSeparation=" << stereoSeparation << "\n"
+        << "stereoConvergence=" << stereoConvergence << "\n"
+        << "stereoSwap=" << (stereoSwap ? "on" : "off") << "\n"
         << "musicVolume=" << musicVolume << "\n"
         << "musicShuffle=" << (musicShuffle ? 1 : 0) << "\n"
         << "soundVolume=" << soundVolume << "\n"
         << "gameSpeed=" << gameSpeed << "\n"
         << "scrollRate=" << scrollRate << "\n"
         << "controls=" << (controls == Controls::Modern ? "modern" : "original") << "\n"
+        << "controlsChosen=" << (controlsChosen ? 1 : 0) << "\n"
         << "smoothMotion=" << (smoothMotion ? 1 : 0) << "\n"
         << "perfOverlay=" << (perfOverlay ? 1 : 0) << "\n"
         << "deviceProfile=" << deviceProfile << "\n"
         << "renderResolution=" << renderResolutionName(renderResolution) << "\n"
         << "productionQueue=" << (extendedQueue() ? "extended" : "original") << "\n"
+        << "unitReadySpeech=" << (unitReadySpeech == UnitReadySpeech::OrderComplete ? "order" : "every") << "\n"
         << "cheats=" << (cheats ? 1 : 0) << "\n"
         << "rallyPoints=" << (rallyPoints ? 1 : 0) << "\n"
+        << "infantryTurns=" << (infantryTurns ? "moving" : "original") << "\n"
         << "unitMovement=" << (modernMovement ? "modern" : "original") << "\n"
         << "starportRetry=" << (starportRetry ? 1 : 0) << "\n"
         << "buildTopRow=" << (buildTopRow ? 1 : 0) << "\n"
+        << "wallRepair=" << (wallRepair ? 1 : 0) << "\n"
+        << "ignoreLastHarvesters=" << (ignoreLastHarvesters ? 1 : 0) << "\n"
+        << "showLastEnemies=" << (showLastEnemies ? 1 : 0) << "\n"
+        << "showPartnerAwareness=" << (showPartnerAwareness ? 1 : 0) << "\n"
+        << "mouseConfine=" << (mouseConfine ? 1 : 0) << "\n"
+        << "wormsEatThumpers=" << (wormsEatThumpers ? 1 : 0) << "\n"
+        << "freeHarvester=" << (freeHarvester ? 1 : 0) << "\n"
+        << "coopEnemyStrength=" << std::clamp(coopEnemyStrength, 0, 2) << "\n"
         << "modernAi=" << (modernAi ? 1 : 0) << "\n"
+        << "modernAiRev=1\n"
+        << "starportOrderLimit=" << starportOrderLimit << "\n"
+        << "cdRules=" << (cdRules == CdRules::Installed ? "1.00" : cdRules == CdRules::V106 ? "1.06" : "auto") << "\n"
         << "attackMove=" << (attackMove ? 1 : 0) << "\n"
         << "scrollDevice=" << scrollDeviceName(scrollDevice) << "\n"
         << "rightDragKeepsSelection=" << (rightDragKeepsSelection ? 1 : 0) << "\n"
@@ -638,6 +756,10 @@ void Settings::write(std::ostream& out) const {
         << "upgradeReminder=" << (upgradeReminder ? 1 : 0) << "\n"
         << "cursorSize=" << cursorSize << "\n"
         << "shiftAddsGroup=" << (shiftAddsGroup ? 1 : 0) << "\n"
+        << "doubleClickSelect=" << (doubleClickRadius > 0 ? std::to_string(doubleClickRadius) : std::string("screen")) << "\n"
+        << "doubleClickOriginal=" << (doubleClickOriginal ? 1 : 0) << "\n"
+        << "boxSelectHarvesters=" << (boxSelectHarvesters ? 1 : 0) << "\n"
+        << "dragScroll=" << (dragScroll == DragScroll::Push ? "push" : dragScroll == DragScroll::Off ? "off" : "grab") << "\n"
         << "autoSave=" << autoSave << "\n"
         << "smoothDriving=" << (smoothDriving ? 1 : 0) << "\n"
         << "buildingPlacement=" << buildingPlacementName(buildingPlacement) << "\n"
@@ -652,6 +774,8 @@ void Settings::write(std::ostream& out) const {
         << "languageText=" << languageText << "\n"
         << "languageVoices=" << languageVoices << "\n"
         << "languageMovies=" << languageMovies << "\n"
+        << "languageChosen=" << (languageChosen ? 1 : 0) << "\n"
+        << "ruRepackDismissed=" << ruRepackDismissed << "\n"
         << "translationDir=" << contractPortablePath(translationDir) << "\n"
         << "aiVoicesDir=" << contractPortablePath(aiVoicesDir) << "\n"
         << "russianText=" << russianText << "\n"
@@ -672,14 +796,34 @@ void Settings::write(std::ostream& out) const {
         << "skirmishColour=" << skirmishColour << "\n"
         << "customColour=" << customColour << "\n"
         << "skirmishCrates=" << (skirmishCrates ? 1 : 0) << "\n"
+        << "skirmishTeam=" << skirmishTeam << "\n"
+        << "skirmishAiSlots=" << [&] {
+               std::string out;
+               for (const SkirmishAiSlot& a : skirmishAiSlots)
+                   out += (out.empty() ? "" : ";") + std::to_string(a.house) + "," + std::to_string(a.color) + "," + std::to_string(a.team) + "," +
+                          std::to_string(a.difficulty);
+               return out;
+           }() << "\n"
         << "playerName=" << playerName << "\n"
         << "mpLastIp=" << mpLastIp << "\n"
         << "mpPort=" << mpPort << "\n"
         << "mpMode=" << mpMode << "\n"
+        << "mpLobbyVersus=" << mpLobbyVersus << "\n"
+        << "mpLobbyCoop=" << mpLobbyCoop << "\n"
+        << "mpLobbyMission=" << mpLobbyMission << "\n"
         << "mpRegion=" << mpRegion << "\n"
         << "mpRelayOnly=" << (mpRelayOnly ? 1 : 0) << "\n"
         << "mpOnlinePublic=" << (mpOnlinePublic ? 1 : 0) << "\n"
         << "mpRoomCode=" << mpRoomCode << "\n";
+    writePadSettings(pad, out);  // the gamepad (platform/gamepad_bindings.hpp)
+    out << "tvMode=" << (tvMode == TvMode::On ? "on" : tvMode == TvMode::Off ? "off" : "auto") << "\n";
+    writeKeySettings(keys, out);  // only the changed actions (platform/keybindings.hpp)
+}
+
+bool Settings::tvLayout() const {
+    if (touchLayout == TouchLayout::Tv) return true;
+    if (touchLayout != TouchLayout::Auto) return false;
+    return kTVOS || SDL_IsTV();
 }
 
 }  // namespace d2k::platform

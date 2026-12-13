@@ -33,6 +33,8 @@
     <key>NSHumanReadableCopyright</key>
     <string>Native engine rebuild. Requires the original Dune 2000 data files (not included).</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>OpenD2K finds and joins multiplayer games on your local network.</string>
+    <string>OpenD2K finds and joins multiplayer games on your local network, receives your game files from your phone or computer (Receive files over Wi-Fi) and sends them to another device.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>OpenD2K reads the QR code another device shows on its "Receive files over Wi-Fi" page, to send your game files to it (Send to another device). Nothing is recorded.</string>
 </dict>
 </plist>

@@ -99,7 +99,9 @@ public:
     // worker threads; prefetch() queues frames ahead of use. get() then only uploads (a frame not
     // ready yet is built at once, as before - the same pixels either way).
     static constexpr int kNeighbours = 4;
-    void setPrefetchGroups(std::vector<int> groupStarts);
+    // Prefetch across rows, but keep substitutes within one pose or building layer.
+    void setPrefetchGroups(std::vector<int> groupStarts, std::unordered_map<int, int> infantryStrides,
+                           std::unordered_map<int, int> buildingDirections);
     void prefetch(int frameIndex, int house, int radius);
     // Upload prepared frames for up to budgetMs (once per frame, before drawing); then, over the
     // memory budget, evict the least recently drawn sprites.
@@ -137,6 +139,8 @@ private:
     struct Async;
     std::unique_ptr<Async> async_;
     std::vector<int> groupStarts_;
+    std::unordered_map<int, int> infantryStrides_;
+    std::unordered_map<int, int> buildingDirections_;
     std::uint64_t standIns_ = 0;
     const Sprite* standIn(int frameIndex, int house, bool grey);
     void stopAsync();

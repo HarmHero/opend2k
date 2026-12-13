@@ -82,6 +82,7 @@ public:
         Buildings, Infantry, Vehicles, Special,
         // Phone layout glyphs (docs/ios.md "Phone layout").
         Menu, Eye, EyeOff, Radar, ChevronLeft, ChevronRight, Stop, Deploy, Close, Pin, Bolt, Pause, Play,
+        AttackMove, Rally, RallyClear,  // the touch bar's attack-move crosshair, rally flag, struck-through flag
     };
     enum class State { Normal, Hot, Pressed, Disabled, Lit };
     // A volumetric plate with a vector icon (left of the label when there is one) and a label.

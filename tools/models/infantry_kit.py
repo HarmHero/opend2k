@@ -560,7 +560,9 @@ def splat_mesh(radius, height=0.14, seed=0, segs=28, wobble=0.3, c=(0.0, 0.0, 0.
 
 def part_mesh(part):
     """-> (verts [N, 3] in the bone's frame, faces [tuples])."""
-    if "splat" in part:
+    if "mesh" in part:
+        v, f = part["mesh"]
+    elif "splat" in part:
         v, f = splat_mesh(*part["splat"][:2], seed=part.get("seed", 0), wobble=part.get("wobble", 0.3), c=part.get("c", (0.0, 0.0, 0.0)))
     elif "loft" in part:
         v, f = loft_mesh(part.get("axis", "z"), part["loft"], part.get("segs", 10))

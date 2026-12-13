@@ -12,22 +12,24 @@ quality-of-life features, each behind a setting.
 > **Not OpenRA.** OpenRA's Dune 2000 mod (called "d2k") is a separate project with its own engine and
 > rules. OpenD2K is a faithful rebuild of the original game itself.
 
-> **You need your own copy of Dune 2000.** OpenD2K contains no game data. The free community
-> *Gruntmods Edition* installer works directly, on every platform — no Windows or Wine needed to unpack it.
+> **You need your own copy of Dune 2000.** OpenD2K contains no game data. It reads the original CD, an installed
+> game or the *Gruntmods Edition* installer directly, on every platform — no Windows or Wine needed to unpack it.
 
-Current release: **0.0.5** — [download the latest release](https://github.com/OpenD2K/opend2k/releases/latest) · what changed: [CHANGELOG.md](CHANGELOG.md).
+Current release: **0.0.6**: [download the latest release](https://github.com/OpenD2K/opend2k/releases/latest) · what changed: [CHANGELOG.md](CHANGELOG.md).
 Downloads: [Releases](https://github.com/OpenD2K/opend2k/releases) · Bugs: [Issues](https://github.com/OpenD2K/opend2k/issues) ·
 Ideas and questions: [Discussions](https://github.com/OpenD2K/opend2k/discussions) · Chat: [Discord](https://discord.opend2k.com)
 
-## What's new in 0.0.5
+## What's new in 0.0.6
 
-- **AI: Modern** (optional): the computer player gathers its whole wave in rows, waits just outside your turrets
-  until every unit has arrived, and attacks all at once; it avoids a stronger army, falls back and repairs.
-- **New barracks** for the Atreides, Harkonnen and Ordos in 3D and Enhanced 2D, and a **tilting 3D camera**.
-- **Options in tabs** with a description and a short clip for every option, **auto save**, **cursor size**,
-  **double-click** and **Shift + group** selection, building names on hover.
-- **PS1 disc 3D models as on the PlayStation**: the PS1's house glow, building positions and walls.
-- Many fixes, including **AMD graphics on Windows**, and code from the community - thank you! Full list:
+- **Play as the Emperor** in skirmish and multiplayer: the Palace's Sardaukar drop and imperial tribute, and the
+  Emperor's own **gate lion barracks** in 3D and Enhanced 2D, with soldiers walking out through its mouth.
+- **All eight infantry types rebuilt** in 3D with faces that breathe and blink, new gear and a real crawl; in
+  Enhanced 2D the same soldiers are drawn live from the 3D models with Smooth unit motion.
+- **Much better co-op**: see where your ally builds, pings, give units and credits, Back to lobby, shared saves, and
+  offline team skirmish with computer allies.
+- **New optional rules** (worms eat thumpers, free harvester, starport limit, wall repair, Show last enemies),
+  **key bindings**, **gamepad and TV controls**, **stereo 3D**, a new **sandworm**, and **Ukrainian, Simplified
+  Chinese and Dutch**. Apple TV: no package yet, but it builds from source with Xcode (CMake `-DCMAKE_SYSTEM_NAME=tvOS`); a ready package is planned for 0.0.7. Full list with every credit:
   [CHANGELOG.md](CHANGELOG.md).
 
 ## Trailer
@@ -76,27 +78,27 @@ for comparison). Right: the same battle in OpenD2K's Enhanced 2D mode with the r
   patch's extended mission events. Play any mission as any side.
 - **Time of day and lighting** (optional, Enhanced and 3D): dawn, dusk, night or a day–night cycle, modern
   lighting with lamps and headlights at night, HDR rendering and HDR displays, quality settings.
-- **Languages**: English, French, German, Spanish (from the game data), and Russian (the PC translation or
-  the Russian PlayStation dub).
+- **Languages**: English, French, German and Spanish (from the game data), Russian (including PC and
+  PlayStation voice options), and Simplified Chinese text (简体中文). [Language settings](docs/languages.md).
 - **Android, iPad and iPhone**: touch controls and a phone layout. Android: a sideloaded APK. iPad / iPhone:
   an unsigned IPA to sideload, or built from source with your own Apple ID ([docs/ios.md](docs/ios.md)).
 
 ## Getting the game data
 
-1. Download the free **Dune 2000 Gruntmods Edition** installer (`Dune 2000 Gruntmods Edition 1.6.7.exe`)
-   from [gruntmods.com](https://gruntmods.com). Optional: the cutscene installers for the movies, from
-   [Cutscenes and extra content](https://gruntmods.com/cutscenes-and-extra-content).
-2. Start OpenD2K. When it finds no game, it shows the data page: **Choose installer (.exe)…** and pick the
-   installer. OpenD2K unpacks it itself (nothing is executed) into its own application-data folder.
-   An existing installation works too (**Choose folder…** → the `Dune 2000` folder that contains `data`).
-   The cutscene installers are chosen the same way.
+OpenD2K needs the data files of **your own copy of Dune 2000**; it does not include them. Supported:
+
+- the original 1998 CD (or an `.iso` image of it): **Original CD / ISO…**;
+- an installed game: **Choose folder…** → the `Dune 2000` folder that contains `data`;
+- the *Dune 2000 Gruntmods Edition* installer (`Dune 2000 Gruntmods Edition 1.6.7.exe`) and its cutscene installers:
+  **Choose installer (.exe)…**. OpenD2K unpacks them itself (nothing is executed) into its own application-data folder;
+- cutscenes also from loose `.VQA` files or a PlayStation disc image (`.cue` + `.bin`).
+
+Start OpenD2K: when it finds no game, it shows the data page with these buttons.
 
 OpenD2K also finds a game folder placed next to it and the usual install locations; see
 [docs/building.md](docs/building.md#first-start-game-data).
 
 ## Install and run
-
-Have the original CD? Choose **Original CD / ISO…** on the data page.
 
 Downloads are on the [Releases](https://github.com/OpenD2K/opend2k/releases) page.
 
@@ -109,7 +111,10 @@ Downloads are on the [Releases](https://github.com/OpenD2K/opend2k/releases) pag
 `OpenD2K.exe` (`d2k.exe` is the same program with a console window and the command-line options).
 SmartScreen may warn about an unknown publisher: *More info → Run anyway*.
 Windows 7 and 8.1 work too (confirmed by players, not tested by us): there is no Direct3D 12 there, so 3D uses Vulkan if
-your graphics driver has it. On Windows 7 keep your Windows user name and the game folder in Latin letters, or use the
+your graphics driver has it. If the game says 3D is not available, update the graphics driver (from AMD, NVIDIA or Intel's
+site; the GPU must support Vulkan) and choose **Options → Graphics → Graphics API: Vulkan**, then restart; without Vulkan,
+Enhanced 2D still works. The in-game art pack download needs TLS 1.2: on Windows 7 install the Windows update
+**KB3140245**, or download the zip by hand (see *The redesigned art pack*). On Windows 7 keep your Windows user name and the game folder in Latin letters, or use the
 portable mode below (a folder next to `OpenD2K.exe`, no AppData); see *Troubleshooting: saves, art packs, data folder*.
 
 **Linux x86-64** (glibc 2.38 and libstdc++ of GCC 13 or newer: Ubuntu 24.04, Debian 13, Fedora 39 or later):
@@ -119,7 +124,7 @@ with `./d2k --install-from "Dune 2000 Gruntmods Edition 1.6.7.exe"` or `./d2k --
 
 **Android 8.0 or later** (arm64 / x86_64): `OpenD2K-<version>-android.apk`. Open the file on the device and allow
 your browser or file manager to *install unknown apps* when Android asks (the APK is not on Google Play).
-In the game, **Choose installer (.exe)…** picks the Gruntmods installer from Downloads. Updating: install the
+In the game, **Choose installer (.exe)…** picks an installer you copied to the device (e.g. in Downloads). Updating: install the
 newer APK over the old one (settings, saves and the game data are kept).
 
 **iPad / iPhone (iPadOS / iOS 17+)**: no App Store version. Two ways:
@@ -130,7 +135,7 @@ newer APK over the old one (settings, saves and the game data are kept).
   refresh it; your data and saves stay), and at most 3 sideloaded apps can be active at a time.
 - **Build it from source** with Xcode and install it with your own Apple ID.
 
-Both: [docs/ios.md](docs/ios.md). Game data: copy the Gruntmods installer `.exe` into *Files → On My iPad / iPhone →
+Both: [docs/ios.md](docs/ios.md). Game data: copy your Dune 2000 installer `.exe` (or a `Dune 2000` game folder) into *Files → On My iPad / iPhone →
 OpenD2K* (or drag it onto OpenD2K in Finder's device "Files" tab), then tap **Unpack** on the data page.
 
 ### Where are my settings and saves?
@@ -205,10 +210,10 @@ asks only when it finds nothing. The art pack is downloaded again only when a ne
 ### The redesigned art pack
 
 `OpenD2K-redesign-pack-<version>.zip` holds the redesigned 3D models and the sprites rendered from them (~580 MB).
-The 0.0.5 pack brings the new Atreides, Harkonnen and Ordos barracks.
+The 0.0.6 pack brings the eight new infantry models and the Emperor's lion barracks in Enhanced 2D.
 Optional extras for the 3D (Reimagined) look: `OpenD2K-reimagined-models-pack-<version>.zip`,
 `OpenD2K-photo-terrain-pack-<version>.zip` and `OpenD2K-ground-clutter-pack-<version>.zip`; and the Russian AI
-voices `OpenD2K-ru-ai-voices-pack-<version>.zip`.
+voices `OpenD2K-ru-ai-voices-pack-<version>.zip` (also Ukrainian `uk`, Chinese `zh` and Dutch `nl`).
 **Easiest: Options → Art pack → Download** in the game (**Get all for 3D** takes the extras too; also offered on the
 Graphics page's 3D tab). The game
 fetches it from this repository's GitHub release, checks its SHA-256, installs it into the settings folder's
@@ -294,9 +299,8 @@ The original single-player game is complete and playable: campaigns, skirmish, A
 screens. What works, every option and the controls: [docs/STATUS.md](docs/STATUS.md).
 
 Next:
-- **0.0.5**: a Controls menu with key rebinding, auto save and "select all combat units", a readability pass for the
-  3D (Reimagined) look, smoother 3D infantry animation, choosing the MCV's start spot in co-op Own base, Quick match,
-  fixes from your reports.
+- **0.0.7**: new barracks for the Atreides, Ordos and Harkonnen (the community vote on Discord), a rally point for the
+  repair pad, the new models in 3D Classic, an Apple TV package, and fixes from your reports.
 - **Later**: high-detail redesigned models for every unit and building, weathered units, ranked play, incremental
   art pack updates.
 
@@ -370,4 +374,4 @@ The downloadable redesign art pack (rendered sprites and 3D models, Options → 
 for non-commercial purposes with credit to "OpenD2K contributors", and share changed art under the same licence
 (see [LICENSE-ART.md](LICENSE-ART.md); the same goes for the other art downloads: Reimagined models, ground
 clutter, Russian AI voices, Russian text). Packs released as 0.0.1-0.0.3 stay CC BY-SA 4.0. The scripts that generate the models are part of this
-repository (GPL-3.0-or-later). The original Dune 2000 game data is **not** part of this project — you need your own copy (Gruntmods Edition).
+repository (GPL-3.0-or-later). The original Dune 2000 game data is **not** part of this project — you need your own copy.

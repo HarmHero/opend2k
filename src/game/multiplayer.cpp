@@ -41,9 +41,15 @@ void World::setMpRules(std::uint32_t rules) {
 void World::applyMpRules() {
     if (!mp_.active) return;
     rallyPointsEnabled = (mp_.rules & mp_rules::kRallyPoints) != 0;
+    infantryTurns_ = (mp_.rules & mp_rules::kInfantryTurns) != 0;
     modernMovement_ = (mp_.rules & mp_rules::kModernMovement) != 0;
     starportRetry_ = (mp_.rules & mp_rules::kStarportRetry) != 0;
     buildTopRow_ = (mp_.rules & mp_rules::kBuildTopRow) != 0;
+    wallRepair_ = (mp_.rules & mp_rules::kWallRepair) != 0;
+    starportOrderLimit_ = mp_rules::starportLimitOf(mp_.rules);
+    ignoreLastHarvesters_ = (mp_.rules & mp_rules::kIgnoreLastHarvesters) != 0;
+    wormsEatThumpers_ = (mp_.rules & mp_rules::kWormsEatThumpers) != 0;
+    freeHarvester_ = (mp_.rules & mp_rules::kFreeHarvester) != 0;
     modernAi_ = (mp_.rules & mp_rules::kModernAi) != 0;
     orderUnitLimit_ = (mp_.rules & mp_rules::kUnlimitedOrders) ? 0 : kOrderUnitsOriginal;
 }
@@ -70,6 +76,8 @@ bool World::orderAllowed(const Order& o) const {
     case Order::AttackMove:  // (the "AI: Modern" computer players attack-move whatever the players may do)
         return (mp_.rules & mp_rules::kAttackMove) != 0 || ((mp_.rules & mp_rules::kModernAi) && !isHuman(o.side));
     case Order::SetRallyPoint: return (mp_.rules & mp_rules::kRallyPoints) != 0;
+    case Order::GiveUnits: return mp_rules::transfersOf(mp_.rules) >= mp_rules::kTransfersUnits;  // "Transfers to allies"
+    case Order::SendCredits: return mp_rules::transfersOf(mp_.rules) == mp_rules::kTransfersAll;
     default: return true;
     }
 }
@@ -127,6 +135,7 @@ void World::applyTeams(const SkirmishSetup& setup, int humans) {
     for (int p = 0; p < players; ++p) {
         int t = 0;
         if (p < humans && p < static_cast<int>(setup.humans.size())) t = setup.humans[static_cast<std::size_t>(p)].team;
+        else if (p < humans) t = setup.playerTeam;  // a single-human skirmish (SkirmishSetup::humans empty)
         else if (p >= humans && p - humans < static_cast<int>(setup.aiTeams.size())) t = setup.aiTeams[static_cast<std::size_t>(p - humans)];
         team[static_cast<std::size_t>(p)] = t;
         any = any || t != 0;

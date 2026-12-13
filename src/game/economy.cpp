@@ -181,11 +181,18 @@ void World::updateBuildingRepair() {
             const std::uint32_t cost = buildingCost(b.type, 0, sideId);
             std::uint32_t amount = ((cost * static_cast<std::uint32_t>(v)) >> 1) / t.hitPoints;
             if (amount == 0) amount = 1;
+            std::int32_t heal = v;
+            // "Wall repair" (not original; owner 2026-12-08): a wall costs at most its own price to repair, as placing a
+            // new one would - 1 credit per (hitPoints / cost) HP (a 20-credit, 2000-HP wall: 1 credit per 100 HP).
+            if (wallRepair_ && t.specialBehavior == building_behaviour::kWall && cost > 0) {
+                amount = 1;
+                heal = std::max<std::int32_t>(v, static_cast<std::int32_t>(t.hitPoints / cost));
+            }
             if (static_cast<std::uint32_t>(s.cash + s.spice) < amount) {
                 b.flags &= ~building_flags::kRepairing;
             } else {
                 spend(sideId, static_cast<std::int32_t>(amount));  // ("DoRepairs") result ignored
-                b.health += v;
+                b.health += heal;
                 if (static_cast<std::int32_t>(t.hitPoints) <= b.health) {
                     b.health = static_cast<std::int32_t>(t.hitPoints);
                     b.flags &= ~building_flags::kRepairing;
@@ -853,8 +860,8 @@ bool World::carryallDrop(Unit& c) {
             return true;
         }
         int k0 = 0;
-        while (k0 < 39 && d.units[k0] == 0xfe) ++k0;
-        if (d.units[k0] == 0xff) {
+        while (k0 < 40 && d.units[k0] == 0xfe) ++k0;
+        if (k0 >= 40 || d.units[k0] == 0xff) {
             d.active = false;
             return false;
         }
@@ -882,14 +889,16 @@ bool World::carryallDrop(Unit& c) {
         }
         c.lastFired = 0;
     }
+    // (The original scans k < 39; with a terminator that is the same. k < 40 also ends a full 40-unit delivery
+    // - "Starport order limit: Unlimited" - which has no 0xff in our 40-byte array.)
     int k = 0;
-    while (k < 39 && d.units[k] == 0xfe) ++k;
-    if (d.units[k] == 0xff) {
+    while (k < 40 && d.units[k] == 0xfe) ++k;
+    if (k >= 40 || d.units[k] == 0xff) {
         d.active = false;
         return false;
     }
     // Easy difficulty: every second unit of an enemy delivery is skipped.
-    if (!(difficulty == 0 && (k & 1) && hostileToHuman(c.side))) {
+    if (!(sideDifficulty(c.side) == 0 && (k & 1) && hostileToHuman(c.side))) {
         int lx = x, ly = y;
         if (starportRetry_ && type == 2 && gameTicks_ < d.time) return true;
         const int idx = addUnit(c.side, d.units[k], x, y, x, y, 0, 0);
@@ -923,7 +932,7 @@ bool World::carryallDrop(Unit& c) {
                 unitAdjustState(v, UnitState::Moving);
             }
             v.flags |= 0x40000;
-            if (d.units[k + 1] == 0xff) v.flags |= 0xc0000;
+            if (k + 1 >= 40 || d.units[static_cast<std::size_t>(k + 1)] == 0xff) v.flags |= 0xc0000;
             v.byte2E = static_cast<std::uint8_t>(di);
         }
     }
@@ -1115,7 +1124,13 @@ void World::updateFlyingDown(Unit& u) {
             }
         }
         if (u.posZ == 0xa0000 || unitTemplate(u).specialBehavior != behaviour::kCarryall ||
-            canUnitUseSquare(u.targetX & 0xff, u.targetY & 0xff, u, u.side, 0)) {
+            (canUnitUseSquare(u.targetX & 0xff, u.targetY & 0xff, u, u.side, 0) &&
+             !(starportRetry_ && (cell(u.targetX & 0xff, u.targetY & 0xff).flags & kBuilding)))) {
+            // (Not original, rule "retry blocked deliveries": CanUnitUseSquare lets a vehicle onto an own building's
+            // exit tile - a factory exit, a repair pad - but Carryall_DropDelivery never drops onto a building cell
+            // and a carryall delivery never gives up: it descended, waited, climbed and descended again for ever,
+            // until the building was destroyed (Module / Random Bystander, Discord 2026-12-05). With the rule on, a
+            // building cell sends it to the nearest free tile like any other blocked drop tile, below.)
             if (u.posZ < 0xa0001) {
                 if (!carryallDrop(u)) {
                     if (unitTemplate(u).specialBehavior == behaviour::kFrigate) {
@@ -1253,6 +1268,7 @@ void World::updateStarport(Side& s) {
             if (var == 0) continue;  // (division by zero in the original; never in vanilla data)
             const std::uint32_t r = static_cast<std::uint32_t>(rng_.next());
             s.starportPrice[t] = static_cast<int>(r % var) - static_cast<int>(var) + static_cast<int>(cost);
+            if (imperialPerks(s.id)) s.starportPrice[t] = s.starportPrice[t] * (100 - kGuildDiscountPercent) / 100;  // not original
         }
         s.starportPriceTimer = V.starportUpdateDelay >> 3;
     } else {
@@ -1271,8 +1287,24 @@ void World::updateStarport(Side& s) {
     s.starportStockTimer = V.starportStockIncreaseDelay >> 3;
 }
 
+// starportFrigateDelay; "Guild favour" (not original, docs/play-as.md): kGuildDeliveryPercent of it for the skirmish Emperor.
+std::uint32_t World::starportDelay(int side) const {
+    const std::uint32_t d = vars().starportFrigateDelay;
+    return imperialPerks(side) ? d * static_cast<std::uint32_t>(kGuildDeliveryPercent) / 100u : d;
+}
+
+// "Imperial tribute" (not original, docs/play-as.md): called every 8 ticks for the side; with at least one Imperial palace
+// (several pay the same) kImperialTributeAmount credits every kImperialTributePeriod ticks, paid as cash like a refund.
+void World::updateImperialTribute(Side& s) {
+    const int g = imperialPalaceGroup();
+    if (g < 0 || g >= formats::kMaxBuildingTypes || s.buildingsExistPerGroup[static_cast<std::size_t>(g)] == 0) return;
+    if (((gameTicks_ >> 3) % (kImperialTributePeriod >> 3)) != 0) return;
+    s.cashDrip += kImperialTributeAmount;
+}
+
 // ModelStarportPick 0x456fd0 (order 0x29): at most 6 units per order, 5 of a type, from the
-// stock; the price is paid now (LOWMONEY when it cannot be).
+// stock; the price is paid now (LOWMONEY when it cannot be). "Starport order limit" (not original):
+// starportOrderCap() instead of 6 (10 / 15 / 20 / 40 = Unlimited).
 void World::starportPick(int side, int type) {
     Side& s = sides_[side & 7];
     std::uint32_t total = 0;
@@ -1284,7 +1316,7 @@ void World::starportPick(int side, int type) {
                                                                                  : s.spiceDrip);
     type &= 0xffff;
     if (type >= formats::kMaxUnitTypes) return;
-    if (total >= 6 || s.starportStock[type] == 0 || static_cast<std::uint32_t>(s.starportOrdered[type]) >= 5) return;
+    if (total >= static_cast<std::uint32_t>(starportOrderCap()) || s.starportStock[type] == 0 || static_cast<std::uint32_t>(s.starportOrdered[type]) >= 5) return;
     if (!spend(side, s.starportPrice[type])) {
         mentat(side, "LOWMONEY", true);
         return;
@@ -1322,12 +1354,14 @@ void World::starportPurchase(int side) {
     d.active = true;
     d.started = false;
     d.x = d.y = 0;
-    d.time = vars().starportFrigateDelay + gameTicks_;
+    d.time = starportDelay(side) + gameTicks_;
     d.type = 2;
     int n = 0;
     for (int t = 0; t < formats::kMaxUnitTypes; ++t)
         for (int k = 0; k < s.starportOrdered[t] && n < 40; ++k) d.units[static_cast<std::size_t>(n++)] = static_cast<std::uint8_t>(t);
-    // (DebugFatal "kMaxDeliverySize exceeded" past 40; never with at most 6 picks)
+    // (DebugFatal "kMaxDeliverySize exceeded" past 40: never, at most 8 types x 5 can be picked. The original
+    // writes the 0xff after a full 40 into the struct's spare bytes at +0x30; our array has none, so a full
+    // delivery has no terminator and carryallDrop / the frigate launch stop at 40 instead.)
     if (n < 40) d.units[static_cast<std::size_t>(n)] = 0xff;
     s.starportOrdered.fill(0);
     if (n == 0) {
@@ -1368,7 +1402,7 @@ void World::starportLost(Side& s) {
 // FRIGATEIN1 when due; requested every call, the sound queue's repeat guard of
 // starportFrigateDelay/2 ticks per sample keeps each line from repeating.
 void World::frigateSpeech(Side& s, const Delivery& d) {
-    const std::uint32_t D = vars().starportFrigateDelay;
+    const std::uint32_t D = starportDelay(s.id);
     int stage = 1;
     if (gameTicks_ < d.time) {
         const std::uint32_t left = d.time - gameTicks_;
@@ -1406,7 +1440,7 @@ std::vector<StarportOption> World::starportUnits(int side) const {
             o.price = s.starportPrice[t];
             o.stock = s.starportStock[t];
             o.ordered = s.starportOrdered[t];
-            o.available = o.stock != 0 && !s.starportFrigateBusy && total <= 5;
+            o.available = o.stock != 0 && !s.starportFrigateBusy && total < starportOrderCap();  // (original: total <= 5)
         }
         out.push_back(o);
     }
@@ -1650,7 +1684,13 @@ void World::assignSkirmishColours(const std::array<int, kMaxSides>& fixed, int n
             if (customColour(j) >= 0 && formats::colourDistance(formats::presetRgb(c), std::uint32_t(customColour(j))) < formats::kMinColourDistance) return true;
         return false;
     };
+    // A computer player's colour chosen in the lobby (not original): kept, and the drawn colours avoid it.
+    auto fixedAi = [&](int i) { return i >= nFixed && fixed[static_cast<std::size_t>(i)] >= 0 ? fixed[static_cast<std::size_t>(i)] & 7 : -1; };
     for (int i = nFixed; i < kSlots; ++i) {
+        if (const int f = fixedAi(i); f >= 0) {
+            playerColors_[i] = f;
+            continue;
+        }
         bool clash = false;
         do {
             int c = 0;
@@ -1661,6 +1701,8 @@ void World::assignSkirmishColours(const std::array<int, kMaxSides>& fixed, int n
             for (int j = 0; j < i; ++j)
                 if (playerColors_[j] == c || playerColors_[0] == c) clash = true;
             if (nearCustom(c)) clash = true;
+            for (int j = i + 1; j < kSlots; ++j)
+                if (fixedAi(j) == c) clash = true;
         } while (clash);
     }
 }

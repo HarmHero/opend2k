@@ -34,7 +34,9 @@ class Movies;
 class Session;
 class NetConnect;
 class TouchControls;
+class Gamepad;
 class GraphicsPreviews;
+class StereoOutput;
 
 class App {
 public:
@@ -93,6 +95,11 @@ private:
     void finishFullscreenShortcut();  // after an event batch: the deferred macOS Ctrl+Cmd+F
     bool macFsRequest_ = false, macFsEventSeen_ = false;
     void drawCursor();
+    // Settings::mouseConfine: SDL_SetWindowMouseRect to the window (mono) or the eye picture the pointer is in (stereo)
+    // while the window has the focus; cleared when off. Once a frame (not in one-frame runs).
+    void updateMouseConfine();
+    SDL_Rect confineRect_{0, 0, 0, 0};
+    bool confineOn_ = false;
     float cursorSized(float base, int outputH) const;  // Settings::cursorSize applied (Enhanced / 3D)
     bool systemCursorFailed_ = false;  // SDL could not make the game's cursor a system cursor: drawn instead
     // Frame-time overlay (Settings::perfOverlay; iPad: four-finger tap): the last second's fps,
@@ -101,6 +108,7 @@ private:
     // A session's one-time message (Session::takeNotice, e.g. Graphics: 3D fell back to Enhanced): a banner over the
     // game for a few seconds.
     void drawGameNotice();
+    void drawMusicToast();
     // GPU device lost (render3d::gpuDeviceLost, issue #3): nothing draws any more - a message box, Graphics: 3D
     // switched to Enhanced for the next start when it was on, and the app closes. True when it did (stop the loop).
     bool handleLostGpu();
@@ -115,6 +123,8 @@ private:
     std::string dataDir_;
     int musicHouse(const GameData& g) const;
     std::string startError_;   // why the last startGame() failed (shown in a menu notice)
+    std::string musicToast_;   // "Music: <track>" after Next track (drawGameNotice draws it, 3 s)
+    Uint64 musicToastSince_ = 0;
     std::string gameNotice_;   // drawGameNotice
     Uint64 gameNoticeSince_ = 0;
     std::string languageKey_;  // platform/language.hpp languageKey() of the loaded front end
@@ -143,6 +153,12 @@ private:
     void resolveFrame();
     void presentFrame();
     bool canvasFrame_ = false;    // this frame is drawn into canvas_ (EDR, or SDR with display adjustments)
+    // Stereo side-by-side output (Settings::stereo, platform/stereo.hpp): the frame is drawn into its flat layer at the
+    // logical size and composed into both halves of the output (composeStereo: in resolveFrame, before the canvas).
+    std::unique_ptr<StereoOutput> stereo_;
+    bool stereoFrame_ = false, stereoComposed_ = false;
+    void beginStereo();
+    void composeStereo();
     bool frameResolved_ = false;  // canvas_ already drawn into the backbuffer (resolveFrame)
     render::DisplayAdjust displayAdjust() const;
     bool renderFull_ = false;  // window created with SDL_WINDOW_HIGH_PIXEL_DENSITY (Settings::fullPixelDensity)
@@ -176,7 +192,11 @@ private:
     // iPad (docs/ios.md): touch gestures during a game (platform/touch_controls.hpp); the game
     // cursor is only drawn for a real mouse / trackpad.
     std::unique_ptr<TouchControls> touch_;
-    bool realMouse_ = !kTouchPlatform;
+    // Gamepads and TV remotes (platform/gamepad.hpp): the virtual cursor, panel mode, ring menu, menus.
+    std::unique_ptr<Gamepad> gamepad_;
+    Uint64 padLastNs_ = 0;
+    bool padWasActive_ = false;
+    bool realMouse_ = !kDevicePlatform;
     // iPad: set from an SDL event watch when the app goes to the background (no drawing, audio
     // paused, the game paused) and back.
     std::atomic<bool> background_{false};

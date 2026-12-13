@@ -2,8 +2,12 @@
 // User settings persisted as key=value lines in SDL_GetPrefPath("OpenD2K", "Dune 2000")/settings.ini
 // (~/Library/Application Support/OpenD2K/Dune 2000/settings.ini on macOS).
 
+#include "platform/gamepad_bindings.hpp"
+#include "platform/keybindings.hpp"
 #include "platform/platform_info.hpp"
 
+#include <array>
+#include <cstdint>
 #include <iosfwd>
 #include <string>
 #include <vector>
@@ -20,7 +24,7 @@ struct Settings {
     // settings.ini key "graphics" (original|enhanced|3d); the old "hq=1" migrates to Enhanced.
     enum class Graphics { Original, Enhanced, ThreeD };
     // iPad (platform_info.hpp kTouchPlatform): Enhanced by default, the UI scaled up for touch.
-    Graphics graphics = kTouchPlatform ? Graphics::Enhanced : Graphics::Original;
+    Graphics graphics = kDevicePlatform ? Graphics::Enhanced : Graphics::Original;
     bool enhanced() const { return graphics != Graphics::Original; }
     bool threeD() const { return graphics == Graphics::ThreeD; }
     static const char* graphicsName(Graphics g) {
@@ -99,6 +103,10 @@ struct Settings {
                : v == "faithful" ? Terrain2D::Faithful : Terrain2D::Designed;
     }
     bool terrain2dBaked() const { return terrain2d == Terrain2D::Designed || terrain2d == Terrain2D::Faithful; }
+    // The Enhanced / 3D presets' 2D terrain: the baked Faithful terrain, except on "lite" devices (under 3.5 GB of RAM,
+    // e.g. 2 GB Android TVs): its bake (render3d/terrain_bake.*, ~0.5 GB of GPU memory with the terrain materials)
+    // ran them out of memory (Android 0.0.5; 0.0.4 had no terrain assets in the APK, so it drew the upscaled tiles).
+    Terrain2D presetTerrain2d() const { return deviceProfile == "lite" ? Terrain2D::Upscaled : Terrain2D::Faithful; }
     // Graphics: 3D only (docs/3d-mode.md "Sun shadows"): a real sun shadow map (terrain, rocks and
     // models cast; everything receives) instead of the baked heightfield shadows. settings.ini "shadows3d".
     bool shadows3d = true;
@@ -127,6 +135,22 @@ struct Settings {
     // lowers towards the horizon zoomed in; the manual tilt (Ctrl + wheel, middle drag, Page Up / Down) is an offset on
     // top. Render only. On in the 3D presets, off in Original / Enhanced (no effect there). settings.ini "tiltWithZoom".
     bool tiltWithZoom = true;
+    // Zoom-out limit (docs/enhanced-graphics.md / docs/3d-mode.md "Zoom-out limit"; Nixon, Discord #suggestions
+    // 2026-12-04; Polf-h7t, YouTube; an option, not a fixed change: TAK02): how much of the MAP the battlefield view may
+    // show at most when zoomed out (Enhanced and 3D; Original graphics has no zoom). Free = no limit (as before);
+    // Original view = the 1998 game's battlefield area (its 640x400 game screen minus the 160 px sidebar and the 20 px
+    // options bar: 480 x 380 world px, 15 x 11.9 cells); Wider = 1.5 times that across (22.5 x 17.8 cells). The cap
+    // is an AREA in map cells, so the window / display size, its pixel density and the UI scale do not change it; 3D:
+    // the ground footprint of the view, and the tilt is capped too (render::zoomLimitMaxTilt). Render / camera only.
+    // Free in the Enhanced / 3D presets, Wider in 3D Classic (not part of the preset match). settings.ini "zoomLimit".
+    enum class ZoomLimit { Free, Wider, Original };
+    ZoomLimit zoomLimit = ZoomLimit::Free;
+    static const char* zoomLimitName(ZoomLimit v) {
+        return v == ZoomLimit::Original ? "original" : v == ZoomLimit::Wider ? "wider" : "free";
+    }
+    static ZoomLimit zoomLimitFrom(const std::string& v) {
+        return v == "original" ? ZoomLimit::Original : v == "wider" ? ZoomLimit::Wider : ZoomLimit::Free;
+    }
     // With Reimagined (docs/3d-mode.md "Sand drift"): soft wind-driven sand drifting low over the open sand in passing
     // gusts (render only, not part of a preset). Enhanced 2D: the same rare gusts over the open sand cells
     // (render/wind_layer.*). settings.ini "sandDrift" on|off.
@@ -298,6 +322,11 @@ struct Settings {
     // (a 5K ultrawide), lowered further while frames miss the display rate. 0 = Auto.
     int resolution3d = 0;
     static int resolution3dFrom(const std::string& v) { return v == "100" ? 100 : v == "75" ? 75 : v == "50" ? 50 : 0; }
+    // 3D upscale ("upscale3d" smooth|sharp; GitHub #7, JacksonAllan): how a 3D pass below 100 % is scaled up into the
+    // view. Smooth = linear filtering; Sharp = whole pixel blocks when the factor is a whole number (3D resolution 50 %),
+    // linear otherwise (render3d/upscale_mode.hpp).
+    enum class Upscale3D { Smooth, Sharp };
+    Upscale3D upscale3d = Upscale3D::Smooth;
     enum class Quality { Low, Medium, High, Custom };
     void applyQuality(Quality q);
     Quality quality() const;  // the level the values match, else Custom
@@ -357,11 +386,12 @@ struct Settings {
     // whole upload is always retried in bands (render/tex_upload.hpp).
     std::string uploadBands = "auto";
     // Damaged = damaged buildings (shown as "Buildings"); DamagedAll = damaged buildings AND units ("Damaged") (owner 2026-12-02, after
-    // h01d-and-m0dify's co-op feedback); saved by name, so the numbers may change.
-    enum class HealthBars { Selected, Damaged, DamagedAll, Always };
+    // h01d-and-m0dify's co-op feedback); saved by name, so the numbers may change. Hover = "Selected + hover" (TAK02,
+    // Discord): only selected objects and the unit / building under the pointer (render/selection.hpp healthBarShown).
+    enum class HealthBars { Selected, Damaged, DamagedAll, Always, Hover };
     HealthBars healthBars = HealthBars::Selected;  // like the original
     static const char* healthBarsName(HealthBars h) {
-        return h == HealthBars::Always ? "always" : h == HealthBars::DamagedAll ? "damaged-all" : h == HealthBars::Damaged ? "damaged" : "selected";
+        return h == HealthBars::Hover ? "hover" : h == HealthBars::Always ? "always" : h == HealthBars::DamagedAll ? "damaged-all" : h == HealthBars::Damaged ? "damaged" : "selected";
     }
     // Enhanced / 3D only (not original): the control-group number (1..9, 0) as a small badge left of
     // an own unit's health bar (settings.ini "groupNumbers"). Selected = only on selected units.
@@ -379,11 +409,13 @@ struct Settings {
     // (GitHub issue #6: "infantry too big next to vehicles"), 100 (as the original), 125 or 150 percent - render only: sprites, 3D infantry models and billboards are scaled about the
     // soldier's feet; selection boxes, health bars and picking follow; the simulation is untouched. Graphics:
     // Original (and the classic view) always draws 100. Not part of a preset; default 125 (owner 2026-11-25).
-    // settings.ini "infantryScale" 80|100|125|150; --infantry-scale 0.8|1|1.25|1.5.
+    // 50 (0.5x: onewayplay7437 / WindzSkyz, YouTube 2026-12-07). settings.ini "infantryScale" 50|80|100|125|150;
+    // --infantry-scale 0.5|0.8|1|1.25|1.5.
     int infantryScale = 125;
     static int infantryScaleFrom(const std::string& v) {
         const std::string s = v.empty() ? v : (v.back() == 'x' || v.back() == '%') ? v.substr(0, v.size() - 1) : v;
-        return s == "125" || s == "1.25" ? 125 : s == "150" || s == "1.5" ? 150 : s == "80" || s == "0.8" ? 80 : 100;
+        return s == "125" || s == "1.25" ? 125 : s == "150" || s == "1.5" ? 150 : s == "80" || s == "0.8" ? 80
+             : s == "50" || s == "0.5" ? 50 : 100;
     }
     // Graphics presets (Options -> Graphics; docs/enhanced-graphics.md "Presets"): one tap sets
     // every presentation value above to a known look. Original = graphics Original (the 1998
@@ -449,7 +481,7 @@ struct Settings {
     // <pref path>/previews: the Graphics page's rendered previews (platform/preset_previews.hpp);
     // empty without a pref path.
     static std::string previewCacheDir();
-    bool fullscreen = kTouchPlatform;  // iPad: always full screen
+    bool fullscreen = kDevicePlatform;  // iPad: always full screen
     // "Resolution (fullscreen)" (GitHub issue #7; not part of a preset; settings.ini "fullscreenScale"): the share of the
     // desktop's pixels per axis the game renders at in fullscreen (100 = the desktop's resolution, 75 / 67 / 50), scaled
     // up to the display with linear filtering (SDL logical presentation). The UI is laid out for the lower resolution, so
@@ -457,6 +489,53 @@ struct Settings {
     int fullscreenScale = 100;
     static int fullscreenScaleFrom(int v) { return v >= 88 ? 100 : v >= 71 ? 75 : v >= 58 ? 67 : 50; }
     static constexpr int kFullscreenScales[4] = {100, 75, 67, 50};
+    // Stereo 3D output (not part of a preset, render only; platform/stereo.hpp; rodion-dolin, GitHub #75): side by side
+    // or top-bottom for a VR headset's theatre / a 3D display / free viewing, the whole app (menus included). settings.ini
+    // "stereo3d" off | sbs (Half SBS) | sbs-full | sbs-aspect | tb (Half TB) | tb-full - the names of the first stereo
+    // step (0.0.6-test1: sbs / sbs-aspect / tb) keep their meaning. Full SBS / TB: each eye a half of the output at its
+    // own pixels (the game lays itself out in it: W/2 x H, W x H/2); Half SBS / TB: each eye the whole frame (W x H)
+    // squeezed into a half (the viewer stretches it back); SBS aspect: each eye the whole frame shrunk to W/2 x H/2, its
+    // true aspect, letterboxed. The 3D view draws one picture per eye; the UI, menus, movies and the 2D views are flat
+    // (the same in both eyes). The depth controls (render3d/camera3d.hpp Camera3D::stereoEye), in percent:
+    //   "stereoSeparation"  Eye separation 0..400, default 50: the distance between the eyes' cameras, linear -
+    //                       B = 0.06 * camera distance * separation (50 % = 3 % of the camera distance); 0 = a flat
+    //                       picture in the stereo format. (It absorbed the first step's World scale, which divided the
+    //                       same distance: a file with "stereoWorldScale" loads as separation * 100 / worldScale.)
+    //   "stereoConvergence" Convergence 50..200, default 100: the screen-depth (zero-parallax) plane in percent of the
+    //                       camera distance, moved by the projections' shift alone; the cameras' distance and the
+    //                       objects' relative parallax stay;
+    //   "stereoSwap"        the right eye's picture in the left / top place.
+    enum class Stereo { Off, FullSbs, HalfSbs, SbsAspect, FullTb, HalfTb };  // (StereoOutput::Layout's order)
+    Stereo stereo = Stereo::Off;
+    int stereoSeparation = 50, stereoConvergence = 100;
+    bool stereoSwap = false;
+    static constexpr int kMinStereoSeparation = 0, kMaxStereoSeparation = 400, kMinStereoConvergence = 50,
+                         kMaxStereoConvergence = 200;
+    static const char* stereoName(Stereo v) {
+        switch (v) {
+        case Stereo::FullSbs: return "sbs-full";
+        case Stereo::HalfSbs: return "sbs";
+        case Stereo::SbsAspect: return "sbs-aspect";
+        case Stereo::FullTb: return "tb-full";
+        case Stereo::HalfTb: return "tb";
+        default: return "off";
+        }
+    }
+    // (also the names of the PR's preview builds: sbs-half / tb-half / full / half)
+    static Stereo stereoFrom(const std::string& v) {
+        if (v == "sbs-full" || v == "full") return Stereo::FullSbs;
+        if (v == "sbs" || v == "sbs-half" || v == "half" || v == "on") return Stereo::HalfSbs;
+        if (v == "sbs-aspect") return Stereo::SbsAspect;
+        if (v == "tb-full") return Stereo::FullTb;
+        if (v == "tb" || v == "tb-half") return Stereo::HalfTb;
+        return Stereo::Off;
+    }
+    // The first step's World scale folded into Eye separation (see above): 25..400 %.
+    static int stereoSeparationFromWorldScale(int separation, int worldScalePct) {
+        const int ws = worldScalePct < 25 ? 25 : worldScalePct > 400 ? 400 : worldScalePct;
+        const int v = (separation * 100 + ws / 2) / ws;
+        return v < kMinStereoSeparation ? kMinStereoSeparation : v > kMaxStereoSeparation ? kMaxStereoSeparation : v;
+    }
     float musicVolume = 0.35f; // 0..1
     // Skirmish music: false = the original (arakatak.aud, looped all game), true = not original: after
     // that track, a random other one of the house's list as in the campaign (music.hpp).
@@ -474,6 +553,10 @@ struct Settings {
     // Modern = left click selects, right click orders.
     enum class Controls { Original, Modern };
     Controls controls = Controls::Original;
+    // The one-time "Choose your controls" question (Menu::drawControlsPrompt; Slon, Discord, 2026-12-10) was answered, or
+    // the player set Mouse controls in Options - "controlsChosen". false only for a new player (no settings.ini); the
+    // struct default (one-frame runs) and any existing settings.ini (they all carry "controls=") count as chosen.
+    bool controlsChosen = true;
     bool smoothMotion = true;
     // Frame-time overlay (fps, frame / CPU ms; App::drawPerfOverlay). iPad: four-finger tap;
     // Options "Frame time". settings.ini "perfOverlay".
@@ -507,6 +590,12 @@ struct Settings {
     enum class ProductionQueue { Original, Extended };
     ProductionQueue productionQueue = ProductionQueue::Extended;
     bool extendedQueue() const { return productionQueue == ProductionQueue::Extended; }
+    // "Unit ready announcement" (not original; Slovnoslon, YouTube 2026-12-08): EveryUnit = the mentat's "unit ready"
+    // for every unit that comes out (original); OrderComplete = only when the factory's queue is empty, i.e. for the last
+    // unit of an extended-queue order (World::unitOrderComplete; an infinite queue stays quiet). Speech only: the
+    // simulation is untouched. settings.ini "unitReadySpeech" every|order.
+    enum class UnitReadySpeech { EveryUnit, OrderComplete };
+    UnitReadySpeech unitReadySpeech = UnitReadySpeech::EveryUnit;
     // The cheat menu (pause menu button, Ctrl+Shift+C). settings.ini "cheats".
     bool cheats = true;
     // Factory rally points (not original; game/rally.cpp): with an own factory selected, Original
@@ -579,14 +668,70 @@ struct Settings {
     // game (GameStart / SaveMeta). Original everywhere by default (not part of any preset).
     // settings.ini "unitMovement" (original|modern).
     bool modernMovement = false;
+    // Independent opt-in. Graphics changes never change the rule of a running game.
+    bool infantryTurns = false;
+    bool newGameInfantryTurns() const { return graphics != Graphics::Original && infantryTurns; }
     // "Starport: retry blocked deliveries" (PR #44) and "Build on the top row of the map" (issue #28): per-game rules
     // like modernMovement (GameStart / SaveMeta / mp_rules). On in the Enhanced / 3D presets, off in Original.
     // settings.ini "starportRetry" / "buildTopRow" (0|1).
     bool starportRetry = false, buildTopRow = false;
+    // "Wall repair" (Wolfblade / TAK02, Discord 2026-12-07; game World::wallRepair): repair mode works on own walls
+    // and a finished wall placed on an own damaged wall restores it. A per-game rule like starportRetry (GameStart /
+    // SaveMeta / mp_rules::kWallRepair); on in the Enhanced / 3D presets, off in Original. settings.ini "wallRepair".
+    bool wallRepair = false;
+    // "Starport order limit" (Duke Falcon, forum.dune2k.com 2026-12-08; game World::starportOrderLimit): units per
+    // starport order, 6 (original) / 10 / 15 / 20 / 0 = Unlimited (one frigate, 40). A per-game rule like modernAi
+    // (GameStart / SaveMeta / mp_rules::kStarportLimitMask); it changes the balance, so no preset raises it (the
+    // Original preset puts it back to 6). settings.ini "starportOrderLimit".
+    int starportOrderLimit = 6;
+    // "Last enemy units" (strategyfun and MrChaser, YouTube co-op stream; the owner, 2026-12-09; game World::ignoreLastHarvesters): Original / Ignore harvesters - a computer
+    // side with no buildings left is not kept alive by its unarmed vehicles (a hidden last harvester). A per-game rule
+    // like wallRepair (GameStart / SaveMeta / mp_rules::kIgnoreLastHarvesters); on in the Enhanced / 3D presets, off
+    // in Original. settings.ini "ignoreLastHarvesters".
+    bool ignoreLastHarvesters = false;
+    // "Show last enemies" (owner 2026-12-09; presentation only, platform/last_enemies.*): when a computer side has no
+    // buildings and at most 5 ground units left, they pulse on the minimap / radar and markers at the screen edge
+    // point at them. Never for human opponents. On in the Enhanced / 3D presets. settings.ini "showLastEnemies".
+    bool showLastEnemies = false;
+    // "Show partner's cursor / pings / camera" (co-op awareness; strategyfun and MrChaser, YouTube co-op stream; the owner;
+    // presentation only, docs/multiplayer.md section 17): an allied player's building placement footprint, map pings and
+    // camera frame on the minimap. On in every preset. settings.ini "showPartnerAwareness".
+    bool showPartnerAwareness = true;
+    // "Confine mouse" (not original; rodion-dolin, GitHub #75 review; App::updateMouseConfine): keeps the pointer inside the
+    // window while the game has the focus - with stereo output inside the eye picture it is in, so it cannot jump to the
+    // other picture and edge scrolling works at that picture's edges. Off by default, not part of a preset. settings.ini
+    // "mouseConfine".
+    bool mouseConfine = false;
+    // "Worms eat thumpers" (X3M, Discord #general 2026-12-05; game World::wormsEatThumpers): Original / On - a worm that
+    // reaches a deployed thumper eats it after a short wait (the original never eats infantry, so the worm only sits
+    // there). A per-game rule (GameStart / SaveMeta / mp_rules::kWormsEatThumpers); on in the Enhanced / 3D presets,
+    // off in Original. settings.ini "wormsEatThumpers".
+    bool wormsEatThumpers = false;
+    // "Free harvester when none left" (Module and TAK02, Discord #suggestions 2026-12-09; game World::freeHarvester):
+    // every side that still owns a refinery but has lost every harvester gets one by carryall after about 20 s. A
+    // per-game rule (GameStart / SaveMeta / mp_rules::kFreeHarvester); on in the Enhanced / 3D presets, off in
+    // Original. settings.ini "freeHarvester".
+    bool freeHarvester = false;
+    // "Co-op enemy strength" (the owner 2026-12-09, after strategyfun and MrChaser's co-op stream; game
+    // World::coopScaleEnemies): the default of the co-op lobbies' "Enemy strength" rule (mp_rules::enemyStrengthOf):
+    // 0 Normal, 1 Co-op (scaled), 2 Hard co-op. Only co-op games use it (versus and single player never). Co-op in
+    // every preset. settings.ini "coopEnemyStrength" (0..2).
+    int coopEnemyStrength = 1;
     // "AI: Modern" (not original; game/ai_modern.cpp): the computer players gather their armies and attack in
-    // massed waves. A per-game rule (GameStart / SaveMeta / mp_rules::kModernAi). Off in every preset for now.
-    // settings.ini "modernAi" (0|1).
+    // massed waves. A per-game rule (GameStart / SaveMeta / mp_rules::kModernAi). On in the Enhanced / 3D presets
+    // since 2026-12-09 (the owner, after strategyfun and MrChaser's co-op stream saw few attacks), off in Original;
+    // Custom keeps the player's choice. settings.ini "modernAi" (0|1), "modernAiRev" (the default migration marker).
     bool modernAi = false;
+    // "Game rules (1998 CD data)" (docs/cd-vs-106.md; formats/rules106.hpp): only with the CD's 1.00 data. Auto = 1.06 in
+    // skirmish and multiplayer (so CD players can play online with 1.06 / Gruntmods players), the data's own 1.00 in the
+    // campaign; Installed = 1.00 everywhere (the original CD experience); V106 = 1.06 everywhere. Saves keep what they
+    // were started with (SaveMeta::cdRules106). settings.ini "cdRules" (auto|1.00|1.06).
+    enum class CdRules : std::uint8_t { Auto, Installed, V106 };
+    CdRules cdRules = CdRules::Auto;
+    // A new game on 1.00 data uses the 1.06 rules (`multiplayerOrSkirmish`: the game's kind).
+    bool cdRules106For(bool multiplayerOrSkirmish) const {
+        return cdRules == CdRules::V106 || (cdRules == CdRules::Auto && multiplayerOrSkirmish);
+    }
     // Smooth camera (not original; docs/STATUS.md "Smooth camera", platform/camera_smooth.hpp):
     // keyboard / edge scrolling accelerates and decelerates, a right-drag pan keeps a little
     // momentum when released, the wheel zoom glides to its target around the cursor, minimap jumps
@@ -606,6 +751,40 @@ struct Settings {
     // Shift + a control group key adds that group to the selection (not original; GitHub #21, C&C style). Modern controls
     // only. settings.ini "shiftAddsGroup".
     bool shiftAddsGroup = true;
+    // "Double-click selects" (not original; TAK02, Discord - World in Conflict style): what a double-click / double tap
+    // on an own unit selects besides it - every own unit of its type on the screen (0, the default and the behaviour
+    // since PR #42) or only those within 5 / 10 / 15 cells of the clicked unit (render/selection.hpp
+    // selectUnitsOfTypeNear). Shift + double-click still takes the whole map. Modern controls, touch and gamepad;
+    // selection only. settings.ini "doubleClickSelect" screen|5|10|15.
+    int doubleClickRadius = 0;
+    // "Double-click selects type" (not original; Slovnoslon, YouTube 2026-12-08): the double-click type selection above
+    // also with the Original mouse controls (the first click selects the unit as in 1998, the second adds its type; the
+    // "Double-click selects" range applies). Off by default so the Original controls stay exact. settings.ini
+    // "doubleClickOriginal".
+    bool doubleClickOriginal = false;
+    static int doubleClickRadiusFrom(const std::string& v) { return v == "5" ? 5 : v == "10" ? 10 : v == "15" ? 15 : 0; }
+    // "Box select harvesters" (not original; l0cal, Discord; Deimos_Fresh, YouTube): Yes = a selection box takes every
+    // own unit in it (as before); No = a box that also holds other units leaves the harvesters and MCVs out (a box with
+    // only harvesters / MCVs still takes them; render/selection.hpp skipEconomyUnits). Modern controls' box (2D and 3D,
+    // also the gamepad / touch box); the Original controls' box stays the 1998 one. settings.ini "boxSelectHarvesters".
+    bool boxSelectHarvesters = true;
+    // "Drag scrolling" (not original; a ModDB guest 2026-12-07; older wishes "Reverse mouse scrolling" / "right-mouse
+    // scrolling like C&C"): how a right-button drag moves the view. Grab = the map follows the pointer (as before);
+    // Push = the view scrolls in the drag's direction, faster the farther the pointer is from where the button went
+    // down (Command & Conquer style). Input only. settings.ini "dragScroll" grab|push|off.
+    enum class DragScroll { Grab, Push, Off };  // Off (owner 2026-12-12, Slovnoslon YouTube): mouse buttons never move the map
+    DragScroll dragScroll = DragScroll::Grab;
+    // The battlefield keys the player changed (Options -> Controls -> Key bindings; platform/keybindings.hpp): settings.ini
+    // "keys.base" and one "key.<action>" line per changed action. Empty = the built-in keys of the mouse scheme in use.
+    KeyMap keys;
+    // The gamepad's buttons (Options -> Controls -> Key bindings, the Gamepad column; platform/gamepad_bindings.hpp):
+    // settings.ini "pad.preset" and one "pad.<action>" line per action that differs from the preset.
+    PadMap pad = padPreset(PadPreset::Default);
+    // TV mode (gamepad / TV remote, docs/gamepad.md): Auto = on for Android TV and for a fullscreen window wider than
+    // 1600 px while a gamepad is the active device; On / Off forced. TV mode: the Enhanced UI one step larger, a larger
+    // cursor and larger button hints. settings.ini "tvMode" (auto|off|on).
+    enum class TvMode { Auto, Off, On };
+    TvMode tvMode = TvMode::Auto;
     // Auto save (not original; GitHub #16): minutes between automatic saves, 0 = off (0 / 5 / 10 / 15); 10 in the
     // Enhanced / 3D presets, off in Original. Three rotating autosave slots beside the ten manual ones, plus one after a
     // won mission; never in multiplayer or during the game-end sequence. settings.ini "autoSave".
@@ -619,7 +798,7 @@ struct Settings {
     bool smoothDriving = false;
     // Building placement (Graphics: 3D with models only; not original; docs/3d-mode.md "Drop-in
     // build-up", "Assemble build-up"): how a placed building's model appears during the original's
-    // build-up time - Rise = out of the rock behind a rising cut (render/buildup_fx.hpp), DropIn = it
+    // build-up time - Rise = up out of the rock (render/building_rise.hpp), DropIn = it
     // comes down folded, lands in a dust cloud and unfolds (render/building_dropin.hpp), Assemble = it
     // is built up from the ground part by part (render/building_assemble.hpp). Render only, same
     // duration. Assemble in the Enhanced / 3D presets, Rise in Original (not part of the preset match).
@@ -657,6 +836,13 @@ struct Settings {
     // translationDir: a Russian PC translation folder ("" = <Dune 2000>/../ru-pc when present).
     std::string language = "en";
     std::string languageText, languageVoices, languageMovies;
+    // The player picked the language (Options / Language page / --language, or a saved language other than English):
+    // "languageChosen". Without a pick a Russian repack's stock text (formats/language.hpp isStockTextRussian) also
+    // switches OpenD2K's own UI text to Russian (lang::uiLanguageFor).
+    bool languageChosen = false;
+    // Data folders whose "your Russian translation is not the original" prompt got "Don't show again" (Menu
+    // ruRepackPrompt; '|'-separated). "ruRepackDismissed".
+    std::string ruRepackDismissed;
     std::string translationDir;
     // The Russian AI voice set (Русский (AI); the ru-ai-voices download or tools/voice/gen_ru_ai.py): a folder holding GAMESFX/*.AUD
     // ("" = <pref path>/Voices/ru-ai). "aiVoicesDir".
@@ -687,15 +873,19 @@ struct Settings {
     // battlefield with a slim top bar, a small transparent radar and the sidebar as a right-edge
     // drawer (Session::phoneLayout); Tablet = the iPad column; Auto = Phone on an iPhone or a screen
     // whose short side is under 500 points, Tablet elsewhere (a Mac stays Tablet: --phone-layout
-    // forces Phone for one run). settings.ini "touchLayout" (auto|phone|tablet).
-    enum class TouchLayout { Auto, Phone, Tablet };
+    // forces Phone for one run). TV (owner 2026-12-06) = the normal layout for a TV: never the phone layout, no on-screen
+    // touch buttons (unless the screen is actually touched), TV mode sizes (docs/gamepad.md); Auto picks it on Android TV
+    // and Apple TV (tvLayout()). settings.ini "touchLayout" (auto|phone|tablet|tv).
+    enum class TouchLayout { Auto, Phone, Tablet, Tv };
     TouchLayout touchLayout = TouchLayout::Auto;
     static const char* touchLayoutName(TouchLayout v) {
-        return v == TouchLayout::Phone ? "phone" : v == TouchLayout::Tablet ? "tablet" : "auto";
+        return v == TouchLayout::Phone ? "phone" : v == TouchLayout::Tablet ? "tablet" : v == TouchLayout::Tv ? "tv" : "auto";
     }
     static TouchLayout touchLayoutFrom(const std::string& v) {
-        return v == "phone" ? TouchLayout::Phone : v == "tablet" ? TouchLayout::Tablet : TouchLayout::Auto;
+        return v == "phone" ? TouchLayout::Phone : v == "tablet" ? TouchLayout::Tablet : v == "tv" ? TouchLayout::Tv : TouchLayout::Auto;
     }
+    // The TV layout is in use: chosen, or Auto on a TV (Android TV / Apple TV).
+    bool tvLayout() const;
     // Phone layout UI size: the top bar icons ~22 / 26 / 30 points (touch areas stay >= 44).
     // settings.ini "phoneUiSize" (tiny|small|normal).
     enum class PhoneUiSize { Tiny, Small, Normal };
@@ -722,11 +912,26 @@ struct Settings {
     // 0x00RRGGBB; 0 = the preset skirmishColour above.
     int customColour = 0;
     bool skirmishCrates = false;
+    // Team skirmish (not original; the Enhanced skirmish lobby's Players table): the player's team (0 none, 1..4)
+    // and per computer player (up to 7) house (-1 random), colour (-1 automatic), team and AI difficulty
+    // (-1 = skirmishDifficulty). Saved as "skirmishAiSlots=h,c,t,d;h,c,t,d;...".
+    struct SkirmishAiSlot {
+        int house = -1, color = -1, team = 0, difficulty = -1;
+    };
+    int skirmishTeam = 0;
+    std::array<SkirmishAiSlot, 7> skirmishAiSlots{};
     std::string playerName = "Player";
     // Multiplayer page (docs/multiplayer.md Phase C): the last address joined, the host's port and mode
     // (0 Versus, 1 Co-op skirmish, 2 Co-op mission).
     std::string mpLastIp;
     int mpPort = 47100, mpMode = 0;
+    // The host's last lobby per mode (net/lobby_memory.hpp; docs/multiplayer.md section 15): every value and rule, the
+    // map / mission, the computer rows. Used when the next room is hosted (LAN or online); "" = nothing remembered (the
+    // lobby then starts from the gameplay options, as before 0.0.6). settings.ini "mpLobbyVersus" / "mpLobbyCoop" /
+    // "mpLobbyMission". mpLobby(mode) picks one by Settings::mpMode's numbering.
+    std::string mpLobbyVersus, mpLobbyCoop, mpLobbyMission;
+    std::string& mpLobby(int mode) { return mode == 2 ? mpLobbyMission : mode == 1 ? mpLobbyCoop : mpLobbyVersus; }
+    const std::string& mpLobby(int mode) const { return mode == 2 ? mpLobbyMission : mode == 1 ? mpLobbyCoop : mpLobbyVersus; }
     // Internet play (docs/online-play.md): the online servers, one per region ("US=host:port,EU=...";
     // empty = the built-in list net::defaultRegions(), not live until the owner deploys server/deploy), the
     // hosting region ("" = automatic: the lowest ping), whether a hosted room is listed (public) or joined by
@@ -762,6 +967,8 @@ struct Settings {
 
     static std::string path();  // empty if SDL has no pref path
     static Settings load();
+    // The settings.ini text as load() reads it (the new-player defaults are load()'s; this is a file that exists).
+    static Settings read(std::istream& in);
     bool save() const;
     void write(std::ostream& out) const;  // the settings.ini text (save(); the safe start mode compares it)
 };

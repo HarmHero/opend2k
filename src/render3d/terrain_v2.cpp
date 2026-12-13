@@ -19,6 +19,7 @@
 #include <atomic>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -252,6 +253,7 @@ bool DesignedTerrain::ensurePhoto() {
 }
 
 DesignedTerrain::~DesignedTerrain() {
+    if (cullTB_) SDL_ReleaseGPUTransferBuffer(dev_, cullTB_);
     for (SDL_GPUBuffer* b : {viewVB_, shadowVB_})
         if (b) SDL_ReleaseGPUBuffer(dev_, b);
     for (SDL_GPUTexture* t : {albedoArr_, normalArr_, rockArr_, splatATex_, splatBTex_, spiceTex_, guideTex_})
@@ -268,6 +270,56 @@ DesignedTerrain::~DesignedTerrain() {
     if (matSampler_) SDL_ReleaseGPUSampler(dev_, matSampler_);
 }
 
+namespace {
+
+// The images loadAssets() reads (file, channels), keyed "file|channels".
+std::vector<std::pair<fs::path, int>> assetImages(const std::string& dir) {
+    std::vector<std::pair<fs::path, int>> want;
+    for (int m = 0; m < DesignedTerrain::kLayers; ++m) {
+        const fs::path d = fs::path(dir) / "materials" / kMaterialDirs[m];
+        want.insert(want.end(), {{d / "albedo.jpg", 3}, {d / "normal.jpg", 3}, {d / "height.jpg", 1}, {d / "ao.jpg", 1}});
+    }
+    for (int r = 0; r < DesignedTerrain::kRockTypes; ++r) want.emplace_back((fs::path(dir) / "rocks" / kRockNames[r]).replace_extension(".jpg"), 4);
+    return want;
+}
+std::string imageKey(const fs::path& f, int ch) { return f.string() + "|" + std::to_string(ch); }
+
+// Decodes `want` on up to 8 threads into `decoded` (its entries made first, so the workers only fill them).
+void decodeImages(const std::vector<std::pair<fs::path, int>>& want, int size, std::map<std::string, std::vector<std::uint8_t>>& decoded) {
+    for (const auto& [f, ch] : want) decoded[imageKey(f, ch)];
+    std::atomic<std::size_t> next{0};
+    auto worker = [&] {
+        for (std::size_t j; (j = next.fetch_add(1)) < want.size();)
+            decoded[imageKey(want[j].first, want[j].second)] = loadImage(want[j].first, want[j].second, size);
+    };
+    std::vector<std::thread> pool;
+    const unsigned n = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    for (unsigned t = 1; t < n; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+}
+
+std::mutex gPrefetchMutex;
+std::map<std::string, std::vector<std::uint8_t>> gPrefetched;  // DesignedTerrain::prefetchAssets()
+
+}  // namespace
+
+void DesignedTerrain::prefetchAssets() {
+    const std::string dir = assetsDir();
+    if (dir.empty()) return;
+    const Uint64 t0 = SDL_GetTicksNS();
+    std::map<std::string, std::vector<std::uint8_t>> decoded;
+    decodeImages(assetImages(dir), kTex, decoded);
+    std::lock_guard lock(gPrefetchMutex);
+    gPrefetched = std::move(decoded);
+    SDL_Log("3D terrain: Designed - textures decoded ahead in %.0f ms", double(SDL_GetTicksNS() - t0) / 1e6);
+}
+
+void DesignedTerrain::dropPrefetchedAssets() {
+    std::lock_guard lock(gPrefetchMutex);
+    gPrefetched.clear();
+}
+
 bool DesignedTerrain::loadAssets() {
     const std::string dir = assetsDir();
     if (dir.empty()) {
@@ -275,30 +327,28 @@ bool DesignedTerrain::loadAssets() {
         return false;
     }
     const Uint64 t0 = SDL_GetTicksNS();
-    // The JPEG decodes are most of the time: all of them run up front on worker threads, the loops
-    // below take the results (the same images as decoding them in order).
+    // The JPEG decodes are most of the time: all of them run up front on worker threads (or ran ahead:
+    // prefetchAssets), the loops below take the results (the same images as decoding them in order).
     std::map<std::string, std::vector<std::uint8_t>> decoded;
     {
-        std::vector<std::pair<fs::path, int>> want;
-        for (int m = 0; m < kLayers; ++m) {
-            const fs::path d = fs::path(dir) / "materials" / kMaterialDirs[m];
-            want.insert(want.end(), {{d / "albedo.jpg", 3}, {d / "normal.jpg", 3}, {d / "height.jpg", 1}, {d / "ao.jpg", 1}});
+        std::vector<std::pair<fs::path, int>> want = assetImages(dir);
+        {
+            std::lock_guard lock(gPrefetchMutex);
+            for (auto it = want.begin(); it != want.end();) {
+                auto p = gPrefetched.find(imageKey(it->first, it->second));
+                if (p == gPrefetched.end()) {
+                    ++it;
+                    continue;
+                }
+                decoded[p->first] = std::move(p->second);
+                gPrefetched.erase(p);
+                it = want.erase(it);
+            }
         }
-        for (int r = 0; r < kRockTypes; ++r) want.emplace_back((fs::path(dir) / "rocks" / kRockNames[r]).replace_extension(".jpg"), 4);
-        for (const auto& [f, ch] : want) decoded[f.string() + "|" + std::to_string(ch)];
-        std::atomic<std::size_t> next{0};
-        auto worker = [&] {
-            for (std::size_t j; (j = next.fetch_add(1)) < want.size();)
-                decoded[want[j].first.string() + "|" + std::to_string(want[j].second)] = loadImage(want[j].first, want[j].second, kTex);
-        };
-        std::vector<std::thread> pool;
-        const unsigned n = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-        for (unsigned t = 1; t < n; ++t) pool.emplace_back(worker);
-        worker();
-        for (auto& t : pool) t.join();
+        decodeImages(want, kTex, decoded);
     }
     auto image = [&](const fs::path& f, int ch) {
-        auto it = decoded.find(f.string() + "|" + std::to_string(ch));
+        auto it = decoded.find(imageKey(f, ch));
         return it != decoded.end() ? std::move(it->second) : loadImage(f, ch, kTex);
     };
     for (int m = 0; m < kLayers; ++m) {
@@ -1331,12 +1381,17 @@ void DesignedTerrain::uploadCulled(SDL_GPUCommandBuffer* cmd) {
     if (!viewVB_ && culled_) culled_ = false;
     if (!shadowVB_ && culledShadow_) culledShadow_ = false;
     if (total == 0) return;
-    SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, total, 0};
-    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(dev_, &tbi);
-    auto* p = tb ? static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(dev_, tb, false)) : nullptr;
+    if (!cullTB_ || total > cullTBCap_) {
+        if (cullTB_) SDL_ReleaseGPUTransferBuffer(dev_, cullTB_);
+        Uint32 cap = std::max<Uint32>(4096, cullTBCap_);
+        while (cap < total) cap *= 2;
+        SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, cap, 0};
+        cullTB_ = SDL_CreateGPUTransferBuffer(dev_, &tbi);
+        cullTBCap_ = cullTB_ ? cap : 0;
+    }
+    auto* p = cullTB_ ? static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(dev_, cullTB_, true)) : nullptr;
     if (!p) {
         culled_ = culledShadow_ = false;  // draw them all
-        if (tb) SDL_ReleaseGPUTransferBuffer(dev_, tb);
         return;
     }
     Uint32 off = 0;
@@ -1345,19 +1400,18 @@ void DesignedTerrain::uploadCulled(SDL_GPUCommandBuffer* cmd) {
             std::memcpy(p + off, j.v->data(), j.v->size() * sizeof(RockInst));
             off += Uint32(j.v->size() * sizeof(RockInst));
         }
-    SDL_UnmapGPUTransferBuffer(dev_, tb);
+    SDL_UnmapGPUTransferBuffer(dev_, cullTB_);
     SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
     off = 0;
     for (Job& j : jobs)
         if (j.on && !j.v->empty() && *j.vb) {
             const Uint32 bytes = Uint32(j.v->size() * sizeof(RockInst));
-            SDL_GPUTransferBufferLocation src{tb, off};
+            SDL_GPUTransferBufferLocation src{cullTB_, off};
             SDL_GPUBufferRegion reg{*j.vb, 0, bytes};
-            SDL_UploadToGPUBuffer(cp, &src, &reg, false);
+            SDL_UploadToGPUBuffer(cp, &src, &reg, true);
             off += bytes;
         }
     SDL_EndGPUCopyPass(cp);
-    SDL_ReleaseGPUTransferBuffer(dev_, tb);
 }
 
 void DesignedTerrain::prepare(SDL_GPUCommandBuffer* cmd) {

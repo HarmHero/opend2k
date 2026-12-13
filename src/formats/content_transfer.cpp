@@ -103,6 +103,15 @@ bool transferExtensionAllowed(const std::string& name) {
     return kExt.count(lower(fs::path(name).extension().string())) > 0;
 }
 
+bool isSafeFileName(const std::string& name) { return name.find('/') == std::string::npos && safeComponent(name); }
+
+bool isSafeRelativePath(const std::string& rel) {
+    if (rel.empty() || rel.size() > 240 || rel.front() == '/') return false;
+    for (const std::string& c : splitPath(rel))
+        if (!safeComponent(c)) return false;
+    return true;
+}
+
 std::string sanitizeTransferPath(const std::string& rel) {
     if (rel.empty() || rel.size() > 240 || rel.front() == '/') return {};
     const auto parts = splitPath(rel);
@@ -217,7 +226,7 @@ TransferPlan planTransfer(const TransferManifest& offer, const ContentManifest& 
             if (e.size > kTransferMaxFile) return refuse("the host offered a file over the size limit");
             total += e.size;
         }
-        if (!e.localRel.empty() && (e.localRel.find("..") != std::string::npos || e.localRel.front() == '/')) return refuse("the host's offer is malformed");
+        if (!e.localRel.empty() && !isSafeRelativePath(e.localRel)) return refuse("the host's offer is malformed");
     }
     if (total > kTransferMaxTotal) return refuse("the host offered more than 50 MB");
     std::error_code ec;

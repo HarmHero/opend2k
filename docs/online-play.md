@@ -239,3 +239,16 @@ The lobby's community-content transfer (docs/multiplayer.md section 14) uses the
 (XferRequest / Offer / Chunk / Ack / Cancel / Done) are opaque to the server, which relays them like any other game
 datagram and stores nothing. A relayed peer (`Transport::relayed`) gets 24 KB/s and 16 chunks in flight, well inside the
 per-link relay budget (`relay_kbps = 48`, `relay_packets_per_s = 120`); `kRendezvousVersion` is unchanged.
+
+## Back to lobby (0.0.6, `kMpProtocol` 28): the room server must be redeployed
+
+After a match the host can return the room to its lobby (docs/multiplayer.md section 15): its registration sets the
+open flag (`kRoomOpen`) again. The server (`ServerCore::noteReturnToLobby`) then treats the room as a lobby: listed again
+if public, joinable (members who stayed keep their ids, players who left have freed their places), the match counted as
+ended for the statistics (its length) and the next start counted as a new game; the status reply has a new counter
+`returns_to_lobby`. Compatibility: `kRendezvousVersion` and the wire format are unchanged. An **old server** (0.0.5) already
+refreshes the flags with every registration, so it lists and admits a reopened room too; it only keeps counting the
+first match as running and does not count the rematch. Old clients never reopen a room, so the new server changes
+nothing for them. **The room servers (us / eu / asia) must be redeployed for 0.0.6** (`server/deploy/deploy.sh`) to get
+the statistics right; the game works with the old ones meanwhile. Tests: server_test `testBackToLobby` (a started room
+reopened: listed and joinable again, a left player's place free, the match's length counted, the rematch a new game).

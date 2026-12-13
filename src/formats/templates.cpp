@@ -2,7 +2,10 @@
 
 #include "formats/io.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <stdexcept>
+#include <string>
 #include <cstring>
 
 namespace d2k::formats {
@@ -78,6 +81,73 @@ void computeHouseVersions(Templates& t) {
         }
 }
 
+// Templates.bin may come from a mod, a community campaign or a multiplayer host (the lobby transfer carries
+// CustomCampaignData/.../data/bin): clamp every count to its array and refuse a file whose index fields point outside
+// the tables the game indexes with them. All original and community files checked pass unchanged.
+void sanitize(Templates& t, bool checkIndexes) {
+    auto& b = t.bin;
+    const int nExpl = static_cast<int>(t.explosions.size());
+    b.unitCount = std::min<std::uint8_t>(b.unitCount, kMaxUnitTypes);
+    b.buildingCount = std::min<std::uint8_t>(b.buildingCount, kMaxBuildingTypes);
+    b.unitGroupCount = std::min<std::uint8_t>(b.unitGroupCount, kMaxUnitTypes);
+    b.buildingGroupCount = std::min<std::uint8_t>(b.buildingGroupCount, kMaxBuildingTypes);
+    b.projectileArtCount = std::min<std::uint8_t>(b.projectileArtCount, kMaxWeapons);
+    b.explosionCount = static_cast<std::uint8_t>(std::min<int>(b.explosionCount, nExpl));
+    // TemplatesBin is packed (the file's exact layout): its int fields can sit at odd addresses, so read them into
+    // values before std::clamp (a reference to a misaligned int is undefined behaviour; UBSan, 2026-12-13).
+    b.unitArtCount = std::clamp(int{b.unitArtCount}, 0, kMaxUnitArt);
+    b.buildingArtCount = std::clamp(int{b.buildingArtCount}, 0, kMaxBuildingArt);
+    b.weaponCount = std::clamp(int{b.weaponCount}, 0, kMaxWeapons);
+    b.animationArtCount = std::clamp(int{b.animationArtCount}, 0, nExpl);
+    // Frame counts feed running sums of DATA.R16 indexes: keep them small enough that no sum overflows.
+    constexpr int kMaxFrames = 4096;
+    // By index and by value, never a reference (or a reference to the whole array) into the packed struct.
+#define D2K_CLAMP_FRAMES(arr) \
+    for (std::size_t i = 0; i < sizeof(b.arr) / sizeof(b.arr[0]); ++i) b.arr[i] = std::clamp(int{b.arr[i]}, 0, kMaxFrames)
+    D2K_CLAMP_FRAMES(unitArtAnimationFrames);
+    D2K_CLAMP_FRAMES(unitArtDirectionFrames);
+    D2K_CLAMP_FRAMES(projectileArtDirections);
+    D2K_CLAMP_FRAMES(buildingArtDirections);
+#undef D2K_CLAMP_FRAMES
+    for (auto& v : t.animationArtFrames) v = std::clamp(v, 0, kMaxFrames);
+    // Names are read as C strings.
+    for (auto& n : b.buildingNames) n[sizeof n - 1] = 0;
+    for (auto& n : b.weaponNames) n[sizeof n - 1] = 0;
+    for (auto& n : b.explosionNames) n[sizeof n - 1] = 0;
+    for (auto& n : b.unitNames) n[sizeof n - 1] = 0;
+    for (auto& n : b.unitGroupNames) n[sizeof n - 1] = 0;
+    for (auto& n : b.buildingGroupNames) n[sizeof n - 1] = 0;
+    if (!checkIndexes) return;
+
+    auto bad = [](const char* what, int i) { throw std::runtime_error("Templates.bin: " + std::string(what) + " out of range in entry " + std::to_string(i)); };
+    auto inRange = [](int v, int lo, int hi) { return v >= lo && v < hi; };
+    auto weaponOk = [&](int w) { return w == -1 || inRange(w, 0, kMaxWeapons); };
+    auto explOk = [&](int e) { return e == -1 || inRange(e, 0, nExpl); };
+    auto groupOk = [&](int g) { return g == -1 || inRange(g, 0, kMaxBuildingTypes); };
+    for (int i = 0; i < kMaxUnitTypes; ++i) {
+        const UnitTemplate& u = b.units[i];
+        if (u.unitGroup >= kMaxUnitTypes) bad("unit group", i);
+        if (!weaponOk(u.primaryWeapon) || !weaponOk(u.secondaryWeapon)) bad("unit weapon", i);
+        if (!explOk(u.deathExplosion) || !explOk(u.muzzleFlashExplosion)) bad("unit explosion", i);
+        if (!inRange(u.unitArt, -1, kMaxUnitArt) || !inRange(u.barrelArt, -1, kMaxUnitArt)) bad("unit art", i);
+        if (!groupOk(u.prereq1BuildingGroup) || !groupOk(u.prereq2BuildingGroup)) bad("unit prerequisite", i);
+    }
+    for (int i = 0; i < kMaxBuildingTypes; ++i) {
+        const BuildingTemplate& u = b.buildings[i];
+        if (u.buildingGroup >= kMaxBuildingTypes) bad("building group", i);
+        if (u.buildupArt >= kMaxBuildingTypes || u.buildingAnimation >= kMaxBuildingTypes) bad("building animation", i);
+        if (!weaponOk(u.primaryWeapon) || !weaponOk(u.secondaryWeapon)) bad("building weapon", i);
+        if (!explOk(u.deathExplosion) || !explOk(u.muzzleFlashExplosion)) bad("building explosion", i);
+        if (!inRange(u.buildingArt, -1, kMaxBuildingArt) || !inRange(u.barrelArt, -1, kMaxBuildingArt)) bad("building art", i);
+        if (!groupOk(u.prereq1BuildingGroup) || !groupOk(u.prereq2BuildingGroup)) bad("building prerequisite", i);
+    }
+    for (int i = 0; i < kMaxWeapons; ++i) {
+        const WeaponTemplate& w = b.weapons[i];
+        if (w.projectileArt >= kMaxWeapons) bad("weapon projectile art", i);
+        if (!explOk(w.hitExplosion) || !explOk(w.trailExplosion)) bad("weapon explosion", i);
+    }
+}
+
 }  // namespace
 
 const UnitTemplate* Templates::unitFor(int group, int house) const {
@@ -105,8 +175,8 @@ Templates parseTemplates(std::span<const std::uint8_t> data) {
     for (int i = 0; i < kMaxOrigExplosions; ++i) {
         t.explosions.push_back(b.explosions[i]);
         t.explosionNames.emplace_back(b.explosionNames[i], strnlen(b.explosionNames[i], 50));
-        t.animationArtFrames.push_back(b.animationArtFrames[i]);
-        t.animationArtFlags.push_back(b.animationArtFlags[i]);
+        t.animationArtFrames.push_back(std::int32_t{b.animationArtFrames[i]});  // by value: packed members
+        t.animationArtFlags.push_back(std::uint32_t{b.animationArtFlags[i]});
     }
     if (extended) {
         // Extension block order (D2kEditor load_templates_bin): definitions, names, frames, flags.
@@ -125,11 +195,25 @@ Templates parseTemplates(std::span<const std::uint8_t> data) {
         for (int i = 0; i < n; ++i) t.animationArtFrames.push_back(rd.i32());
         for (int i = 0; i < n; ++i) t.animationArtFlags.push_back(rd.u32());
     }
+    sanitize(t, true);
     computeImageIndexes(t);
     computeHouseVersions(t);
     return t;
 }
 
 Templates loadTemplates(const std::string& path) { return parseTemplates(readFile(path)); }
+
+void recomputeDerived(Templates& t) {
+    const auto& b = t.bin;
+    for (int i = 0; i < kMaxOrigExplosions && i < static_cast<int>(t.explosions.size()); ++i) {
+        t.explosions[std::size_t(i)] = b.explosions[i];
+        t.explosionNames[std::size_t(i)].assign(b.explosionNames[i], strnlen(b.explosionNames[i], 50));
+        t.animationArtFrames[std::size_t(i)] = b.animationArtFrames[i];
+        t.animationArtFlags[std::size_t(i)] = b.animationArtFlags[i];
+    }
+    sanitize(t, false);  // (our own edits of a loaded file: the counts only)
+    computeImageIndexes(t);
+    computeHouseVersions(t);
+}
 
 }  // namespace d2k::formats

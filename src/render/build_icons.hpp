@@ -8,8 +8,8 @@
 
 namespace d2k::render {
 
-// Palace weapons and the air strike (behaviours 4/9/10/12) are built automatically.
-inline bool specialBuildUnit(int behaviour) { return behaviour == 4 || behaviour == 9 || behaviour == 10 || behaviour == 12; }
+// Palace weapons and the air strike (behaviours 4/9/10/12; the Sardaukar drop, not original) are built automatically.
+inline bool specialBuildUnit(int behaviour) { return game::isPalacePower(behaviour); }
 
 // Buildings: while one building is in production every other building icon is greyed.
 inline bool buildingIconGreyed(const game::QueueState& q, int type) { return q.active && q.type != type; }

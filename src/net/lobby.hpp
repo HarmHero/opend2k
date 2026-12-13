@@ -65,6 +65,9 @@ struct LobbyPlayer {
     XferState xfer = XferState::None;
     std::uint8_t xferPct = 0;
     std::uint32_t customRgb = 0;  // a free colour (0x00RRGGBB, formats/colour_ramp.hpp); 0 = the preset `color`
+    // Computer rows (team skirmish, protocol 20): `house` -1 = random (the original), `color` -1 = automatic, and the
+    // AI difficulty 0..2 (-1 = the lobby's LobbySettings::difficulty).
+    int difficulty = -1;
 };
 
 // A player of the saved game the lobby loads (shown; the host's rows take these seats).
@@ -142,6 +145,7 @@ struct LobbyChatLine {
 
 struct LobbyState {
     std::uint32_t version = 0;  // +1 on every change
+    std::uint32_t round = 0;    // +1 every time the room returns to its lobby after a match ("Back to lobby")
     LobbySettings set;
     bool moviePhase = false;           // Cutscenes: Together: the shared intro movie plays for everybody, the game starts when all are done
     bool briefPhase = false;           // the host pressed Start with the briefing rule: everybody is on the briefing screen
@@ -193,6 +197,8 @@ std::vector<int> lobbySeats(const LobbyState& s);
 std::vector<LobbySavedSeat> savedSeatsOf(const game::MpStart& resume);
 // Why the host cannot start yet ("" = it can): not everyone ready, too few players, ...
 std::string lobbyBlocker(const LobbyState& s);
+// At least two sides that fight each other (each non-zero team is one, each player without a team is one).
+bool lobbyHasEnemies(const LobbyState& s);
 // The file check of the human rows: the first player whose files are not the host's (row index, state), -1 = all same
 // (or nothing to check). The menu translates it; lobbyBlocker words it in English.
 int firstFilesProblem(const LobbyState& s, FilesState* what = nullptr);
@@ -216,9 +222,23 @@ formats::ColourVerdict colourVerdict(const LobbyState& s, int row, std::uint32_t
 std::uint32_t rowRgb(const LobbyPlayer& p);
 int firstFreeColour(const LobbyState& s, int row);
 
+// "Back to lobby" after a match (docs/multiplayer.md section 15): the room's lobby again, built from the lobby state the
+// match was started from. The host's row, the computer rows, every rule and the chat stay; round and version go up,
+// nobody is ready, a briefing / movie phase and a loaded save are over. The humans of that match come back with REJOIN
+// (or HELLO) and get their old row back (house, colour, team, start position); players who do not come back leave no
+// row (their slot is free for anyone).
+struct LobbyReturn {
+    LobbyState previous;     // the host's lobby state at the start of the match (with the peers)
+    std::uint64_t nowMs = 0;
+};
+inline constexpr std::uint64_t kReturnWaitMs = 300000;  // how long the lobby keeps a match player's row for its return
+
 class LobbyHost {
 public:
     LobbyHost(Transport& t, LobbySettings set, LobbyPlayer host, std::uint64_t rulesHash);
+    LobbyHost(Transport& t, const LobbyReturn& back, std::uint64_t rulesHash);
+    // The humans of the last match who have not returned yet (names; empty for a new lobby).
+    std::vector<std::string> returning() const;
     // The host's fingerprint of its choice, refreshed in changed() whenever the map / mission changes.
     void setContentResolver(ContentResolver r);
     void poll(std::uint64_t nowMs);
@@ -248,7 +268,13 @@ public:
     // Tells the clients the lobby closed (a few times).
     void close();
     std::vector<std::uint8_t> beacon(std::uint16_t port) const;
-    const std::vector<std::string>& log() const { return log_; }
+    struct LogEntry {
+        enum class Kind { Hosting, Starting, Joined, Left, Disconnected, Removed, Refused };
+        Kind kind;
+        std::string subject;
+        std::string detail;
+    };
+    const std::vector<LogEntry>& log() const { return log_; }
     // The file transfer messages (net/file_transfer.hpp) from a row's machine go here instead of the lobby.
     void setTransferHandler(std::function<void(int peer, MsgType, std::span<const std::uint8_t>)> h) { xfer_ = std::move(h); }
     // Command line (--host --players N): start as soon as this many humans are here and ready.
@@ -275,10 +301,16 @@ private:
     };
     std::vector<Client> clients_;
     std::vector<int> kicked_;  // peers removed by the host (their HELLO gets a refusal)
+    struct Returning {
+        int peer = -1;
+        LobbyPlayer row;
+        std::uint64_t since = 0;
+    };
+    std::vector<Returning> returning_;  // the last match's humans, until they come back (or kReturnWaitMs)
     bool dirty_ = true, started_ = false;
     std::uint32_t readyResetAt_ = 0;  // the version of the last rule change that cleared Ready
     game::MpStart start_;
-    std::vector<std::string> log_;
+    std::vector<LogEntry> log_;
 };
 
 class LobbyClient {
@@ -312,8 +344,15 @@ public:
     int hostPeer() const { return host_; }
     NetConfig config() const;
     void abort(const std::string& reason);
+    // "Back to lobby": this client played the match started from lobby round `round` and returns to the same room. It
+    // sends REJOIN (a host still in the match ignores it) instead of HELLO, waits up to the constructor's timeout for
+    // the host's lobby, and ignores a START until it is in the lobby again.
+    void returning(std::uint32_t round) { rejoin_ = true, round_ = round; }
+    bool isReturning() const { return rejoin_; }
 
 private:
+    bool rejoin_ = false, rejoinIn_ = false;  // rejoinIn_: a lobby state came (the host is in its lobby)
+    std::uint32_t round_ = 0;
     std::function<int(const std::string&)> resolve_;
     std::function<void(MsgType, std::span<const std::uint8_t>)> xfer_;
     ContentResolver content_;

@@ -80,6 +80,7 @@ bool parseItem(const Json& root, const std::string& manifestUrl, ArtPackManifest
     out.licence = str(root, "licence");
     if (out.licence.empty()) out.licence = str(root, "license");
     out.page = str(root, "page");
+    if (!isAbsoluteHttp(out.page)) out.page.clear();  // opened in the browser: never file:// or another scheme
     std::transform(out.sha256.begin(), out.sha256.end(), out.sha256.begin(),
                    [](char c) { return char(std::tolower(static_cast<unsigned char>(c))); });
     if (const Json* s = field(root, "size"); s && s->kind == Json::Number && s->num > 0 && s->num < 1e15 &&
@@ -141,7 +142,7 @@ bool parseArtPackManifest(const std::string& json, const std::string& manifestUr
             item.description = str(e, "description");
             item.requires_ = str(e, "requires");
             item.install = str(e, "install");
-            if (!item.install.empty() && item.install != kInstallAiVoices) continue;  // a kind this game does not know
+            if (!item.install.empty() && !aiVoicesSet(item.install)) continue;  // a kind this game does not know
             if (const Json* f = field(e, "for3d"); f && f->kind == Json::Bool) item.for3d = f->b;
             if (item.minEngine.empty()) item.minEngine = out.minEngine;
             out.extras.push_back(std::move(item));

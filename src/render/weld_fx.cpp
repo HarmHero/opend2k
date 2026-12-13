@@ -174,7 +174,7 @@ void PackAnchors::load(const ArtPack* pack, const formats::Templates& t) {
             else if (k == "overlay") s.overlayOff = val == "off" || val == "0", s.overlayKeep = val == "keep";
             else if (k == "glow") s.glow = val == "blink" ? 1 : val == "pulse" ? 2 : 0;
             else if (k.rfind("anchor.fx_weld", 0) == 0 || k.rfind("anchor.fx_landing", 0) == 0 ||
-                     k.rfind("anchor.fx_work", 0) == 0 || k.rfind("anchor.fx_launch", 0) == 0) {
+                     k.rfind("anchor.fx_work", 0) == 0 || k.rfind("anchor.fx_launch", 0) == 0 || k.rfind("anchor.fx_fire", 0) == 0) {
                 Point p;
                 p.name = k.substr(7);
                 if (std::sscanf(val.c_str(), "%f %f %f %f", &p.dx, &p.z, &p.dy, &p.size) >= 3) s.pts.push_back(p);
@@ -262,7 +262,7 @@ void PackAnchors::load(const ArtPack* pack, const formats::Templates& t) {
         }
     }
     if (!any) types_.clear();
-    else SDL_Log("Art pack: building anchors (fx_weld, fx_landing, fx_work, fx_launch) from models.ini");
+    else SDL_Log("Art pack: building anchors (fx_weld, fx_landing, fx_work, fx_launch, fx_fire) from models.ini");
     if (!anyFlag) overlayOff_.clear(), glowBlink_.clear(), overlayKeep_.clear();
     // Original overlays still drawn over a redesigned main frame (the pack has none of the overlay's
     // frames and the building neither replaces it by weld flashes nor switches it off): a hint for
@@ -370,7 +370,7 @@ bool PackAnchors::buildingAnchors(const game::World& w, int side, int building, 
     out.clear();
     if (types_.empty() ||
         (prefix.rfind("fx_weld", 0) != 0 && prefix.rfind("fx_landing", 0) != 0 && prefix.rfind("fx_work", 0) != 0 &&
-         prefix.rfind("fx_launch", 0) != 0) ||
+         prefix.rfind("fx_launch", 0) != 0 && prefix.rfind("fx_fire", 0) != 0) ||
         side < 0 || side >= int(w.sides().size()))
         return false;
     const auto& sd = w.sides()[std::size_t(side)];

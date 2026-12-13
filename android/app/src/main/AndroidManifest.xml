@@ -10,6 +10,10 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-feature android:name="android.hardware.type.pc" android:required="false" />
+    <!-- Android TV / Google TV (docs/gamepad.md): listed on the TV home screen, playable with a gamepad or an air mouse -->
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- "Send to another device" reads the receiving device's QR code (SDL3 camera API, docs/wifi-receive.md); optional -->
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- the art pack download (Options > Art pack) -->
@@ -17,9 +21,12 @@
     <!-- multiplayer LAN discovery (UDP broadcast beacons; docs/multiplayer.md) -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- "Send to another device": the QR code scanner (SDL asks for it at run time when the page opens the camera) -->
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
+        android:banner="@drawable/banner"
         android:allowBackup="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/AppTheme"
@@ -43,6 +50,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />

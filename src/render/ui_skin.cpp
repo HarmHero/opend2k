@@ -198,6 +198,21 @@ float iconSd(Icon icon, float u, float v) {
         static const std::vector<P2> t = {{0.3f, 0.2f}, {0.8f, 0.5f}, {0.3f, 0.8f}};
         return sdPoly(t, u, v);
     }
+    case Icon::AttackMove:  // a crosshair: ring, four ticks pointing in, the centre dot
+        return std::min({std::abs(sdCircle(u, v, 0.5f, 0.5f, 0.3f)) - 0.05f, sdCapsule(u, v, 0.5f, 0.06f, 0.5f, 0.3f, 0.055f),
+                         sdCapsule(u, v, 0.5f, 0.7f, 0.5f, 0.94f, 0.055f), sdCapsule(u, v, 0.06f, 0.5f, 0.3f, 0.5f, 0.055f),
+                         sdCapsule(u, v, 0.7f, 0.5f, 0.94f, 0.5f, 0.055f), sdCircle(u, v, 0.5f, 0.5f, 0.07f)});
+    case Icon::Rally:
+    case Icon::RallyClear: {  // a pennant on a pole over a ground line (RallyClear: struck through)
+        static const std::vector<P2> flag = {{0.36f, 0.12f}, {0.84f, 0.3f}, {0.36f, 0.48f}};
+        float d = std::min({sdCapsule(u, v, 0.32f, 0.12f, 0.32f, 0.86f, 0.055f), sdPoly(flag, u, v),
+                            sdCapsule(u, v, 0.16f, 0.88f, 0.56f, 0.88f, 0.055f)});
+        if (icon == Icon::RallyClear) {
+            d = std::max(d, -sdCapsule(u, v, 0.14f, 0.14f, 0.86f, 0.86f, 0.12f));
+            d = std::min(d, sdCapsule(u, v, 0.18f, 0.18f, 0.82f, 0.82f, 0.055f));
+        }
+        return d;
+    }
     case Icon::None: break;
     }
     return 1e9f;

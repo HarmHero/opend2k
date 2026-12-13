@@ -140,6 +140,10 @@ private:
     // the surface (a whole chunk straight into its texture; a part or a tile through scratch_ and
     // a copy).
     void bake(SDL_GPUCommandBuffer* cmd, const std::vector<Job>& jobs);
+    // The full bake (a new map, a new light): every chunk, kChunksPerSubmit per command buffer, each
+    // waited for (no single GPU submission long enough to trip a phone driver's job timeout).
+    bool bakeAllChunks();
+    static constexpr std::size_t kChunksPerSubmit = 1;
     // depthRange: the light's depth range; extent: the light frustum's width x height (world px).
     Mat4 fitLight(float x0, float z0, float x1, float z1, float& depthRange, float* extent = nullptr) const;
     bool makeSurfaceTextures(Surface& s);

@@ -32,6 +32,15 @@ public:
     // Streams / switches tracks; volume 0..1.
     void update(Audio& audio, float volume);
     bool empty() const { return files_.empty(); }
+    // "Next music track" (not original; the key / the pause menu's button): ends the current track and starts another one
+    // picked as when a track ends (house-aware pickRandom, never the same twice in a row). The new track plays at the next
+    // update() (the volume and mute stay the caller's). Returns the new track's display name, "" when nothing changed (no
+    // music files, or only one track to choose from).
+    std::string next();
+    // The playing track's name for the player: the file's own spelling, '_' as space, an all-caps / all-lowercase stem
+    // as a capitalised word ("ARAKATAK" -> "Arakatak"). "" = silence.
+    std::string currentName() const;
+    static std::string prettyTrackName(const std::string& stem);
 
     // FUN_00481700: is `file` (e.g. "atregain.aud") in the random list of `house`?
     static bool trackForHouse(int house, const std::string& file);

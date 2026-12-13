@@ -146,7 +146,9 @@ def build(damaged=False):
     # two house-colour panels (parallelograms: their long edges run east-west), a lower ledge along the south-west
     wc, wa, wl, ww, wz = P["wing_c"], P["wing_ang"], P["wing_hl"], P["wing_hw"], P["wing_z"]
     main.append(K.obox("wing_foot", along(wc, wa, 8.0, 3.5), wa, wl - 7.5, ww - 2.5, 0.0, 2.6, "foot", 0.3))
-    main.append(K.obox("wing_ledge", along(wc, wa, 16.0, -1.0), wa, wl - 16.0, ww + 1.0, 0.0, wz - 4.0, "stone_dk", 1.2))
+    # (the ledge's east end and north-east side stop 0.5 px inside the block: flush with the block's faces they
+    # z-fought in 3D - the end wall with the three vents flickered while the camera turned)
+    main.append(K.obox("wing_ledge", along(wc, wa, 15.75, -1.25), wa, wl - 16.25, ww + 0.75, 0.0, wz - 4.0, "stone_dk", 1.2))
     main.append(K.obox("wing_block", along(wc, wa, 8.0, 3.5), wa, wl - 8.0, ww - 3.5, 2.0, wz, "block_dk", 1.0))
     main.append(K.obox("wing_rim", along(wc, wa, 8.0, 3.5), wa, wl - 7.7, ww - 3.2, wz - 0.9, wz + 0.5, "rim", 0.25))
     main.append(K.obox("wing_roof", along(wc, wa, 8.0, -0.5), wa, wl - 9.6, 7.0, wz, wz + 0.9, "stone_dk", 0.2))

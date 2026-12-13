@@ -671,37 +671,107 @@ void World::coopAddPartner(const CoopPartnerSetup& p) {
     mp_.coopPartner = static_cast<std::uint8_t>(side);
 }
 
-void World::coopScaleEnemies() {
+void World::coopScaleEnemies(int level, bool ownBase) {
+    namespace r = mp_rules;
+    if (level == r::kEnemyNormal && !ownBase) return;  // Normal without Own base: nothing (as before the rule)
+    // Credits + cash * num / 4, build rate intervals - v / rateDiv, attack strength + a * pct / 100 (Own base: + a / 4,
+    // its formula from before the rule).
+    int creditsQuarters = 2, rateDiv = 3, attackPct = 0;  // Own base (Normal or Co-op): x1.5, x2/3, +25 %
+    if (level == r::kEnemyHardCoop) {
+        creditsQuarters = 3, rateDiv = 2, attackPct = 30;
+    } else if (!ownBase) {
+        creditsQuarters = 1, rateDiv = 4, attackPct = 15;
+    }
     for (int s = 0; s < kMaxSides; ++s) {
         if (!ai_[s].enabled() || isHuman(s) || !hostileToHuman(s)) continue;
         Side& S = sides_[s];
-        S.cash += S.cash / 2;
+        S.cash += creditsQuarters == 2 ? S.cash / 2 : S.cash * creditsQuarters / 4;
         AiState& a = ai_[s];
         const auto faster = [&](std::size_t off) {
             const std::uint32_t v = a.get<std::uint32_t>(off);
-            a.set<std::uint32_t>(off, std::max<std::uint32_t>(1, v - v / 3));
+            a.set<std::uint32_t>(off, std::max<std::uint32_t>(1, v - v / static_cast<std::uint32_t>(rateDiv)));
         };
         faster(0x1d2c);  // UnitBuildRate
         faster(0xf28);   // EmergencyBuildRate
-        a.b(0xf3d) = static_cast<std::uint8_t>(std::min(100, a.b(0xf3d) + a.b(0xf3d) / 4));  // AttackBuildingStrength %
+        const int str = a.b(0xf3d);
+        const int more = attackPct == 0 ? str / 4 : str * attackPct / 100;
+        a.b(0xf3d) = static_cast<std::uint8_t>(std::min(100, str + more));  // AttackBuildingStrength %
     }
+    if (level != r::kEnemyNormal) coopCopyStartingUnits(level);
 }
 
-// Co-op / multiplayer campaign: the free replacement harvester of every human side except the
-// mission's own (docs/multiplayer.md "Harvester replacement"). In the original this is a
-// mission-script rule, not an engine one (the only engine path is the refinery's free harvester,
-// ModelAddBuilding 0x4563b0): an event `Reinforcement(harvester) side=<player>` with the conditions
-// [not Base Destroyed(player)] [not Unit Exists(harvester, player)] [Timer % N] [Flag], e.g.
-// _H5V1.MIS e3..e5, E4V1 "every500 had_harv" (extended: also needs a refinery). Its side is the
-// player's, so the partner (own base) and the played ally never matched it. Here the same event
-// found in the mission's script is mirrored for each such human side: every N ticks (the event's
-// Timer), when the side owns a refinery and has no harvester and none on its way, a carryall
-// brings one to the (first) refinery's dock, as for a new refinery.
-void World::coopHarvesterReplacement() {
-    if (!mp_.active || skirmish) return;
-    const int script = scriptSide() & 7;
+namespace {
+// Units "Enemy strength" never copies (aircraft, worms, MCVs, harvesters: their own rules / economy).
+bool coopCopyable(int behaviourId) {
+    switch (behaviourId) {
+    case behaviour::kHarvester:
+    case behaviour::kCarryall:
+    case behaviour::kSandworm:
+    case behaviour::kMcv:
+    case behaviour::kFrigate:
+    case behaviour::kOrnithopter:
+    case behaviour::kDeathHand:
+    case behaviour::kBird: return false;
+    default: return true;
+    }
+}
+}  // namespace
+
+int World::coopCopyStartingUnits(int level) {
+    if (level != mp_rules::kEnemyCoop && level != mp_rules::kEnemyHardCoop) return 0;
+    int added = 0;
+    for (int s = 0; s < kMaxSides; ++s) {
+        if (isHuman(s) || !hostileToHuman(s) || !sides_[s].participates) continue;
+        Side& S = sides_[s];
+        // The originals first (the copies join the same list), in update order.
+        std::vector<int> originals;
+        for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
+            const Unit& u = S.units[static_cast<std::size_t>(i)];
+            if (!u.alive || u.state == UnitState::Dead || (u.flags & (unit_flags::kCarried | unit_flags::kGone))) continue;
+            if (!coopCopyable(unitTemplate(u).specialBehavior) || (u.flags & unit_flags::kFlying)) continue;
+            originals.push_back(i);
+        }
+        std::array<int, formats::kMaxUnitTypes> seen{};
+        for (int i : originals) {
+            const Unit& u = S.units[static_cast<std::size_t>(i)];
+            const int type = u.type;
+            const int k = seen[static_cast<std::size_t>(type)]++;
+            if (level == mp_rules::kEnemyCoop && (k & 1)) continue;  // every second unit of a type: ceil(N / 2) copies
+            int x = u.blockFromX, y = u.blockFromY;
+            if (!nearestFreeTile(x, y, 4)) continue;
+            const UnitState st = u.state;
+            const int facing = u.facing, turret = u.facingTurret;
+            const int ci = addUnit(s, type, x, y, x, y, 0, 0);
+            Unit* c = unit(s, ci);
+            if (!c) continue;
+            c->facing = facing;
+            c->facingTurret = c->facingTurretTarget = turret;
+            if (st == UnitState::Guarding && c->state != UnitState::Guarding) unitAdjustState(*c, UnitState::Guarding);
+            ++added;
+        }
+    }
+    return added;
+}
+
+std::vector<std::uint8_t> World::coopScaledWave(int side, const std::uint8_t* units, int count) const {
+    std::vector<std::uint8_t> out(units, units + std::max(0, count));
+    const int level = coopWaveLevel();
+    if (level == mp_rules::kEnemyNormal || isHuman(side) || !hostileToHuman(side)) return out;
+    std::array<int, 256> seen{};
+    for (int n = 0; n < count; ++n) {
+        const int k = seen[units[n]]++;
+        if (level == mp_rules::kEnemyCoop && (k & 1)) continue;  // 1.5x, rounded up per type
+        out.push_back(units[n]);
+    }
+    return out;
+}
+
+// The mission script's harvester replacement rule for `side` (see coopHarvesterReplacement): an event
+// `Reinforcement(harvesters only) side=<side>` with a [not Unit Exists(harvester, side)] condition; its Timer
+// period (500 when it has none). 0 = the script has no such event.
+std::uint32_t World::scriptedHarvesterPeriod(int side) const {
+    const int script = side & 7;
     const auto& T = rules_.templates->bin;
-    const int harvGroup = static_cast<std::uint8_t>(T.groupIds[group_ids::kHarvester]);
     auto isHarvType = [&](int type) {
         return type >= 0 && type < formats::kMaxUnitTypes && T.units[type].specialBehavior == behaviour::kHarvester;
     };
@@ -748,6 +818,28 @@ void World::coopHarvesterReplacement() {
             if (period) break;
         }
     }
+    return period;
+}
+
+// Co-op / multiplayer campaign: the free replacement harvester of every human side except the
+// mission's own (docs/multiplayer.md "Harvester replacement"). In the original this is a
+// mission-script rule, not an engine one (the only engine path is the refinery's free harvester,
+// ModelAddBuilding 0x4563b0): an event `Reinforcement(harvester) side=<player>` with the conditions
+// [not Base Destroyed(player)] [not Unit Exists(harvester, player)] [Timer % N] [Flag], e.g.
+// _H5V1.MIS e3..e5, E4V1 "every500 had_harv" (extended: also needs a refinery). Its side is the
+// player's, so the partner (own base) and the played ally never matched it. Here the same event
+// found in the mission's script is mirrored for each such human side: every N ticks (the event's
+// Timer), when the side owns a refinery and has no harvester and none on its way, a carryall
+// brings one to the (first) refinery's dock, as for a new refinery.
+void World::coopHarvesterReplacement() {
+    if (!mp_.active || skirmish) return;
+    const int script = scriptSide() & 7;
+    const auto& T = rules_.templates->bin;
+    const int harvGroup = static_cast<std::uint8_t>(T.groupIds[group_ids::kHarvester]);
+    auto isHarvType = [&](int type) {
+        return type >= 0 && type < formats::kMaxUnitTypes && T.units[type].specialBehavior == behaviour::kHarvester;
+    };
+    const std::uint32_t period = scriptedHarvesterPeriod(script);
     if (period == 0 || gameTicks_ == 0 || gameTicks_ % period != 0) return;
     for (int h = 0; h < kMaxSides; ++h) {
         if (h == script || !isHuman(h)) continue;
@@ -765,8 +857,56 @@ void World::coopHarvesterReplacement() {
                     if (d.units[k] != 0xfe && isHarvType(d.units[k])) have = true;
         if (have) continue;
         const Building& b = S.buildings[static_cast<std::size_t>(refinery)];
-        queueDelivery(S, b.posX / 65536 / 32 + 2, b.posY / 65536 / 32 + 1, harvGroup, 1, 0);
+        // The dock in tiles, as ModelAddBuilding's (x + 2, y + 1); PosY includes the art height (it used to give a
+        // tile 3 rows below the dock, where a building put up later could sit).
+        queueDelivery(S, b.tileX + 2, b.tileY + 1, harvGroup, 1, 0);
     }
+}
+
+bool World::harvesterOnItsWay(const Side& S) const {
+    const auto& T = rules_.templates->bin;
+    auto isHarvType = [&](int type) {
+        return type >= 0 && type < formats::kMaxUnitTypes && T.units[type].specialBehavior == behaviour::kHarvester;
+    };
+    for (int i = S.firstUnit; i != -1; i = S.nextObject(i))
+        if (unitTemplate(S.units[i]).specialBehavior == behaviour::kHarvester && S.units[i].state != UnitState::Dead) return true;
+    for (const Delivery& d : S.deliveries)  // a carryall (a new refinery's, a scripted replacement) or a frigate
+        if (d.active)
+            for (int k = 0; k < 40 && d.units[k] != 0xff; ++k)
+                if (d.units[k] != 0xfe && isHarvType(d.units[k])) return true;
+    return false;
+}
+
+// "Free harvester when none left" (not original; Module and TAK02, Discord #suggestions 2026-12-09). Side s is
+// looked at on the ticks where (gameTicks & 7) == s: it needs one while it owns a standing refinery and has no
+// harvester alive and none in an active delivery. The first such look starts its wait (freeHarvesterSince_); a look
+// kFreeHarvesterDelay ticks later that still finds it in need sends the carryall with one harvester to the first
+// refinery's dock, as ModelAddBuilding does for a new refinery (that delivery is then "on its way", so there is no
+// second one). A side whose mission script replaces its harvester itself (scriptedHarvesterPeriod) is left to the
+// script. Fixed order, no RNG.
+void World::freeHarvesterCheck() {
+    if (!freeHarvester_) return;
+    const int s = static_cast<int>(gameTicks_ & 7);
+    Side& S = sides_[s];
+    std::uint32_t& since = freeHarvesterSince_[static_cast<std::size_t>(s)];
+    int refinery = -1;
+    if (S.participates)
+        for (int i = S.firstBuilding; i != -1 && refinery < 0; i = S.nextObject(i)) {
+            const Building& b = S.buildings[static_cast<std::size_t>(i)];
+            if (b.state != 17 && buildingTemplate(b).specialBehavior == building_behaviour::kRefinery) refinery = i;
+        }
+    if (refinery < 0 || harvesterOnItsWay(S) || (!skirmish && scriptedHarvesterPeriod(s) != 0)) {
+        since = 0;
+        return;
+    }
+    if (since == 0) {
+        since = gameTicks_;
+        return;
+    }
+    if (gameTicks_ - since < kFreeHarvesterDelay) return;
+    since = 0;
+    const Building& b = S.buildings[static_cast<std::size_t>(refinery)];
+    queueDelivery(S, b.tileX + 2, b.tileY + 1, static_cast<std::uint8_t>(rules_.templates->bin.groupIds[group_ids::kHarvester]), 1, 0);
 }
 
 }  // namespace d2k::game

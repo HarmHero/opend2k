@@ -86,6 +86,16 @@ void TouchControls::click(Session& s, Ui& ui, float x, float y, int b, SDL_Keymo
 
 void TouchControls::hideMouse(Session& s, Ui& ui) { motion(s, ui, kOffscreen, kOffscreen); }
 
+void TouchControls::showToast(std::string text, Uint64 now, Uint64 ms) {
+    toast_ = std::move(text);
+    toastUntil_ = now + ms;
+}
+
+bool TouchControls::buttonLit(Session& s, int kind) {
+    return (kind > 10 && s.touchGroupUsed(kind - 10)) || (kind == 5 && s.classicPeek()) ||
+           (kind == 6 && s.tacticallyPaused()) || (kind == 7 && s.attackMoveArmed()) || (kind == 8 && s.rallyArmed());
+}
+
 void TouchControls::tap(Session& s, Ui& ui, float x, float y, Uint64 now) {
     const Session::TouchZone zone = s.touchZone(x, y);
     if (zone == Session::TouchZone::Battlefield && s.touchPlacing()) {
@@ -101,6 +111,13 @@ void TouchControls::tap(Session& s, Ui& ui, float x, float y, Uint64 now) {
         return;
     }
     placeX_ = placeY_ = -1e4f;
+    if (zone == Session::TouchZone::Battlefield && (s.attackMoveArmed() || s.rallyArmed())) {
+        // Armed Attack-move / Rally point (the bar's buttons): this tap is the order, nothing else.
+        lastTapAt_ = 0;
+        click(s, ui, x, y, SDL_BUTTON_LEFT);
+        hideMouse(s, ui);
+        return;
+    }
     const bool dbl = now - lastTapAt_ <= kDoubleTapMs && dist(x, y, lastTapX_, lastTapY_) <= kDoubleTapDist * ppp_;
     lastTapAt_ = dbl ? 0 : now;
     lastTapX_ = x;
@@ -157,7 +174,7 @@ void TouchControls::layoutButtons(Session& s, Ui& ui) {
     SDL_GetWindowSize(SDL_GetRenderWindow(ui.renderer()), &ww, &wh);
     ppp_ = pixelsPerPoint(ui.renderer());
     const float wtp = windowToPixels(ui.renderer());  // window coordinates -> output pixels
-    const float outH = float(wh) * wtp;
+    const float outH = stereoPointer() ? float(logicalFrameOverride().y) : float(wh) * wtp;  // (stereo: the eye's frame)
     if (s.phoneLayout()) {
         // Phone layout: small icons (the UI size) along the bottom-left edge of the safe area; the
         // touch areas are >= 44 points and reach the screen's bottom edge. The menu is in the top bar.
@@ -167,7 +184,12 @@ void TouchControls::layoutButtons(Session& s, Ui& ui) {
         const float gap = std::round(8 * ppp_), minT = 44 * ppp_;
         const float y = sa.y + sa.h - unit_ - std::round(6 * ppp_);
         float x = sa.x + std::round(6 * ppp_);
-        std::vector<int> kinds = {1, 2, 3, 4};
+        const CommandButtons cb = s.commandButtons();
+        std::vector<int> kinds = {1, 2, 3};
+        if (cb.attackMove || s.attackMoveArmed()) kinds.push_back(7);
+        if (cb.rally) kinds.push_back(8);
+        if (cb.clearRally) kinds.push_back(9);
+        kinds.push_back(4);
         if (s.tacticallyPaused() || s.tacticalPauseAvailable()) kinds.push_back(6);  // tactical pause
         if (s.classicPeekAvailable()) kinds.push_back(5);
         for (int g = 1; g <= 5; ++g) kinds.push_back(10 + g);
@@ -192,7 +214,14 @@ void TouchControls::layoutButtons(Session& s, Ui& ui) {
         const char* label;
         int kind;
     };
-    std::vector<Def> defs = {{"Menu", 0}, {"Stop", 1}, {"Deploy", 2}, {"Guard", 3}, {"", 4}};
+    std::vector<Def> defs = {{"Menu", 0}, {"Stop", 1}, {"Deploy", 2}, {"Guard", 3}};
+    // The selection's context buttons (touch_logic.hpp): Attack-move with armed units, Rally point / Clear rally
+    // with one factory.
+    const CommandButtons cb = s.commandButtons();
+    if (cb.attackMove || s.attackMoveArmed()) defs.push_back({"Attack-move", 7});
+    if (cb.rally) defs.push_back({"Rally point", 8});
+    if (cb.clearRally) defs.push_back({"Clear rally", 9});
+    defs.push_back({"", 4});
     // Tactical pause (Settings::tacticalPause): a wide Pause / Resume button after the commands.
     if (s.tacticallyPaused() || s.tacticalPauseAvailable()) defs.push_back({s.tacticallyPaused() ? "Resume" : "Pause", 6});
     // The classic view (Enhanced / 3D, Settings::classicView): hold = original graphics while held,
@@ -200,18 +229,36 @@ void TouchControls::layoutButtons(Session& s, Ui& ui) {
     if (s.classicPeekAvailable()) defs.push_back({"1998", 5});
     for (int g = 1; g <= 5; ++g) defs.push_back({nullptr, 10 + g});
     float x = bf.x + pad;
-    const float y = bf.y + bf.h - unit_ - pad;
+    float y = bf.y + bf.h - unit_ - pad;
+    const float ts = unit_ / 48.0f;
+    std::vector<std::string> labels;
+    std::vector<float> widths;
     for (const Def& d : defs) {
         const bool wide = d.label != nullptr && *d.label;
-        const float w = wide ? unit_ * 1.5f : unit_;
-        if (x + w > bf.x + bf.w - pad) break;
-        std::string label = d.kind == 5 ? std::string(d.label)
-                            : wide      ? std::string(render::tr(d.label))
-                            : d.kind > 10 ? std::to_string(d.kind - 10)
-                                          : std::string();
-        buttons_.push_back({{x, y, w, unit_}, std::move(label), d.kind, {x - 3, y - 3, w + 6, unit_ + 6}});
+        labels.push_back(d.kind == 5 ? std::string(d.label)
+                         : wide      ? std::string(render::tr(d.label))
+                         : d.kind > 10 ? std::to_string(d.kind - 10)
+                                       : std::string());
+        // Wide buttons grow with a long (translated) label.
+        widths.push_back(wide ? std::max(unit_ * 1.5f, std::ceil(ui.textWidth(labels.back(), ts) + 16 * ppp_)) : unit_);
+    }
+    const auto segmentEnd = [](int kind) { return kind == 4 || kind == 5 || kind == 6; };  // groups apart from the commands
+    const float right = bf.x + bf.w - pad;
+    for (std::size_t i = 0; i < defs.size(); ++i) {
+        // Too narrow (Graphics: Original's battlefield on a phone): wrap onto a row above, a block (the commands,
+        // pause, 1998, the groups) as a whole when it fits on one row.
+        float need = widths[i];
+        if (i == 0 || segmentEnd(defs[i - 1].kind))
+            for (std::size_t j = i + 1; j < defs.size() && !segmentEnd(defs[j - 1].kind); ++j) need += gap + widths[j];
+        if (x + need > right && x > bf.x + pad && (x + widths[i] > right || need <= right - bf.x - pad)) {
+            x = bf.x + pad;
+            y -= unit_ + gap;
+            if (y < bf.y + pad) break;
+        }
+        const float w = widths[i];
+        buttons_.push_back({{x, y, w, unit_}, std::move(labels[i]), defs[i].kind, {x - 3, y - 3, w + 6, unit_ + 6}});
         x += w + gap;
-        if (d.kind == 4 || d.kind == 5 || d.kind == 6) x += gap * 2;  // groups apart from the commands
+        if (segmentEnd(defs[i].kind)) x += gap * 2;
     }
 }
 
@@ -242,7 +289,15 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
     // Finger positions are normalised to the window: output pixels like everything else.
     int ww = 0, wh = 0;
     SDL_GetWindowSizeInPixels(win, &ww, &wh);
-    const float x = e.tfinger.x * float(ww), y = e.tfinger.y * float(wh);
+    float x = e.tfinger.x * float(ww), y = e.tfinger.y * float(wh);
+    if (stereoPointer()) {  // stereo: from the eye picture the finger is on (as the mouse: a tap hits what that eye shows)
+        int pw = 0, ph = 0;
+        SDL_GetWindowSize(win, &pw, &ph);
+        if constexpr (kAndroid) SDL_GetWindowSizeInPixels(win, &pw, &ph);  // (Android: window coordinates are pixels)
+        x = e.tfinger.x * float(pw);
+        y = e.tfinger.y * float(ph);
+        windowPointToFrame(win, x, y);
+    }
     const Uint64 now = SDL_GetTicks();
     layoutButtons(s, ui);
 
@@ -374,7 +429,9 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
                 w.wheel.y = dir;
                 w.wheel.mouse_x = f->x0;
                 w.wheel.mouse_y = f->y0;
-                SDL_WarpMouseInWindow(nullptr, f->x0 / windowToPixels(ui.renderer()), f->y0 / windowToPixels(ui.renderer()));  // the wheel handler reads the mouse state (points)
+                float wx = f->x0, wy = f->y0;
+                framePointToWindow(ui.renderer(), wx, wy);
+                SDL_WarpMouseInWindow(nullptr, wx, wy);  // the wheel handler reads the mouse state (points)
                 send(s, ui, w);
             }
             break;
@@ -455,6 +512,16 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
             else if (k == 3) s.touchCommand(Session::TouchCommand::Guard);
             else if (k == 4) s.touchCommand(Session::TouchCommand::Deselect);
             else if (k == 6) s.touchCommand(Session::TouchCommand::TacticalPause);
+            else if (k == 7) {
+                s.touchCommand(Session::TouchCommand::AttackMove);
+                if (s.attackMoveArmed()) showToast(render::tr("Tap the map to attack-move"), now);
+            } else if (k == 8) {
+                s.touchCommand(Session::TouchCommand::Rally);
+                if (s.rallyArmed()) showToast(render::tr("Tap the ground to set the rally point"), now);
+            } else if (k == 9) {
+                s.touchCommand(Session::TouchCommand::ClearRally);
+                showToast(render::tr("Rally point cleared"), now);
+            }
             else if (k > 10) s.touchGroup(k - 10, false);
         }
         pressedBtn_ = -1;
@@ -518,8 +585,7 @@ void TouchControls::update(Session& s, Ui& ui) {
         if (k > 10) {  // hold a group button: make the selection that group
             s.touchGroup(k - 10, true);
             btnLong_ = true;
-            toast_ = render::trf("Group %d set", k - 10);
-            toastUntil_ = now + 1200;
+            showToast(render::trf("Group %d set", k - 10), now);
         }
     }
 }
@@ -535,15 +601,16 @@ void TouchControls::draw(Session& s, Ui& ui) {
         const Btn& b = buttons_[i];
         const bool pressed = int(i) == pressedBtn_;
         const bool group = b.kind > 10;
-        const bool used = (group && s.touchGroupUsed(b.kind - 10)) || (b.kind == 5 && s.classicPeek()) ||
-                          (b.kind == 6 && s.tacticallyPaused());
-        skin->setAlpha(pressed || (b.kind == 6 && s.tacticallyPaused()) ? 1.0f : s.phoneAlpha());
+        const bool used = buttonLit(s, b.kind);
+        const bool armed = (b.kind == 7 || b.kind == 8) && used;  // the armed Attack-move / Rally point: lit, never faded
+        skin->setAlpha(pressed || armed || (b.kind == 6 && s.tacticallyPaused()) ? 1.0f : s.phoneAlpha());
         const render::Colour a = skin->accent();
-        skin->fill(b.r, pressed ? render::Colour{a.r, a.g, a.b, 200} : render::Colour{8, 6, 4, 120});
+        skin->fill(b.r, pressed || armed ? render::Colour{a.r, a.g, a.b, 200} : render::Colour{8, 6, 4, 120});
         skin->outline(b.r, used ? render::Colour{a.r, a.g, a.b, 230} : render::Colour{255, 236, 200, 60}, std::max(1.0f, std::round(ppp_)));
         const render::Colour gc{240, 226, 198, 255};
         const Icon icon = b.kind == 1 ? Icon::Stop : b.kind == 2 ? Icon::Deploy : b.kind == 3 ? Icon::Guard : b.kind == 4 ? Icon::Close
-                          : b.kind == 6 ? (s.tacticallyPaused() ? Icon::Play : Icon::Pause) : Icon::None;
+                          : b.kind == 6 ? (s.tacticallyPaused() ? Icon::Play : Icon::Pause)
+                          : b.kind == 7 ? Icon::AttackMove : b.kind == 8 ? Icon::Rally : b.kind == 9 ? Icon::RallyClear : Icon::None;
         if (icon != Icon::None) {
             const float g = std::round(b.r.h * 0.78f);
             skin->glyph({b.r.x + (b.r.w - g) / 2, b.r.y + (b.r.h - g) / 2, g, g}, icon, gc);
@@ -559,10 +626,10 @@ void TouchControls::draw(Session& s, Ui& ui) {
         const Btn& b = buttons_[i];
         const bool pressed = int(i) == pressedBtn_;
         const bool group = b.kind > 10;
-        const bool used = (group && s.touchGroupUsed(b.kind - 10)) || (b.kind == 5 && s.classicPeek()) ||
-                          (b.kind == 6 && s.tacticallyPaused());
-        ui.fill(b.r, pressed ? Colour{120, 82, 40, 220} : Colour{24, 16, 10, 150});
-        ui.outline(b.r, used ? theme::kAccent : Colour{150, 102, 52, 180}, pressed ? 2.0f : 1.0f);
+        const bool used = buttonLit(s, b.kind);
+        const bool armed = (b.kind == 7 || b.kind == 8) && used;  // the armed Attack-move / Rally point
+        ui.fill(b.r, pressed || armed ? Colour{120, 82, 40, 220} : Colour{24, 16, 10, 150});
+        ui.outline(b.r, used ? theme::kAccent : Colour{150, 102, 52, 180}, pressed || armed ? 2.0f : 1.0f);
         if (b.kind == 4) {  // Deselect: an X
             const Colour c = theme::kText;
             SDL_SetRenderDrawColor(ui.renderer(), c.r, c.g, c.b, c.a);
@@ -586,8 +653,9 @@ void TouchControls::draw(Session& s, Ui& ui) {
         ui.text(p.label, p.r.x + p.r.w / 2, p.r.y + (p.r.h - ui.textHeight(pts)) / 2, theme::kText, pts, Align::Centre);
     }
     if (!toast_.empty() && SDL_GetTicks() < toastUntil_ && !buttons_.empty()) {
-        const SDL_FRect& r = buttons_.front().r;
-        ui.text(toast_, r.x, r.y - ui.textHeight(pts) - 8, theme::kAccent, pts);
+        float top = buttons_.front().r.y;  // above the top row (the tablet bar may wrap)
+        for (const Btn& b : buttons_) top = std::min(top, b.r.y);
+        ui.text(toast_, buttons_.front().r.x, top - ui.textHeight(pts) - 8, theme::kAccent, pts);
     }
 }
 

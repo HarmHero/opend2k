@@ -21,7 +21,8 @@
 // stamps, the picture's settings and framing), so they are made once and remade only when
 // something changes. Work is spread over the menu frames (work(): the map data loads on a worker
 // thread, then one preview game - a Session with its own Settings, drawn into a 640x400 target -
-// renders a few warm-up frames per call); the page shows a placeholder until a picture is ready.
+// renders a few warm-up frames per call); the page shows the closest shipped picture (or a placeholder)
+// with "Rendering preview..." until a picture is ready. Shipped / cached PNGs decode on worker threads.
 // The preview game is dropped a few seconds after the Graphics page closes.
 
 #include "platform/game_options.hpp"
@@ -105,8 +106,9 @@ public:
     // game after a while without requests.
     void work();
     void release();  // a game starts: free the preview game now
-    // Once the three preset pictures are there: queues the common Custom comparisons for `current`
-    // (each picture row's current and next value), once per setup.
+    // Once the three preset pictures are there: looks up the common Custom comparisons for `current`
+    // (each picture row's current and next value), once per setup. Only shipped / disk-cached pictures
+    // are prepared: a prefetch never starts the preview game (it stops the menu while it renders).
     void prefetch(const Settings& current);
 
     // --render-previews OUTDIR: renders the shipped set (see the top) for `current` (the defaults of a
@@ -122,13 +124,26 @@ public:
     static bool showsOriginalArt(const Settings& s);
 
 private:
+    // A PNG (shipped / disk cache) decoded on a worker thread; the texture is made on the main thread.
+    struct PngLoad {
+        std::future<SDL_Surface*> f;
+        std::string file;
+        bool shipped = false;
+        ~PngLoad();
+    };
     struct Entry {
         SDL_Texture* tex = nullptr;
         int w = 0, h = 0;
         Uint64 used = 0;
         bool failed = false, queued = false;
         std::string shipped;  // the shipped PNG of this picture (loaded when first shown)
+        std::shared_ptr<PngLoad> load;  // decoding
     };
+    void startLoad(Entry& e, const std::string& file, bool shipped);
+    bool takeLoad(Entry& e);  // false while decoding; then e.tex is set (or the file was unreadable)
+    void standIn(Picture& p, const Settings& s, PreviewShot shot);
+    std::unordered_map<std::string, std::string> standInFile_;  // shipped key -> the stand-in's file ("" = none)
+    std::unordered_map<std::string, Entry> standIns_;           // by file
     // What the shipped keys depend on beyond the settings (read on a worker thread: ~0.1 s).
     struct Env {
         std::string mapHash;
@@ -165,6 +180,8 @@ private:
     std::string dataDir_, languageKey_, cacheDir_, textLanguage_ = "en";
     // The shipped set: key -> file, on when the index matches this engine's scene version.
     bool shippedOn_ = true;
+    bool noLive_ = false;  // preset(): the standard-profile fallback looks up shipped / cached pictures only
+    bool liveAllowed(const Settings& s) const;
     std::unordered_map<std::string, std::string> shipped_;
     std::future<Env> envLoad_;
     Env env_;
@@ -199,5 +216,8 @@ void drawPreviewCard(Ui& ui, const SDL_FRect& r, const GraphicsPreviews::Picture
 void customPreviewColumn(Ui& ui, GraphicsPreviews& previews, const Settings& s, const PictureProbe& probe, const SDL_FRect& area,
                          float textScale);
 inline void prefetchPreviews(GraphicsPreviews& p, const Settings& s) { p.prefetch(s); }
+// The shipped key closest to `key` (same scene version, framing and graphics mode; the most equal fields), "" = none.
+// The stand-in shown while a picture without a shipped copy is rendered locally.
+std::string closestShippedKey(const std::string& key, const std::unordered_map<std::string, std::string>& shipped);
 
 }  // namespace d2k::platform

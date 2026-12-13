@@ -8,7 +8,8 @@
 // 2D (Enhanced): in the spirit of the 1998 frames (a dark stain and cracks, a heap of rocks over the
 // footprint, the structure breaking out of it while the rubble falls away): a heap of sand-coloured
 // rocks grows on the footprint, the art rises behind a broken, rubble-shaped cut line, the rocks sink
-// and clear as it completes; dust puffs (Modern effects). 3D: model_fs (cyan scan lines, warm band).
+// and clear as it completes; dust puffs (Modern effects). 3D models: Rise from rock (render/building_rise.hpp) rises
+// the model through a clip at the ground; walls / concrete without it: model_fs (cyan scan lines, warm band).
 
 #include "formats/templates.hpp"
 #include "game/world.hpp"

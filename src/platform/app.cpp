@@ -1,6 +1,10 @@
 #include "platform/app.hpp"
+#include "formats/content_manifest.hpp"
+#include "platform/wifi_receive.hpp"
+#include "platform/stereo.hpp"
 #include "render/tex_upload.hpp"
 #include "platform/mp_start.hpp"
+#include "platform/draw_scale.hpp"
 #include "platform/net_game.hpp"
 #include "platform/mp_downloads.hpp"
 #include "platform/mp_files.hpp"
@@ -11,6 +15,7 @@
 #include "platform/app_update.hpp"
 #include "platform/artpack_download.hpp"
 #include "render/mem_stats.hpp"
+#include "render/motion.hpp"
 #include "render/art_pack.hpp"
 
 #include "render/ui_text.hpp"
@@ -22,6 +27,7 @@
 #include "platform/cd_import.hpp"
 #include "platform/installer_import.hpp"
 #include "platform/language.hpp"
+#include "platform/community_menu.hpp"
 #include "platform/log_file.hpp"
 #include "platform/menu.hpp"
 #include "platform/movies.hpp"
@@ -32,6 +38,7 @@
 #include "platform/sim_test.hpp"
 #include "platform/sound_bank.hpp"
 #include "platform/touch_controls.hpp"
+#include "platform/gamepad.hpp"
 #include "platform/ui.hpp"
 #include "render/cursor.hpp"
 #include "render/frame_probe.hpp"
@@ -41,6 +48,7 @@
 #include "platform/mac_display.hpp"
 #include "render/text.hpp"
 #include "render3d/gpu.hpp"
+#include "render3d/gpu_probe.hpp"
 
 #include <ctime>
 #include <cstring>
@@ -87,10 +95,11 @@ App::App(Options opt) : opt_(std::move(opt)) {
     if (!opt_.userDir.empty()) platform::setUserDir(opt_.userDir);  // before anything asks for prefPath()
     // Test / one-frame / recording runs never move a pre-0.0.3 user folder (user_data.hpp).
     if (opt_.smoke || !opt_.menuScreenshot.empty() || opt_.simtest || opt_.soundTest || !opt_.renderPreviews.empty() ||
-        !opt_.screenshot.empty() || !opt_.recordDir.empty() || !opt_.coopTable.empty())
+        !opt_.screenshot.empty() || !opt_.recordDir.empty() || !opt_.coopTable.empty() || opt_.wifiSelftest)
         platform::migrationAllowed() = false;
     settings_ = Settings::load();
-    persist_ = !opt_.smoke && opt_.menuScreenshot.empty() && !opt_.simtest && !opt_.soundTest && opt_.renderPreviews.empty() && opt_.coopTable.empty();
+    persist_ = !opt_.smoke && opt_.menuScreenshot.empty() && !opt_.simtest && !opt_.soundTest && opt_.renderPreviews.empty() &&
+               opt_.coopTable.empty() && !opt_.wifiSelftest;
     // opend2k.log next to settings.ini (log_file.hpp): normal runs only, never one-frame / test / recording runs.
     if (persist_ && opt_.screenshot.empty() && opt_.recordDir.empty() && !std::getenv("D2K_NO_LOG_FILE")) {
         std::string header = std::string("OpenD2K ") + appVersion() + " on " + SDL_GetPlatform() + ", SDL " +
@@ -136,7 +145,7 @@ App::App(Options opt) : opt_(std::move(opt)) {
         settings_ = defaults;
     }
     // iPad: lighter defaults once for A10 / A12-class devices (docs/ios.md "Performance").
-    if (kTouchPlatform && persist_ && settings_.deviceProfile.empty()) {
+    if (kDevicePlatform && persist_ && settings_.deviceProfile.empty()) {
         const DeviceTier tier = deviceTier();
         if (tier == DeviceTier::Low) settings_.applyLiteProfile();
         settings_.deviceProfile = deviceTierName(tier);
@@ -158,6 +167,7 @@ App::App(Options opt) : opt_(std::move(opt)) {
     if (!opt_.graphics.empty())
         settings_.graphics = Settings::parseGraphics(opt_.graphics);
     if (!opt_.models3d.empty()) settings_.models3d = Settings::models3dFrom(opt_.models3d);
+    if (opt_.infantryTurns >= 0) settings_.infantryTurns = opt_.infantryTurns != 0;
     if (!opt_.infantry3d.empty()) settings_.infantry3d = Settings::infantry3dFrom(opt_.infantry3d);
     if (!opt_.modelPack.empty()) settings_.modelPack = opt_.modelPack;
     if (!opt_.terrain3d.empty()) settings_.terrain3d = Settings::terrain3dFrom(opt_.terrain3d);
@@ -168,6 +178,7 @@ App::App(Options opt) : opt_(std::move(opt)) {
     if (!opt_.dustHaze.empty()) settings_.dustHaze = opt_.dustHaze != "off" && opt_.dustHaze != "0";
     if (!opt_.groundDust.empty()) settings_.groundDust = opt_.groundDust != "off" && opt_.groundDust != "0";
     if (!opt_.tiltWithZoom.empty()) settings_.tiltWithZoom = opt_.tiltWithZoom != "off" && opt_.tiltWithZoom != "0";
+    if (!opt_.zoomLimit.empty()) settings_.zoomLimit = Settings::zoomLimitFrom(opt_.zoomLimit);
     if (!opt_.aerialHaze.empty()) settings_.aerialHaze = opt_.aerialHaze != "off" && opt_.aerialHaze != "0";
     if (!opt_.sandDrift.empty()) settings_.sandDrift = opt_.sandDrift != "off" && opt_.sandDrift != "0";
     if (!opt_.mapSurroundings.empty()) {
@@ -202,8 +213,15 @@ App::App(Options opt) : opt_(std::move(opt)) {
             settings_.saturation = std::clamp(sa, Settings::kMinDisplayAdjust, Settings::kMaxDisplayAdjust);
         }
     }
+    if (!opt_.stereo.empty()) settings_.stereo = Settings::stereoFrom(opt_.stereo);
+    if (opt_.stereoSeparation >= 0)
+        settings_.stereoSeparation = std::clamp(opt_.stereoSeparation, Settings::kMinStereoSeparation, Settings::kMaxStereoSeparation);
+    if (opt_.stereoConvergence >= 0)
+        settings_.stereoConvergence = std::clamp(opt_.stereoConvergence, Settings::kMinStereoConvergence, Settings::kMaxStereoConvergence);
+    if (!opt_.stereoSwap.empty()) settings_.stereoSwap = onOff(opt_.stereoSwap);
     if (opt_.msaa > 0) settings_.msaa = opt_.msaa >= 4 ? 4 : opt_.msaa >= 2 ? 2 : 1;
     if (!opt_.resolution3d.empty()) settings_.resolution3d = Settings::resolution3dFrom(opt_.resolution3d);
+    if (!opt_.upscale3d.empty()) settings_.upscale3d = opt_.upscale3d == "sharp" ? Settings::Upscale3D::Sharp : Settings::Upscale3D::Smooth;
     if (opt_.aniso > 0) settings_.aniso = opt_.aniso >= 16 ? 16 : opt_.aniso >= 4 ? 4 : 1;
     if (!opt_.vsync.empty()) settings_.vsync = Settings::vsyncFrom(opt_.vsync);
     if (opt_.fpsLimit >= 0) settings_.fpsLimit = opt_.fpsLimit;
@@ -232,13 +250,19 @@ App::App(Options opt) : opt_(std::move(opt)) {
         settings_.vehicleAnimation =
             opt_.vehicleAnimation == "original" ? Settings::VehicleAnimation::Original : Settings::VehicleAnimation::Modern;
     // Language for this run (--language / --text-language / ... ; platform/language.hpp).
+    // A known code is stored in its canonical form ("ua" -> "uk").
+    auto langCode = [](const std::string& c) {
+        const auto id = formats::lang::fromCode(c);
+        return id ? std::string(formats::lang::code(*id)) : c;
+    };
     if (!opt_.language.empty()) {
-        settings_.language = opt_.language;
+        settings_.language = langCode(opt_.language);
         settings_.languageText = settings_.languageVoices = settings_.languageMovies = "";
+        settings_.languageChosen = true;
     }
-    if (!opt_.textLanguage.empty()) settings_.languageText = opt_.textLanguage;
-    if (!opt_.voicesLanguage.empty()) settings_.languageVoices = opt_.voicesLanguage;
-    if (!opt_.moviesLanguage.empty()) settings_.languageMovies = opt_.moviesLanguage;
+    if (!opt_.textLanguage.empty()) settings_.languageText = langCode(opt_.textLanguage);
+    if (!opt_.voicesLanguage.empty()) settings_.languageVoices = langCode(opt_.voicesLanguage);
+    if (!opt_.moviesLanguage.empty()) settings_.languageMovies = langCode(opt_.moviesLanguage);
     if (!opt_.translationDir.empty()) settings_.translationDir = opt_.translationDir;
     if (!opt_.aiVoicesDir.empty()) settings_.aiVoicesDir = opt_.aiVoicesDir;
     if (formats::lang::ruTextFromCode(opt_.ruText)) settings_.russianText = opt_.ruText;
@@ -255,7 +279,8 @@ App::App(Options opt) : opt_(std::move(opt)) {
     else if (!persist_) settings_.stormLightning = true;
     if (!persist_) {  // option clips / screenshots only: never in a normal run, so never saved
         if (!opt_.healthBars.empty())
-            settings_.healthBars = opt_.healthBars == "always"        ? Settings::HealthBars::Always
+            settings_.healthBars = opt_.healthBars == "hover"         ? Settings::HealthBars::Hover
+                                   : opt_.healthBars == "always"        ? Settings::HealthBars::Always
                                    : opt_.healthBars == "damaged-all" ? Settings::HealthBars::DamagedAll
                                    : opt_.healthBars == "damaged"     ? Settings::HealthBars::Damaged
                                                                       : Settings::HealthBars::Selected;
@@ -338,7 +363,7 @@ void App::startMarker(bool on) {
 
 // Right after SDL_Init(video), before the window and the GPU device exist.
 void App::decideSafeMode() {
-    if (!persist_ || !opt_.screenshot.empty() || !opt_.recordDir.empty() || kTouchPlatform) return;
+    if (!persist_ || !opt_.screenshot.empty() || !opt_.recordDir.empty() || kDevicePlatform) return;
     const std::string dir = prefPath();
     std::error_code ec;
     const bool leftover = !dir.empty() && std::filesystem::exists(std::filesystem::path(dir) / "starting.marker", ec);
@@ -361,13 +386,14 @@ void App::decideSafeMode() {
     }
 #endif
     if (!safeReason_.empty()) {
-        SDL_Log("Safe mode (%s): windowed, Graphics API %s, no 3D / HDR output, render scale 100%%; settings.ini stays as saved "
+        SDL_Log("Safe mode (%s): windowed, Graphics API %s, no 3D / HDR output / stereo, render scale 100%%; settings.ini stays as saved "
                 "until something is changed",
                 safeReason_.c_str(), safeDriver_.empty() ? "auto" : (safeDriver_ + " (the last start used the other)").c_str());
         settings_.fullscreen = false;
         settings_.gpuDriver = "auto";
         settings_.fullscreenScale = 100;
         settings_.hdrOutput = false;
+        settings_.stereo = Settings::Stereo::Off;
         if (settings_.threeD()) settings_.graphics = Settings::Graphics::Enhanced;  // (no 3D)
         safeMode_ = true;
         safeBaseline_ = stableSettingsText(settings_);
@@ -443,7 +469,7 @@ void App::updateWatchdogInfo() {
 }
 
 void App::flushAfterResize() {
-    if (!renderer_ || !window_ || kTouchPlatform || !render3d::gpuDeviceOf(renderer_)) return;  // (others: no backbuffer)
+    if (!renderer_ || !window_ || kDevicePlatform || !render3d::gpuDeviceOf(renderer_)) return;  // (others: no backbuffer)
     int pw = 0, ph = 0;
     SDL_GetWindowSizeInPixels(window_, &pw, &ph);
     if (pw <= 0 || ph <= 0 || (pw == backbufferW_ && ph == backbufferH_)) return;
@@ -529,10 +555,11 @@ void App::applyPresentMode() {
 // linear filtering (an SDL logical presentation: every texture / render target the game makes follows the smaller size).
 // Checked every frame: the output size changes a moment after a fullscreen switch.
 void App::applyRenderScale() {
-    if (!window_ || !renderer_ || kTouchPlatform) return;
-    float want = 1.0f;
+    if (!window_ || !renderer_ || kDevicePlatform) return;
+    // (+ Render: Half where SDL keeps the window in real pixels - Windows / X11: platform/draw_scale.hpp; GitHub #7)
     const bool full = settings_.fullscreen && persist_ && window_mode::isFullscreen(window_);
-    if (full && settings_.fullscreenScale < 100) want = float(settings_.fullscreenScale) / 100.0f;
+    float want = drawScale(settings_.fullscreenScale, full, !renderFull_ && persist_, SDL_GetWindowPixelDensity(window_),
+                           SDL_GetWindowDisplayScale(window_));
     if (const char* f = std::getenv("D2K_FORCE_RENDER_SCALE")) want = std::clamp(float(std::atof(f)) / 100.0f, 0.25f, 1.0f);  // tests
     int ow = 0, oh = 0;
     SDL_GetRenderOutputSize(renderer_, &ow, &oh);
@@ -565,7 +592,7 @@ void App::setFullscreen(bool on) {
 }
 
 bool App::handleFullscreenShortcut(const SDL_Event& e) {
-    if constexpr (kTouchPlatform) {
+    if constexpr (kDevicePlatform) {
         return false;  // iPad / Android: always full screen, no shortcut
     } else {
 #ifdef __APPLE__
@@ -669,7 +696,7 @@ void App::netConnectFrame() {
         if (!startGame(gs)) {
             if (netConnect_) {
                 if (!netConnect_->isHost()) netConnect_->abort("could not start: " + startError_);
-                giveUp(render::trf("Could not start the network game: %s", startError_.c_str()));
+                giveUp(render::trf("Could not start the network game: %s", saveErrorText(startError_).c_str()));
             }
         }
         return;
@@ -721,6 +748,124 @@ int App::runReplayVerify() {
     };
     if (dir.empty()) return fail("no Dune 2000 data folder found (use --data DIR)");
     try {
+        // A desync report folder (net_session.cpp writeDesyncReport: start.bin + orders.bin + info.txt): replay the
+        // game from its start and orders up to the report's tick and print worldSyncHash every 100 ticks, so two
+        // machines (or two builds) can be compared tick by tick (docs/multiplayer.md "Desync detection").
+        if (std::filesystem::is_directory(opt_.replay)) {
+            const std::filesystem::path d(opt_.replay);
+            auto slurp = [&](const char* name) {
+                std::ifstream f(d / name, std::ios::binary);
+                if (!f) throw std::runtime_error(std::string("missing ") + name);
+                return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), {});
+            };
+            game::Replay r;
+            r.start = game::decodeStart(slurp("start.bin"));
+            r.orders = game::decodeOrders(slurp("orders.bin"));
+            std::uint32_t until = 0;
+            {
+                std::ifstream info(d / "info.txt");
+                std::string line;
+                while (std::getline(info, line))
+                    if (line.rfind("tick: ", 0) == 0) until = static_cast<std::uint32_t>(std::stoul(line.substr(6)));
+            }
+            if (until == 0 && !r.orders.empty()) until = r.orders.back().tick;
+            if (std::getenv("D2K_DESYNC_LIST"))
+                for (const auto& o : r.orders)
+                    std::printf("ORDER tick=%u side=%d player=%d seq=%u type=%d unit=%d x=%d y=%d\n", o.tick, int(o.side),
+                                int(o.player), o.seq, int(o.order.kind), int(o.order.unitIndex), int(o.order.x), int(o.order.y));
+            r.endTick = until;
+            GameStart st = gameStartOf(r.start);
+            const GameData g = loadGameData(dir, st);
+            auto w = makeMpWorld(g, r.start);
+            game::ReplayPlayer player(r);
+            // world.bin = this peer's saveWorldState at the snapshot tick: compare it with the replay's world there.
+            std::uint32_t snapTick = 0;
+            {
+                std::ifstream info(d / "info.txt");
+                std::string line;
+                while (std::getline(info, line))
+                    if (auto p = line.find("saveWorldState at tick "); p != std::string::npos)
+                        snapTick = static_cast<std::uint32_t>(std::stoul(line.substr(p + 23)));
+            }
+            std::vector<std::uint8_t> snap;
+            if (snapTick > 0) snap = slurp("world.bin");
+            // D2K_DESYNC_SELECT="tick:side" (check): at that tick select the side's first live unit locally, as a
+            // player clicking it would (Unit::selected is per-peer presentation): the hashes must not change.
+            int selTick = -1, selSide = -1;
+            if (const char* e = std::getenv("D2K_DESYNC_SELECT")) std::sscanf(e, "%d:%d", &selTick, &selSide);
+            // D2K_DESYNC_MOTION=1 (check): run Smooth unit motion's draw-time apply / restore around every tick, as a
+            // drawing peer does (render/motion.*): the hashes must not change.
+            const bool motionCheck = std::getenv("D2K_DESYNC_MOTION") != nullptr;
+            render::MotionInterpolator motion;
+            while (!player.done(*w)) {
+                if (motionCheck) motion.beforeTick(*w);
+                player.step(*w);
+                if (motionCheck)
+                    for (float a : {0.25f, 0.5f, 0.75f}) {
+                        motion.apply(*w, a, 1.0f / 60, nullptr, true);
+                        motion.applyDrawn(*w);
+                        motion.restoreDrawn(*w);
+                        motion.restore(*w);
+                    }
+                if (selSide >= 0 && selSide < game::kMaxSides && int(w->gameTicks()) >= selTick) {
+                    auto& s = w->sides()[std::size_t(selSide)];
+                    for (int i = s.firstUnit; i != -1; i = s.nextObject(i))
+                        if (s.units[std::size_t(i)].state != game::UnitState::Dead) {
+                            s.units[std::size_t(i)].selected = true;
+                            break;
+                        }
+                }
+                if (snapTick > 0 && w->gameTicks() == snapTick) {
+                    const auto mine = game::saveWorldState(*w);
+                    std::size_t first = 0, diffs = 0;
+                    for (std::size_t i = 0; i < std::min(mine.size(), snap.size()); ++i)
+                        if (mine[i] != snap[i] && diffs++ == 0) first = i;
+                    std::printf("DESYNC-REPLAY snapshot tick=%u sizes %zu/%zu differing bytes=%zu first=%zu\n", snapTick,
+                                mine.size(), snap.size(), diffs, first);
+                    for (std::size_t i = 0, n = 0; i < std::min(mine.size(), snap.size()) && n < 12; ++i)
+                        if (mine[i] != snap[i]) {
+                            std::printf("  byte %zu: replay %02x report %02x\n", i, mine[i], snap[i]);
+                            ++n;
+                        }
+                    auto other = makeMpWorld(g, r.start);
+                    game::loadWorldState(*other, snap);
+                    std::printf("DESYNC-REPLAY snapshot sync hash: report %016llx replay %016llx\n",
+                                static_cast<unsigned long long>(game::worldSyncHash(*other)),
+                                static_cast<unsigned long long>(game::worldSyncHash(*w)));
+                }
+                static const int every = std::getenv("D2K_DESYNC_EVERY") ? std::atoi(std::getenv("D2K_DESYNC_EVERY")) : 100;
+                static const int dumpAt = std::getenv("D2K_DESYNC_DUMP") ? std::atoi(std::getenv("D2K_DESYNC_DUMP")) : -1;
+                if (int(w->gameTicks()) == dumpAt)
+                    if (const char* out = std::getenv("D2K_DESYNC_SAVE")) {
+                        const auto bytes = game::saveWorldState(*w);
+                        std::ofstream(out, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+                    }
+                if (int(w->gameTicks()) == dumpAt)  // every live unit / building, for diffing two builds
+                    for (int sd = 0; sd < game::kMaxSides; ++sd) {
+                        const auto& s = w->sides()[std::size_t(sd)];
+                        for (int i = s.firstUnit; i != -1; i = s.nextObject(i)) {
+                            const auto& u = s.units[std::size_t(i)];
+                            std::printf("U %d %d type=%d st=%d pos=%d,%d face=%d tur=%d hp=%d tgt=%d,%d anim=%d flags=%x steps=%d route=%zu:",
+                                        sd, i, int(u.type), int(u.state), u.posX, u.posY, int(u.facing), int(u.facingTurret),
+                                        int(u.health), int(u.targetX), int(u.targetY), int(u.animType), unsigned(u.flags),
+                                        int(u.routeSteps), u.routeX.size());
+                            for (std::size_t k = 0; k < u.routeX.size(); ++k) std::printf(" %d,%d", int(u.routeX[k]), int(u.routeY[k]));
+                            std::printf("\n");
+                        }
+                        for (int i = s.firstBuilding; i != -1; i = s.nextObject(i)) {
+                            const auto& b = s.buildings[std::size_t(i)];
+                            std::printf("B %d %d type=%d hp=%d\n", sd, i, int(b.type), int(b.health));
+                        }
+                        std::printf("S %d credits=%d\n", sd, int(s.cash + s.spice));
+                    }
+                if (int(w->gameTicks()) % every == 0)
+                    std::printf("DESYNC-REPLAY tick=%u hash=%016llx\n", w->gameTicks(),
+                                static_cast<unsigned long long>(game::worldSyncHash(*w)));
+            }
+            std::printf("DESYNC-REPLAY done ticks=%u orders=%zu\n", w->gameTicks(), r.orders.size());
+            std::fflush(stdout);
+            return 0;
+        }
         const game::Replay r = readReplayFile(opt_.replay);
         GameStart st = gameStartOf(r.start);
         const GameData g = loadGameData(dir, st);
@@ -748,6 +893,8 @@ int App::runSimTest() {
     start.map = opt_.map;
     start.tileset = opt_.tileset;
     start.movement = opt_.movement;
+    start.yourHouse = opt_.yourHouse;  // "Your house" (--your-house): the save round trip plays with it
+    if (opt_.cdRules >= 0) start.cdRules106Rule = opt_.cdRules == 1 && formats::dataIsCd100(dir) ? 1 : 0;
     if (opt_.mpSelftest) {  // --mp-selftest: a multiplayer map (default 4PLAY1), 2 humans + 1 AI
         if (start.map == Options::kDefaultMap) start.map = "4PLAY1.MAP";
         start.skirmish = true;
@@ -828,17 +975,38 @@ bool App::initVideo() {
         SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
         SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");  // Back = Escape (the event loop), not "close the app"
     }
+    if constexpr (kTVOS) {
+        // Apple TV (docs/tvos.md): the Siri Remote is a gamepad (touch surface = left stick, click = A, Menu = B;
+        // platform/gamepad.cpp maps Play/Pause to Start), like a paired controller. Controller input generates no UIKit
+        // events (so Menu / B never leave the app mid-game); updateTvMenuButton() allows them at the main menu only,
+        // where the Menu button goes to the Home screen as tvOS expects.
+        SDL_SetHint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, "1");
+        SDL_SetHint(SDL_HINT_APPLE_TV_CONTROLLER_UI_EVENTS, "0");
+        SDL_SetHint(SDL_HINT_APPLE_TV_REMOTE_ALLOW_ROTATION, "0");
+        SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "soloambient");
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Linux desktops: the Wayland app_id / X11 WM_CLASS match the desktop entry (com.opend2k.OpenD2K.desktop,
+    // packaging/flatpak), so the window gets the app's icon and name in the task bar (docs/flathub.md).
+    SDL_SetAppMetadata("OpenD2K", D2K_VERSION, "com.opend2k.OpenD2K");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         SDL_Log("SDL_Init failed: %s", SDL_GetError());
         return false;
     }
+    // Gamepads (platform/gamepad.hpp): normal runs and scripted gamepad tests (one-frame runs stay without devices).
+    // (The scripted runs' window is hidden and never focused: SDL would drop the button presses.)
+    if (!opt_.gamepadScript.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if ((persist_ || !opt_.gamepadScript.empty()) && !SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+        SDL_Log("Gamepad support unavailable: %s", SDL_GetError());
     decideSafeMode();  // (may window the start and drop 3D / HDR output / a forced Graphics API; writes the start marker)
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE;
     if (settings_.fullscreen && persist_) flags |= SDL_WINDOW_FULLSCREEN;
     // One-frame / recording runs (--screenshot, --record, --smoke, --menu-screenshot, --simtest):
     // a hidden window - nothing appears on the screen, no focus, no stray input.
-    if (!persist_) flags |= SDL_WINDOW_HIDDEN;
-    if constexpr (kTouchPlatform) flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
+    // (Apple TV / iPad: the app's only window; hidden it gets no drawable and a one-frame run reads back black.)
+    if (!persist_ && !kDevicePlatform) flags |= SDL_WINDOW_HIDDEN;
+    if constexpr (kDevicePlatform) flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
     // Settings "Render resolution": Full = the display's real pixels (Retina), Half = points.
     // Everything draws in output pixels; mouse events are converted (platform/pointer.hpp).
     renderFull_ = settings_.fullPixelDensity();
@@ -858,7 +1026,7 @@ bool App::initVideo() {
     // (A hidden window - one-frame runs: screenshots, tests - never acquires a swapchain image, so the GPU
     // renderer's backbuffer would keep the one-pixel-short size while the output reports the full size:
     // viewport / scissor past the backbuffer, SDL asserts, Vulkan loses the device. Nothing to show there.)
-    const bool wantHdr = !kTouchPlatform && settings_.hdrOutput && settings_.enhanced() && !d3d12Wanted &&
+    const bool wantHdr = !kDevicePlatform && settings_.hdrOutput && settings_.enhanced() && !d3d12Wanted &&
                          !(flags & SDL_WINDOW_HIDDEN);
     const bool startFull = (flags & SDL_WINDOW_FULLSCREEN) != 0;
     // Windows: always created windowed; the fullscreen follows once the renderer exists and the GPU is known
@@ -894,6 +1062,18 @@ bool App::initVideo() {
         return false;
     }
     SDL_GetWindowSizeInPixels(window_, &backbufferW_, &backbufferH_);  // (the GPU renderer made its backbuffer at this size)
+    // Low-memory devices without BC texture formats: model textures at most 1024 texels (render3d/gpu.hpp).
+    if (kDevicePlatform && deviceTier() == DeviceTier::Low) render3d::setModelTextureLimit(1024);
+    if (!opt_.gpuProbe.empty() || !opt_.gpuProbeDump.empty()) {  // diagnostics (render3d/gpu_probe.hpp): run and quit
+        auto inAppDir = [](std::string p) {  // Apple TV / iPad: a relative name is in the app's own folder (docs/tvos.md)
+            if (kDevicePlatform && std::filesystem::path(p).is_relative() && !prefPath().empty())
+                p = (std::filesystem::path(prefPath()) / p).string();
+            return p;
+        };
+        if (!opt_.gpuProbeDump.empty()) render3d::dumpBuiltinMsl(inAppDir(opt_.gpuProbeDump));
+        if (!opt_.gpuProbe.empty()) render3d::runGpuProbe(render3d::gpuDeviceOf(renderer_), inAppDir(opt_.gpuProbe));
+        return false;
+    }
     SDL_SetWindowMinimumSize(window_, std::min(800, winW), std::min(500, winH - 1));
     {
         SDL_GPUDevice* dev = render3d::gpuDeviceOf(renderer_);
@@ -963,6 +1143,13 @@ bool App::initVideo() {
     updateHdrHeadroom(true);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     applyRenderScale();
+    if (settings_.stereo != Settings::Stereo::Off) {  // Stereo: the logical frame from the start (a game started from the
+                                                      // command line lays itself out before the first frame)
+        int w = 0, h = 0;
+        outputDrawingSize(renderer_, w, h);
+        logicalFrameOverride() = StereoOutput::frameSize(static_cast<StereoOutput::Layout>(settings_.stereo), w, h);
+        stereoLayoutOverride() = static_cast<StereoOutput::Layout>(settings_.stereo);
+    }
     logRendererInfo(renderer_);
     {
         int ww = 0, wh = 0, ow = 0, oh = 0;
@@ -981,6 +1168,15 @@ bool App::initVideo() {
     menu_->setMovies(movies_.get());
     menu_->gameDataRoot = opt_.gameDataRoot;
     touch_ = std::make_unique<TouchControls>(settings_);
+    if (!opt_.padPreset.empty()) settings_.pad = padPreset(opt_.padPreset == "ps1" ? PadPreset::Ps1 : PadPreset::Default);
+    gamepad_ = std::make_unique<Gamepad>(settings_);
+    if (!opt_.gamepadScript.empty()) {
+        std::string script = opt_.gamepadScript;
+        // Apple TV / iPad: a relative name is in the app's own folder (copied there with devicectl, docs/tvos.md).
+        if (kDevicePlatform && std::filesystem::path(script).is_relative() && !prefPath().empty())
+            script = (std::filesystem::path(prefPath()) / script).string();
+        gamepad_->loadScript(script);
+    }
     SDL_AddEventWatch(&App::appEventWatch, this);
     return true;
 }
@@ -1089,10 +1285,11 @@ void App::beginFrame() {
             canvas_ = nullptr;
         }
         render::setScreenTarget(nullptr);
+        beginStereo();
         return;
     }
     int w = 0, h = 0;
-    scaledOutputSize(renderer_, w, h);  // (the logical presentation's size at a fullscreen render scale)
+    outputDrawingSize(renderer_, w, h);  // (the logical presentation's size at a fullscreen render scale)
     float cw = 0, ch = 0;
     if (canvas_) SDL_GetTextureSize(canvas_, &cw, &ch);
     if (!canvas_ || int(cw) != w || int(ch) != h) {
@@ -1101,6 +1298,62 @@ void App::beginFrame() {
     }
     render::setScreenTarget(canvas_);
     SDL_SetRenderTarget(renderer_, canvas_);
+    beginStereo();
+}
+
+// Settings::Stereo and StereoOutput::Layout list the layouts in the same order (App maps one onto the other).
+static_assert(int(StereoOutput::Layout::Off) == int(Settings::Stereo::Off) && int(StereoOutput::Layout::FullSbs) == int(Settings::Stereo::FullSbs) &&
+              int(StereoOutput::Layout::HalfSbs) == int(Settings::Stereo::HalfSbs) &&
+              int(StereoOutput::Layout::SbsAspect) == int(Settings::Stereo::SbsAspect) &&
+              int(StereoOutput::Layout::FullTb) == int(Settings::Stereo::FullTb) && int(StereoOutput::Layout::HalfTb) == int(Settings::Stereo::HalfTb));
+
+// Stereo (Settings::stereo): the frame's screen target becomes the flat layer at the logical frame's size (what
+// every screen lays itself out in: pointer.hpp logicalFrameOverride); off = nothing changes (mono).
+void App::beginStereo() {
+    stereoFrame_ = stereoComposed_ = false;
+    const Settings::Stereo want = renderer_ ? settings_.stereo : Settings::Stereo::Off;
+    if (want == Settings::Stereo::Off) {
+        if (stereo_) {
+            stereo_->release();
+            SDL_Log("Stereo: off");
+        }
+        stereo_.reset();
+        setStereoFrame(nullptr);
+        logicalFrameOverride() = SDL_Point{0, 0};
+        stereoLayoutOverride() = StereoLayout::Off;
+        return;
+    }
+    if (!stereo_) stereo_ = std::make_unique<StereoOutput>(renderer_);
+    int w = 0, h = 0;
+    outputDrawingSize(renderer_, w, h);
+    const StereoOutput::Layout layout = static_cast<StereoOutput::Layout>(want);
+    if (!stereo_->begin(layout, w, h, canvasFrame_, float(settings_.stereoSeparation) / 100.0f,
+                        float(settings_.stereoConvergence) / 100.0f, settings_.stereoSwap)) {
+        setStereoFrame(nullptr);
+        logicalFrameOverride() = SDL_Point{0, 0};
+        stereoLayoutOverride() = StereoLayout::Off;
+        return;
+    }
+    stereoFrame_ = true;
+    setStereoFrame(stereo_.get());
+    logicalFrameOverride() = SDL_Point{stereo_->width(), stereo_->height()};
+    stereoLayoutOverride() = layout;
+    render::setScreenTarget(stereo_->flat());
+    SDL_SetRenderTarget(renderer_, stereo_->flat());
+}
+
+// SBS: both eyes into the frame's real target - the canvas (EDR / display adjustments: resolveFrame decodes it next) or
+// the window. Once per frame (an EDR screenshot composes before it reads the canvas).
+void App::composeStereo() {
+    if (!stereoFrame_ || stereoComposed_ || !stereo_) return;
+    stereoComposed_ = true;
+    SDL_SetRenderTarget(renderer_, canvasFrame_ ? canvas_ : nullptr);
+    render::setScreenTarget(canvasFrame_ ? canvas_ : nullptr);
+    SDL_SetRenderViewport(renderer_, nullptr);
+    SDL_SetRenderClipRect(renderer_, nullptr);
+    int w = 0, h = 0;
+    outputDrawingSize(renderer_, w, h);
+    stereo_->compose(w, h);
 }
 
 // The canvas into the backbuffer, with the display adjustments: EDR decoded to linear light (the
@@ -1109,12 +1362,13 @@ void App::beginFrame() {
 void App::resolveFrame() {
     if (frameResolved_) return;
     frameResolved_ = true;
+    composeStereo();
     if (canvasFrame_ && canvas_ && hdrOut_) {
         SDL_SetRenderTarget(renderer_, nullptr);
         SDL_SetRenderViewport(renderer_, nullptr);
         SDL_SetRenderClipRect(renderer_, nullptr);
         int w = 0, h = 0;
-        scaledOutputSize(renderer_, w, h);
+        outputDrawingSize(renderer_, w, h);
         hdrOut_->presentCanvas(canvas_, SDL_FRect{0, 0, float(w), float(h)}, hdrExtended_, displayAdjust());
     } else if (SDL_GetRenderTarget(renderer_)) {
         SDL_SetRenderTarget(renderer_, nullptr);
@@ -1228,6 +1482,10 @@ void App::shutdownVideo() {
     startMarker(false);  // a clean exit
     if (window_) SDL_RemoveEventWatch(&App::appEventWatch, this);
     hdrOut_.reset();
+    stereo_.reset();
+    setStereoFrame(nullptr);
+    logicalFrameOverride() = SDL_Point{0, 0};
+    stereoLayoutOverride() = StereoLayout::Off;
     if (canvas_) SDL_DestroyTexture(canvas_);
     canvas_ = nullptr;
     render::setScreenTarget(nullptr);
@@ -1266,6 +1524,7 @@ bool App::loadData(const std::string& dir) {
     // The language first: it picks the font, texts, speech and cutscene files (platform/language.hpp).
     applyLanguage(settings_, dir, opt_.ps1Image, appMoviesDir(opt_.gameDataRoot));
     languageKey_ = languageKey(settings_);
+    render::setUiLanguage(uiTextLanguage(settings_));
     try {
         font_ = loadGameFont(dir, false);
     } catch (const std::exception& e) {
@@ -1273,6 +1532,8 @@ bool App::loadData(const std::string& dir) {
         return false;
     }
     dataDir_ = dir;
+    formats::noteInstalledData(dir);  // 1998 CD data? (Options -> Game rules, the lobby's texts; docs/cd-vs-106.md)
+    formats::setCdRules106(opt_.cdRules >= 0 ? opt_.cdRules == 1 : settings_.cdRules != Settings::CdRules::Installed);
     ui_->setFont(nullptr);
     if (menu_) menu_->setPreviews(nullptr);
     previews_.reset();  // its Ui holds the old font
@@ -1328,10 +1589,19 @@ void App::drawLoading(const std::string& what) {
 bool App::startGame(const GameStart& startIn) {
     GameStart start = startIn;
     // "Unit movement" (not original): fixed for the whole game from here on (restart keeps it).
+    if (start.infantryTurnsRule < 0) start.infantryTurnsRule = settings_.newGameInfantryTurns() ? 1 : 0;
     if (start.movement < 0) start.movement = opt_.movement >= 0 ? opt_.movement : settings_.modernMovement ? 1 : 0;
     if (start.starportRetryRule < 0) start.starportRetryRule = settings_.starportRetry ? 1 : 0;
     if (start.buildTopRowRule < 0) start.buildTopRowRule = settings_.buildTopRow ? 1 : 0;
     if (start.modernAiRule < 0) start.modernAiRule = settings_.modernAi ? 1 : 0;
+    if (start.wallRepairRule < 0) start.wallRepairRule = settings_.wallRepair ? 1 : 0;
+    if (start.starportLimitRule < 0) start.starportLimitRule = settings_.starportOrderLimit;
+    if (start.lastEnemiesRule < 0) start.lastEnemiesRule = settings_.ignoreLastHarvesters ? 1 : 0;
+    if (start.thumperRule < 0) start.thumperRule = settings_.wormsEatThumpers ? 1 : 0;
+    if (start.freeHarvesterRule < 0) start.freeHarvesterRule = settings_.freeHarvester ? 1 : 0;
+    // The 1998 CD's data: its own rules or 1.06's (Options -> Game rules; multiplayer sets it from the fingerprint's flag).
+    if (start.cdRules106Rule < 0 && opt_.cdRules >= 0) start.cdRules106Rule = opt_.cdRules == 1 && formats::installedDataIsCd() ? 1 : 0;
+    if (start.cdRules106Rule < 0) start.cdRules106Rule = formats::installedDataIsCd() && settings_.cdRules106For(start.skirmish) ? 1 : 0;
     if (!opt_.smoke && opt_.menuScreenshot.empty()) drawLoading(start.title.empty() ? start.map : start.title);
     SDL_Log("Mission start: difficulty %s (%d) map %s", start.sk.difficulty == 0 ? "Easy" : start.sk.difficulty == 2 ? "Hard" : "Normal",
             start.sk.difficulty, start.map.c_str());
@@ -1371,6 +1641,7 @@ bool App::startGame(const GameStart& startIn) {
     cfg.selectAll = opt_.selectAll;
     cfg.liveTiming = persist_;
     cfg.cursorMode = opt_.cursorMode;
+    if (opt_.smoke) cfg.gameEnd = opt_.gameEnd;
     if (opt_.smoke) cfg.mouseAt = opt_.cursorAt;
     cfg.sidebarPage = opt_.sidebarPage;
     cfg.safeInsets = opt_.safeInsets;
@@ -1425,9 +1696,9 @@ bool App::startReplay(const std::string& path, std::string& error) {
     }
     GameStart st = gameStartOf(pendingReplay_->start);
     st.replay = true;
-    st.title = std::string(render::tr("Replay")) + " - " + (pendingReplay_->title.empty() ? st.map : pendingReplay_->title);
+    st.title = std::string(render::tr("Replay")) + " - " + uiUtf8(pendingReplay_->title.empty() ? st.map : pendingReplay_->title);
     if (!startGame(st)) {
-        error = startError_;
+        error = saveErrorText(startError_);
         return false;
     }
     return true;
@@ -1449,9 +1720,9 @@ bool App::loadSavedGame(int slot, std::string& error) {
     if (meta.kind == game::SaveKind::CampaignMap) {
         // Saved on the territory map (UISaveGame FUN_00474e20 outside a battle): no world, back to
         // that map (FUN_00475740: LOADMISSION -> MAINMENU, GLOBE), also from inside a battle.
-        if (meta.campaignHouse < 0 || meta.campaignHouse > 2 || meta.missionNumber < 1 || meta.missionNumber > 9) {
-            error = "Bad campaign-map save (house " + std::to_string(meta.campaignHouse) + ", mission " +
-                    std::to_string(meta.missionNumber) + ")";
+        // (house 3: the Emperor's territory map, not original)
+        if (meta.campaignHouse < 0 || meta.campaignHouse > 3 || meta.missionNumber < 1 || meta.missionNumber > 9) {
+            error = render::trf("Bad campaign-map save (house %d, mission %d)", meta.campaignHouse, meta.missionNumber);
             return false;
         }
         session_.reset();
@@ -1463,14 +1734,17 @@ bool App::loadSavedGame(int slot, std::string& error) {
     const int ticksAfter = opt_.ticks;  // --load N --ticks M: M ticks after loading
     opt_.ticks = 0;
     if (!startGame(gameStartOf(meta))) {
-        error = "Could not load the game data for " + meta.map + (startError_.empty() ? std::string() : ": " + startError_);
+        const auto map = uiUtf8(meta.map);
+        error = startError_.empty()
+                    ? render::trf("Could not load the game data for %s", map.c_str())
+                    : render::trf("Could not load the game data for %s: %s", map.c_str(), saveErrorText(startError_).c_str());
         return false;
     }
     try {
         session_->applySave(meta, section);
     } catch (const std::exception& e) {
         session_.reset();
-        error = std::string("Could not restore the save: ") + e.what();
+        error = render::trf("Could not restore the save: %s", saveErrorText(e.what()).c_str());
         return false;
     }
     if (ticksAfter > 0) session_->runTicks(ticksAfter);
@@ -1490,10 +1764,16 @@ SDL_Surface* readFrame(SDL_Renderer* r) {
 }
 }  // namespace
 
-bool App::saveScreenshot(const std::string& path) {
+bool App::saveScreenshot(const std::string& path0) {
     SDL_Surface* s = readFrame(renderer_);
     if (!s) return false;
+    std::string path = path0;
+    // Apple TV / iPad: the working directory is read-only; a relative name goes to the app's own folder (prefPath), where
+    // `xcrun devicectl device copy from --domain-type appDataContainer` picks it up (docs/tvos.md).
+    if (kDevicePlatform && !path.empty() && std::filesystem::path(path).is_relative() && !prefPath().empty())
+        path = (std::filesystem::path(prefPath()) / path).string();
     const bool ok = SDL_SaveBMP(s, path.c_str());
+    if (ok && kDevicePlatform) SDL_Log("Screenshot: %s", path.c_str());
     SDL_DestroySurface(s);
     return ok;
 }
@@ -1541,12 +1821,21 @@ void App::updateSound() {
             if (const auto dot = t.rfind('.'); dot != std::string::npos) t.resize(dot);
             music_.play(t, musicHouse(session_->data()));
         }
+        // "Next music track" (not original): the key / the pause menu's button. Nothing with the music volume at 0.
+        if (session_->takeNextTrack() && settings_.musicVolume > 0.0f) {
+            if (const std::string name = music_.next(); !name.empty()) {
+                musicToast_ = render::trf("Music: %s", name.c_str());
+                musicToastSince_ = SDL_GetTicks();
+            }
+        }
     }
     if (!session_) {
         // A new page (or a new track on the campaign pages, e.g. the score page's score.aud).
         const std::string track = menu_->musicTrack();
         // (any track name: the original sound page plays any of them)
-        const int key = int(menu_->page()) * 65536 + int(std::hash<std::string>{}(track) & 0xffff);
+        // (the Enhanced front end keeps the menu theme running across pages: one key, no restart)
+        const int key = (settings_.enhanced() && track == "options") ? -2
+                        : int(menu_->page()) * 65536 + int(std::hash<std::string>{}(track) & 0xffff);
         if (key != musicMenuPage_) {
             musicMenuPage_ = key;
             if (!track.empty()) music_.play(track);
@@ -1600,6 +1889,27 @@ void App::drawGameNotice() {
     ui_->wrapped(gameNotice_, {box.x + pad, box.y + pad, bw - 2 * pad, textH + 4}, theme::kText, ts);
 }
 
+// "Music: <track>" after Next track: a small box at the top for 3 s (not original).
+void App::drawMusicToast() {
+    if (musicToast_.empty() || !ui_) return;
+    if (SDL_GetTicks() - musicToastSince_ > 3000) {
+        musicToast_.clear();
+        return;
+    }
+    int ow = 0, oh = 0;
+    d2k::platform::currentRenderOutputSize(renderer_, &ow, &oh);
+    SDL_SetRenderViewport(renderer_, nullptr);
+    SDL_SetRenderClipRect(renderer_, nullptr);
+    Ui::ModernScope modern(*ui_, true);
+    const float ts = std::max(1.0f, float(oh) / 720.0f);
+    const float bw = std::min(float(ow) - 32, 420 * ts), pad = 8 * ts;
+    const float textH = ui_->wrapped(musicToast_, {0, 0, bw - 2 * pad, 10000}, theme::kText, ts, 0, false);
+    const SDL_FRect box{std::round((float(ow) - bw) / 2), std::round(12 * ts), bw, textH + 2 * pad};
+    ui_->fill(box, Colour{0, 0, 0, 200});
+    ui_->outline(box, theme::kAccent, 1);
+    ui_->wrapped(musicToast_, {box.x + pad, box.y + pad, bw - 2 * pad, textH + 4}, theme::kText, ts);
+}
+
 bool App::handleLostGpu() {
     if (!render3d::gpuDeviceLost()) return false;
     const std::string why = render3d::gpuFailureText();
@@ -1617,7 +1927,8 @@ bool App::handleLostGpu() {
     if (was3d)
         msg += std::string("\n\n") + render::tr("Graphics was set to Enhanced for the next start. Graphics: 3D can be "
                                                   "turned on again in Options > Graphics.");
-    msg += std::string("\n\n") + render::tr("Please report it with opend2k.log (Options > Open data folder).");
+    msg += std::string("\n\n") + (kDevicePlatform ? render::tr("Please report it with the log (Options > Game data folder > Copy log).")
+                                                    : render::tr("Please report it with opend2k.log (Options > Open data folder)."));
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenD2K", msg.c_str(), window_);
     return true;
 }
@@ -1648,7 +1959,64 @@ void App::drawPerfOverlay() {
     ui_->text(line, 12, 8, avgF > 20 ? Colour{255, 120, 90, 255} : Colour{200, 240, 160, 255}, ts);
 }
 
+void App::updateMouseConfine() {
+    bool want = settings_.mouseConfine && persist_ && !kDevicePlatform && window_ && SDL_GetKeyboardFocus() == window_ &&
+                SDL_GetMouseFocus() == window_;
+    SDL_Rect r{0, 0, 0, 0};
+    if (want) {
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(window_, &ww, &wh);
+        r = SDL_Rect{0, 0, ww, wh};
+        if (stereoPointer()) {  // the eye picture the pointer is in (platform/pointer.hpp)
+            float mx = 0, my = 0;
+            SDL_GetMouseState(&mx, &my);
+            const SDL_FRect e = stereoEyeWindowRect(window_, stereoEyeAt(window_, mx, my));
+            if (e.w > 0 && e.h > 0)
+                r = SDL_Rect{int(std::ceil(e.x)), int(std::ceil(e.y)), std::max(1, int(std::floor(e.w))), std::max(1, int(std::floor(e.h)))};
+        }
+        want = r.w > 0 && r.h > 0;
+    }
+    mouseConfined() = want;
+    if (want == confineOn_ && (!want || (r.x == confineRect_.x && r.y == confineRect_.y && r.w == confineRect_.w && r.h == confineRect_.h)))
+        return;
+    if (!SDL_SetWindowMouseRect(window_, want ? &r : nullptr) && want) {
+        SDL_Log("Confine mouse: %s", SDL_GetError());
+        mouseConfined() = false;
+    }
+    confineOn_ = want;
+    confineRect_ = r;
+}
+
 void App::drawCursor() {
+    // Gamepad (platform/gamepad.hpp): the game's cursor at the virtual cursor (none in panel mode); the OS pointer hides.
+    float padX = 0, padY = 0;
+    const bool padCursor = gamepad_ && gamepad_->active() && !movies_->active();
+    if (padCursor && cursor_) {
+        if (SDL_CursorVisible()) SDL_HideCursor();
+        if (!gamepad_->cursor(padX, padY)) return;
+        int ow = 0, oh = 0;
+        d2k::platform::currentRenderOutputSize(renderer_, &ow, &oh);
+        SDL_SetRenderViewport(renderer_, nullptr);
+        SDL_SetRenderClipRect(renderer_, nullptr);
+        render::Cursor id = render::Cursor::Arrow;
+        float scale = 1;
+        bool hq = false;
+        if (session_) {
+            const Session::CursorChoice c = session_->cursorAt(padX, padY);
+            id = c.id;
+            scale = c.scale;
+            hq = c.hq;
+        } else {
+            scale = float(std::max(1, std::min(ow / 640, oh / 400)));
+            id = static_cast<render::Cursor>(menu_->cursorId());
+            hq = settings_.enhanced();
+        }
+        if (settings_.enhanced()) scale = cursorSized(scale, oh);
+        // A larger cursor on a TV (TV mode) and on the Steam Deck's small screen.
+        if (gamepad_->tvMode(window_) || std::getenv("SteamDeck")) scale *= 1.5f;
+        cursor_->draw(id, padX, padY, scale, hq);
+        return;
+    }
     if (!cursor_ || !realMouse_) return;  // iPad: only for a connected mouse / trackpad
     // Desktop, mouse over the window: the system cursor shows the game's cursor (it keeps moving
     // when a frame is late); one-frame runs (--cursor-at, screenshots) and the iPad draw it.
@@ -1668,7 +2036,12 @@ void App::drawCursor() {
             SDL_Log("Pointer: %s", gameCursor ? "drawn by the game" : "the system cursor (animated)");
         }
     }
-    const bool system = !kTouchPlatform && persist_ && !opt_.cursorAt && SDL_GetMouseFocus() == window_ && !systemCursorFailed_ && !gameCursor;
+    // Stereo SBS (platform/stereo.hpp): the game draws the pointer into the frame's flat / UI layer - the layer both eyes
+    // show - at the position of the window -> one eye's frame mapping (pointer.hpp windowToFrame); the system cursor
+    // (one, at the window's position) hides.
+    const bool stereo = stereoFrame_;
+    const bool system = !kDevicePlatform && persist_ && !opt_.cursorAt && SDL_GetMouseFocus() == window_ && !systemCursorFailed_ && !gameCursor &&
+                        !stereo;
     float x = 0, y = 0;
     if (opt_.cursorAt) {
         x = opt_.cursorAt->first;
@@ -1680,7 +2053,9 @@ void App::drawCursor() {
     int ww = 0, wh = 0, ow = 0, oh = 0;
     SDL_GetWindowSize(window_, &ww, &wh);
     d2k::platform::currentRenderOutputSize(renderer_, &ow, &oh);
-    if (!opt_.cursorAt && ww > 0 && wh > 0) {
+    if (stereo && !opt_.cursorAt) {  // (the same mapping as the mouse events)
+        windowPointToFrame(window_, x, y);
+    } else if (!opt_.cursorAt && ww > 0 && wh > 0) {
         x *= float(ow) / float(ww);
         y *= float(oh) / float(wh);
     }
@@ -1783,6 +2158,8 @@ void App::startupMovie() {
 }
 
 int App::run() {
+    // "Game rules (1998 CD data)" for multiplayer fingerprints (also the headless modes, which never reach loadData).
+    formats::setCdRules106(opt_.cdRules >= 0 ? opt_.cdRules == 1 : settings_.cdRules != Settings::CdRules::Installed);
     if (!opt_.installFrom.empty()) {
         const int rc = runInstallFrom();
         if (rc != 0 || opt_.installOnly) return rc;
@@ -1806,6 +2183,7 @@ int App::run() {
         SDL_Log("Co-op table: %s", opt_.coopTable.c_str());
         return 0;
     }
+    if (opt_.wifiSelftest) return wifi::runSelfTest();  // headless: the Wi-Fi receiver over 127.0.0.1
     if (opt_.simtest) return runSimTest();
     if (opt_.mpHeadless && (opt_.mpHost || !opt_.mpJoin.empty())) return runMpHeadlessMode();
     if (!opt_.replay.empty() && opt_.replayVerify) return runReplayVerify();
@@ -1814,6 +2192,9 @@ int App::run() {
     if (!opt_.smoke && !opt_.mute && opt_.menuScreenshot.empty()) audio_ = std::make_unique<Audio>();
     movies_->setAudio(audio_.get());
 
+    // Our own labels follow the text language from the first page on (a --menu-screenshot page is built before the
+    // first frame sets it).
+    render::setUiLanguage(settings_.languageText.empty() ? settings_.language : settings_.languageText);
     std::vector<std::string> tried;
     const std::string dir = discoverDataDir(opt_.dataDir, settings_.dataDir, &tried);
     if (!dir.empty() && loadData(dir)) {
@@ -1823,8 +2204,11 @@ int App::run() {
         }
     } else {
         SDL_Log("No Dune 2000 data folder found");
+        applyLanguage(settings_, {}, opt_.ps1Image, appMoviesDir(opt_.gameDataRoot));
+        languageKey_ = languageKey(settings_);
+        render::setUiLanguage(uiTextLanguage(settings_));
         menu_->triedDataDirs = tried;
-        const bool wantsDataPage = !opt_.menuScreenshot.empty() && opt_.menuPage.rfind("datadir", 0) == 0;
+        const bool wantsDataPage = !opt_.menuScreenshot.empty() && (opt_.menuPage.rfind("datadir", 0) == 0 || opt_.menuPage.rfind("wifi", 0) == 0);
         if ((opt_.smoke || !opt_.menuScreenshot.empty()) && !wantsDataPage) {
             SDL_Log("Failed to load game data: no data folder (use --data DIR)");
             return 1;
@@ -1834,7 +2218,7 @@ int App::run() {
     // Safe start mode after a failed start (not for --safe-mode / Shift: the player asked for it): say so once, in the
     // front end's language.
     if (safeMode_ && safeReason_ == "the last start did not finish" && menu_) {
-        render::setUiLanguage(settings_.languageText.empty() ? settings_.language : settings_.languageText);
+        render::setUiLanguage(uiTextLanguage(settings_));
         menu_->showNotice(render::tr("The last start failed - started in safe mode. Check Options \xe2\x86\x92 Graphics."));
     }
 
@@ -1871,10 +2255,11 @@ int App::run() {
         start.tileset = opt_.tileset;
         start.title = opt_.map;
         start.playAsSide = opt_.playAs;
+        start.yourHouse = opt_.yourHouse;
         if (opt_.skirmish) {
             start.skirmish = true;
-            start.title = "Skirmish - " + opt_.map;
-            start.sk.playerHouse = settings_.skirmishHouse;
+            start.title = std::string(render::tr("Skirmish")) + " - " + opt_.map;
+            start.sk.playerHouse = opt_.skirmishHouse >= 0 ? opt_.skirmishHouse : settings_.skirmishHouse;
             start.sk.aiPlayers = opt_.skirmishAi > 0 ? std::clamp(opt_.skirmishAi, 1, 7) : settings_.skirmishAi;
             start.sk.techLevel = settings_.skirmishTech;
             start.sk.startingCredits = std::uint32_t(settings_.skirmishCredits);
@@ -1883,6 +2268,9 @@ int App::run() {
             // lobby rules are taken from this machine's settings once, here.
             if (!opt_.mpLocalSides.empty())
                 start.mp = hotSeatStart(start, opt_.mpLocalSides, settings_, opt_.seed ? opt_.seed : 1u, opt_.mpColours);
+            if (start.mp)  // --mp-teams: allied hot-seat players (transfers, co-op awareness screenshots)
+                for (std::size_t k = 0; k < opt_.mpTeams.size() && k < start.mp->players.size(); ++k)
+                    start.mp->players[k].team = opt_.mpTeams[k];
         }
         if (!startGame(start) && (opt_.smoke || !opt_.menuScreenshot.empty())) return 1;
         if (session_ && opt_.saveSlot >= 0) {
@@ -1902,6 +2290,11 @@ int App::run() {
         }
     }
 
+    // --menu-page NAME in a normal run (no --menu-screenshot): start on that page (e.g. "wifi" on an Apple TV started
+    // from the Mac: docs/wifi-receive.md).
+    if (opt_.menuScreenshot.empty() && !opt_.menuPage.empty() && !session_ && !netConnect_) {
+        if (!menu_->openByName(opt_.menuPage)) SDL_Log("Unknown menu page '%s'", opt_.menuPage.c_str());
+    }
     if (!opt_.menuScreenshot.empty()) {
         if (opt_.menuPage.rfind("pause", 0) == 0) {
             if (!session_) {
@@ -1950,9 +2343,11 @@ int App::run() {
         watchdog::phase("events");
         if (quitAfter > 0 && double(cpuStart - runStart) / 1e9 > quitAfter) running = false;
         SDL_Event e;
-        const float pixelsPerPt = windowToPixels(window_);  // 1 unless Render resolution: Full on Retina
+        // Window points -> the frame's pixels: x 1 unless Render resolution: Full on Retina; stereo: from the eye picture
+        // the pointer is in onto the logical frame (platform/pointer.hpp eventToFrame).
+        if (gamepad_) gamepad_->scriptFrame();  // --gamepad-script: this frame's virtual buttons / axes
         while (SDL_PollEvent(&e)) {
-            eventToPixels(e, pixelsPerPt);  // mouse positions in output pixels from here on (platform/pointer.hpp)
+            eventToFrame(e, window_);  // mouse positions in the frame's pixels from here on (platform/pointer.hpp)
             if (e.type == SDL_EVENT_QUIT) running = false;
             if (audio_) {
                 if (e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED && !e.adevice.recording) audio_->deviceEvent(true);
@@ -1985,10 +2380,18 @@ int App::run() {
                 // The system Back button / gesture (SDL: AC Back, SDL_HINT_ANDROID_TRAP_BACK_BUTTON) = Escape:
                 // the in-game menu, a page back.
                 if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) && e.key.scancode == SDL_SCANCODE_AC_BACK) {
+                    // TV remotes / air mice (docs/gamepad.md): in a game Back first deselects / cancels the cursor mode
+                    // or placement; the in-game menu only when there is nothing to cancel.
+                    if (session_ && !session_->paused() && session_->endState() == game::GameEnd::None &&
+                        (session_->anyOwnUnitSelected() || session_->gamepadPlacing() || session_->attackMoveArmed())) {
+                        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) session_->gamepadCancel();
+                        continue;
+                    }
                     e.key.scancode = SDL_SCANCODE_ESCAPE;
                     e.key.key = SDLK_ESCAPE;
                 }
             }
+            if (gamepad_ && gamepad_->handleEvent(e)) continue;  // controllers (platform/gamepad.hpp)
             if (!persist_) continue;  // one-frame / recording runs take no input (hidden window)
             if (handleFullscreenShortcut(e)) continue;  // Alt+Enter / Ctrl+Cmd+F: menus, game, movies alike
             if (movies_->active()) {
@@ -2019,6 +2422,11 @@ int App::run() {
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) mouseId = e.button.which;
             else if (e.type == SDL_EVENT_MOUSE_WHEEL) mouseId = e.wheel.which;
             const bool touchMouse = mouseId == SDL_TOUCH_MOUSEID;
+            // The last device used wins (docs/gamepad.md): a real mouse moving > 4 px or clicking takes over from a gamepad.
+            if (gamepad_ && gamepad_->active() && !touchMouse && mouseId != kPadMouseId &&
+                ((e.type == SDL_EVENT_MOUSE_MOTION && std::abs(e.motion.xrel) + std::abs(e.motion.yrel) > 4) ||
+                 e.type == SDL_EVENT_MOUSE_BUTTON_DOWN))
+                gamepad_->mouseUsed();
             if (directTouch) realMouse_ = false;
             else if ((e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) && !touchMouse) realMouse_ = true;
             if (sessionInput && directTouch) {
@@ -2026,6 +2434,7 @@ int App::run() {
                 continue;
             }
             if (sessionInput && touchMouse) continue;
+            if (sessionInput && gamepad_ && !touchMouse && gamepad_->airMouseEvent(e, *session_, *ui_)) continue;  // TV remotes
             if (!sessionInput && finger) touch_->reset();
             if (sessionInput && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) session_->setTouchInput(false);
             if (sessionInput) {
@@ -2034,6 +2443,22 @@ int App::run() {
             } else {
                 ui_->handleEvent(e);
                 if (session_) session_->handleEvent(e);  // ignored while paused; keeps the camera keys alive after the end
+            }
+        }
+        // Gamepad (platform/gamepad.hpp): battle input while the game takes input, else the menus / pause menu / end
+        // prompt. A scripted run (--gamepad-script) runs on a fixed 1/60 s clock.
+        if (gamepad_ && !movies_->active()) {
+            const Uint64 nowNs = SDL_GetTicksNS();
+            double dt = padLastNs_ ? double(nowNs - padLastNs_) / 1e9 : 0.0;
+            padLastNs_ = nowNs;
+            if (gamepad_->scripted()) dt = 1.0 / 60.0;
+            dt = std::clamp(dt, 0.0, 0.1);
+            if (session_) session_->setTvMode(gamepad_->tvMode(window_));
+            if (session_ && !session_->paused() && session_->endState() == game::GameEnd::None) gamepad_->updateGame(*session_, *ui_, dt);
+            else if (session_ || !netConnect_) gamepad_->updateMenu(*ui_, session_.get(), dt);
+            if (gamepad_->active() != padWasActive_) {
+                padWasActive_ = gamepad_->active();
+                if (padWasActive_ && SDL_CursorVisible()) SDL_HideCursor();
             }
         }
         // D2K_TEST_FULLSCREEN=F[,F...] (tests): toggles fullscreen in loop iteration F (resizeFlush smoke tests).
@@ -2104,7 +2529,7 @@ int App::run() {
         beginFrame();
         watchdog::phase("draw (menu / game / movie)");
         // Our own labels (render/ui_text.hpp) follow the text language.
-        render::setUiLanguage(settings_.languageText.empty() ? settings_.language : settings_.languageText);
+        render::setUiLanguage(uiTextLanguage(settings_));
         if (movies_->active()) {
             if (menu_ && !session_) menu_->pollNetDuringMovie();  // (a cutscene watched from the lobby: stay connected)
             if (session_ && session_->endMovieActive()) session_->update();  // (the end movie of a co-op game: the lockstep goes on)
@@ -2126,8 +2551,13 @@ int App::run() {
                     render::FrameProbe::Scope ps("render");
                     session_->render(*ui_);
                 }
-                // On-screen touch buttons: always on the iPad, elsewhere once a touch screen was used.
-                if (sessionInput && (kTouchPlatform || touch_->used() || session_->phoneLayout())) touch_->draw(*session_, *ui_);
+                // On-screen touch buttons: always on the iPad, elsewhere once a touch screen was used (D2K_TOUCH_BAR=1:
+                // always, for screenshots of the tablet / Graphics: Original bar on the Mac).
+                static const bool forceTouchBar = std::getenv("D2K_TOUCH_BAR") != nullptr;
+                if (sessionInput && ((kTouchPlatform && !settings_.tvLayout()) || touch_->used() || session_->phoneLayout() ||
+                                     forceTouchBar))
+                    touch_->draw(*session_, *ui_);  // (the TV layout: only once the screen was touched)
+                if (sessionInput && gamepad_) gamepad_->drawGame(*session_, *ui_);
                 ui_->endFrame();
             } catch (const std::exception& e) {
                 gameError = e.what();
@@ -2141,7 +2571,7 @@ int App::run() {
                 if (SDL_GPUDevice* dev = render3d::gpuDeviceOf(renderer_)) SDL_WaitForGPUIdle(dev);
                 if (opt_.smoke || !opt_.menuScreenshot.empty() || !opt_.screenshot.empty()) return 1;
                 menu_->open(MenuPage::Main);
-                menu_->showNotice(render::trf("%s stopped: %s", title.c_str(), gameError.c_str()));
+                menu_->showNotice(render::trf("%s stopped: %s", uiUtf8(title).c_str(), uiUtf8(gameError).c_str()));
             }
         } else if (netConnect_) {
             netConnectFrame();
@@ -2159,16 +2589,25 @@ int App::run() {
             }
             // A new language (Options, the original SETTINGS page, the data-folder page): reload
             // the front end's font, texts, sounds and movie names, back on the options page.
-            if (!dataDir_.empty() && languageKey(settings_) != languageKey_ && res.kind == MenuResult::None) {
+            if (languageKey(settings_) != languageKey_ && res.kind == MenuResult::None) {
                 const bool fromDataPage = menu_->page() == MenuPage::DataDir;
                 const bool fromArtPack = menu_->page() == MenuPage::ArtPack;  // (the AI voices were downloaded)
                 persistSettings();
-                if (loadData(dataDir_)) menu_->open(fromDataPage ? MenuPage::DataDir : fromArtPack ? MenuPage::ArtPack : MenuPage::Options);
+                if (dataDir_.empty()) {
+                    applyLanguage(settings_, {}, opt_.ps1Image, appMoviesDir(opt_.gameDataRoot));
+                    languageKey_ = languageKey(settings_);
+                } else if (loadData(dataDir_)) {
+                    menu_->open(fromDataPage ? MenuPage::DataDir : fromArtPack ? MenuPage::ArtPack : MenuPage::Options);
+                }
             }
-            if (res.kind == MenuResult::DataDirChosen && loadData(res.dataDir)) {
-                settings_.dataDir = res.dataDir;
-                persistSettings();
-                menu_->open(MenuPage::Main);
+            if (res.kind == MenuResult::DataDirChosen) {
+                // Received over Wi-Fi (menu_wifi.cpp): stay on that page (more files may follow: cutscenes, saves).
+                const bool fromWifi = menu_->page() == MenuPage::WifiReceive;
+                if (loadData(res.dataDir)) {
+                    settings_.dataDir = res.dataDir;
+                    persistSettings();
+                    menu_->open(fromWifi ? MenuPage::WifiReceive : MenuPage::Main);
+                }
             }
             if (res.kind == MenuResult::Load) {
                 persistSettings();
@@ -2181,13 +2620,13 @@ int App::run() {
             }
             if (res.kind == MenuResult::WatchReplay) {
                 std::string err;
-                if (!startReplay(res.path, err)) menu_->showNotice(render::trf("Could not play the replay: %s", err.c_str()));
+                if (!startReplay(res.path, err)) menu_->showNotice(render::trf("Could not play the replay: %s", uiUtf8(err).c_str()));
             }
             if (res.kind == MenuResult::Start) {
                 persistSettings();
                 if (!startGame(res.start))
-                    menu_->showNotice(render::trf("Could not start %s: %s", res.start.title.empty() ? res.start.map.c_str() : res.start.title.c_str(),
-                                                  startError_.c_str()));
+                    menu_->showNotice(render::trf("Could not start %s: %s", uiUtf8(res.start.title.empty() ? res.start.map : res.start.title).c_str(),
+                                                  saveErrorText(startError_).c_str()));
             }
         }
 
@@ -2197,7 +2636,9 @@ int App::run() {
                 gameNoticeSince_ = SDL_GetTicks();
             }
             drawGameNotice();
+            drawMusicToast();
         }
+        updateMouseConfine();
         if (!movies_->active()) drawCursor();
         else if (cursor_ && SDL_CursorVisible()) SDL_HideCursor();  // (the system cursor: none over a movie)
         drawPerfOverlay();
@@ -2233,6 +2674,7 @@ int App::run() {
         perfCpuEnd_ = SDL_GetTicksNS();
         if (opt_.frames > 1) cpuMs.push_back(double(perfCpuEnd_ - cpuStart) / 1e6);
         if (!shot.empty() && !hdrExtended_) resolveFrame();  // SDR: the shot shows the display adjustments
+        else if (!shot.empty()) composeStereo();               // (EDR SBS: the shot reads the composed canvas)
         if (!shot.empty() && !saveScreenshot(shot)) {
             SDL_Log("Screenshot failed: %s", SDL_GetError());
             rc = 1;
@@ -2253,12 +2695,15 @@ int App::run() {
             float paceHz = pace.hz;
             bool precise = pace.precise;
             // Throttle hard when nothing moves fast: menus, the lobby, a paused game, an unfocused or minimized window.
+            // Never stall an active networked lockstep match to 10/30 Hz: a minimized/unfocused peer that stops
+            // polling/flushing for 33-100 ms inflates RTT/jitter and forces adaptive input delay up for everyone.
             const bool oneFrameMode = opt_.smoke || opt_.frames > 1 || !shot.empty() || !opt_.menuScreenshot.empty() || !opt_.recordDir.empty();
             if (!oneFrameMode) {
                 const SDL_WindowFlags wf = SDL_GetWindowFlags(window_);
+                const bool activeNet = session_ && session_->isNetGame() && !session_->paused();
                 float cap = 0;
-                if (wf & SDL_WINDOW_MINIMIZED) cap = 10.0f;
-                else if (!(wf & SDL_WINDOW_INPUT_FOCUS)) cap = 30.0f;
+                if (wf & SDL_WINDOW_MINIMIZED) cap = activeNet ? 60.0f : 10.0f;
+                else if (!(wf & SDL_WINDOW_INPUT_FOCUS)) cap = activeNet ? 0.0f : 30.0f;
                 else if (!session_ || session_->paused()) cap = 30.0f;
                 if (cap > 0 && (paceHz <= 0 || cap < paceHz)) {
                     paceHz = cap;
@@ -2354,6 +2799,7 @@ int App::run() {
                 session_.reset();
                 persistSettings();  // the day / night cycle phase (Settings::cyclePhase)
                 touch_->reset();
+                if (gamepad_) gamepad_->reset();
                 std::string err;
                 if (!loadSavedGame(slot, err)) {
                     SDL_Log("Load failed: %s", err.c_str());
@@ -2367,11 +2813,17 @@ int App::run() {
                 const bool won = session_->endState() == game::GameEnd::Won;
                 const bool ended = session_->endState() != game::GameEnd::None;
                 const game::ScoreInput score = session_->scoreInput();
+                // A finished network match keeps its connection for the result page's "Back to lobby": the lockstep
+                // ends now (the others play on), the socket stays (docs/multiplayer.md section 15). A player who left
+                // mid-game leaves the room as before.
+                std::shared_ptr<NetGame> net = ended ? session_->netConnection() : nullptr;
                 session_.reset();
+                if (net) net->endSession();
                 persistSettings();  // the day / night cycle phase (Settings::cyclePhase)
                 touch_->reset();
+                if (gamepad_) gamepad_->reset();
                 // Skirmish: the result page follows an abort too (FUN_004738b0 ABORT_MP_GAME -> SCORE).
-                if (!dataDir_.empty()) menu_->returnFromGame(start, won, ended || start.skirmish ? &score : nullptr);
+                if (!dataDir_.empty()) menu_->returnFromGame(start, won, ended || start.skirmish ? &score : nullptr, std::move(net));
             }
         }
     }

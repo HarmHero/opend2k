@@ -34,6 +34,12 @@ inline constexpr std::size_t kTransferMaxFiles = 4096;           // entries in o
 // CustomCampaignData/<campaign>/<mods>/data/..., CustomCampaignData/<campaign>/Colours|Players/<file>) and an allowed
 // file type (transferExtensionAllowed).
 std::string sanitizeTransferPath(const std::string& rel);
+// One plain file or folder name from a remote party (a lobby's map / mission / campaign id, a game start's tileset):
+// not empty, no '/', '\\', ':', control or wildcard characters, not "." / "..", no trailing dot or space, no Windows
+// device name, at most 120 characters. Only such a name is ever joined to a local folder.
+bool isSafeFileName(const std::string& name);
+// A relative path of safe names joined by '/' ("bin/TEMPLATES.BIN"): no leading '/', drive letter, backslash or "..".
+bool isSafeRelativePath(const std::string& rel);
 // The file types a transfer may carry: game data only (.map .mis .ini .txt .pal .r8 .r16 .bin .uib .uil .aud .rs),
 // never programs or scripts.
 bool transferExtensionAllowed(const std::string& name);

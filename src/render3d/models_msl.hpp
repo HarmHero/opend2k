@@ -283,8 +283,15 @@ fragment float4 model_fs(VOut in [[stage_in]], bool front [[front_facing]], cons
         if (u.map.w > 0.0) emit = saturate((1.0 - t.a) * 2.0) * u.map.w;
     }
     // Build-up / selling: the part above the cut is a hologram of cyan scan lines, a warm band glows below it.
-    float band = 0.0;
-    if (u.walkMode.z > 0.0) {
+    float band = 0.0, rockK = 0.0;
+    if (u.walkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
+        const float h = in.wpos.y - u.walkMode.y;
+        if (h < 0.0) discard_fragment();  // still below the ground
+        const float jag = fract(sin(dot(floor(in.wpos.xz * 0.45), float2(12.9898, 78.233))) * 43758.5453);
+        rockK = saturate(1.0 - h / (-u.walkMode.z * (0.55 + 0.6 * jag))) * 0.85 * u.walkMode.w;
+        rockK = max(rockK, saturate(1.0 - h / 1.2) * u.walkMode.w);  // the broken edge at the ground: all rock
+        if (!front) rockK = u.walkMode.w;  // the inside, seen through the cut: rock
+    } else if (u.walkMode.z > 0.0) {
         const float d = u.walkMode.y - in.wpos.y;
         if (d < 0.0) {
             if (fract((in.wpos.y - u.walkMode.w) / 3.0) > 0.25) discard_fragment();
@@ -313,6 +320,7 @@ fragment float4 model_fs(VOut in [[stage_in]], bool front [[front_facing]], cons
     }
     // Ambient occlusion (docs/3d-mode.md "Ambient occlusion"): broad + creases; x on the sky light, y (a smaller
     // share) on the sun's - and on the pre-lit parts (the buildings' baked bodies), whose texture holds the sun.
+    if (rockK > 0.0) c.rgb = mix(c.rgb, float3(0.50, 0.41, 0.31) * gk, rockK);  // Rise from rock: rock dust on the walls
     const float2 sao = ssaoModelAt(pl, ssaoTex, ssaoSamp, in.pos.xy);
     if (in.params.y > 0.5) {
         float3 n = normalize(in.nrm);

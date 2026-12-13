@@ -41,6 +41,8 @@ public:
     void openDialog(const std::string& menu);
     // Draws over the current frame (`enhanced`: the fractional, smooth fit of the campaign pages).
     InGameAction frame(bool enhanced = false);
+    // The OPTIONS page's Music button (the music list is a front-end page): "Next track" in a battle (not original).
+    bool takeNextTrack() { return std::exchange(nextTrack_, false); }
 
 protected:
     std::string pageFile(const std::string& menu) const override;
@@ -60,6 +62,7 @@ private:
     bool skirmish_ = false;
     std::string recapFile_, briefing_;
     InGameAction action_;
+    bool nextTrack_ = false;
     std::vector<SaveSlot> slots_;  // rows of the current list page
     int pendingDelete_ = -1, pendingSave_ = -1;
     std::string pendingName_;

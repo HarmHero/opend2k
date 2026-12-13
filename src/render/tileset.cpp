@@ -44,6 +44,16 @@ TileAtlas::TileAtlas(SDL_Renderer* renderer, const formats::R16File& tiles, bool
     }
 
     int tw = w, th = h;
+    if (scale_ > 1 && !usePack) {
+        // The original tiles at 1x, nearest: MapRenderer composes the zoomed-in view from these and
+        // magnifies it as one block (render/terrain_composite.hpp: no 4x4 blocks, no seams).
+        base_ = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h);
+        if (base_) {
+            uploadTextureLogged(base_, atlas.data(), w, h, "tile atlas (1x)");
+            SDL_SetTextureScaleMode(base_, SDL_SCALEMODE_NEAREST);
+            SDL_SetTextureBlendMode(base_, SDL_BLENDMODE_NONE);
+        }
+    }
     if (scale_ > 1) {
         // Upscale each padded tile block separately so tiles never bleed into each other.
         const int bs = kStride * scale_;
@@ -100,6 +110,7 @@ TileAtlas::TileAtlas(SDL_Renderer* renderer, const formats::R16File& tiles, bool
 TileAtlas::~TileAtlas() {
     if (texture_) SDL_DestroyTexture(texture_);
     if (half_) SDL_DestroyTexture(half_);
+    if (base_) SDL_DestroyTexture(base_);
 }
 
 formats::Rgba TileAtlas::pixel(int tile, int x, int y) const {
@@ -116,6 +127,11 @@ SDL_FRect TileAtlas::rectAt(int tile, float scale) const {
 }
 
 SDL_FRect TileAtlas::sourceRect(int tile) const { return rectAt(tile, float(scale_)); }
+
+SDL_FRect TileAtlas::baseRect(int tile) const {
+    return SDL_FRect{float((tile % kColumns) * kStride + kPad), float((tile / kColumns) * kStride + kPad), float(kTileSize),
+                     float(kTileSize)};
+}
 
 SDL_FRect TileAtlas::sourceRect(int tile, float zoom) const {
     return rectAt(tile, useHalf(zoom) ? float(scale_) * 0.5f : float(scale_));

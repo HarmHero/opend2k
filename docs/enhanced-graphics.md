@@ -21,6 +21,7 @@ their own RNG (xorshift), so the game RNG, the saves and `--simtest` do not chan
 | `healthBars` | `selected`, `damaged`, `always` | `selected` | Graphics page → Custom → Interface: "Health bars"; in-game options |
 | `panelTransparency` | `off`, `light`, `medium` | `off` | Graphics page → Custom → Interface; in-game options |
 | `classicView` | `off`, `hold`, `toggle` | `hold` | Graphics page → Custom and in-game options: "Classic view key (Tab)" (touch: "Classic view (1998 button)"); see "Classic view" below |
+| `zoomLimit` | `free`, `wider`, `original` | `free` (Enhanced / 3D presets: `free`, 3D Classic: `wider`; not part of the preset match) | Graphics page → Custom → Interface: "Zoom-out limit"; in-game options (2D: next to "Storm lightning", 3D: next to "Tilt with zoom"); `--zoom-limit`. See "Zoom-out limit" below |
 | `terrain2d` | `original`, `upscaled`, `designed`, `faithful` | new players / the Enhanced preset: `faithful`; struct default (one-frame runs, a file without the key): `designed` (both silently `upscaled` without assets/terrain or the GPU renderer; Lite profile: `upscaled`) | Graphics page → Custom: "Terrain" (Original tiles / Upscaled / Designed / Faithful); in-game options (row shared with "Panel transparency"; Graphics: 3D shows its own "3D terrain" there) |
 | `timeOfDay` | `day`, `dawn`, `dusk`, `night`, `cycle` | `day` (Enhanced / 3D presets: `cycle`) | Graphics page → Custom → Lighting: "Time of day"; in-game options (row shared with "Lighting"); see "Lighting" below |
 | `lighting` | `classic`, `modern` | struct default (one-frame runs): `classic`; the Enhanced / 3D presets (and so new players): `modern`; a file without the key that names one of those presets: `modern` | Graphics page → Custom → Lighting: "Lighting"; in-game options |
@@ -74,12 +75,17 @@ option with a framing that shows it (`previewShotFor`: effects / health bars / M
 lighting / HDR the base, terrain / shadows / filtering the ridge, the rest the whole frame); rows that change nothing in
 the current mode say so, rows that never change the picture (display, classic view) show the current setup. Work is
 spread over the menu frames (`GraphicsPreviews::work`: the map data loads on a worker thread, then a few warm-up frames
-per menu frame; a placeholder meanwhile). Cost: creating the preview game is one stall (Debug, Enhanced: ~3.5 s, mostly
-the designed-terrain textures; Original ~50 ms); then ~0.1-0.2 s per picture. Pictures are cached as
+per menu frame; meanwhile the closest shipped picture - same framing and mode, most key fields equal,
+`closestShippedKey` - with "Rendering preview...", else a placeholder). Shipped / cached PNGs decode on worker threads.
+Cost: creating the preview game is one stall (Debug, Enhanced on an M-series Mac: ~1.2-1.8 s; the designed-terrain JPEGs
+are decoded on the data worker ahead of it, `DesignedTerrain::prefetchAssets`; Original ~50 ms); then ~0.1-0.5 s per
+picture. The preview game's render sets its own settings' UI language: `render::UiLanguageScope` puts the menu's back
+(without it the menus flickered between English and the player's language, TiberFCSL, ModDB, 2026-12-10). Pictures are cached as
 `<pref path>/previews/preview-<hash>.png` (hash of the scene version `kSceneVersion`, data folder, language, art /
 model pack stamps, the picture's settings and framing; at most 200 files, 40 textures in memory) - later visits load
-them in milliseconds. After the three presets, the common Custom comparisons are rendered in the background while the
-page is open; the preview game is dropped 8 s after the last request and when a game starts. One-frame runs render
+them in milliseconds. Prefetching (the other presets, the common Custom comparisons) only prepares shipped / cached
+pictures and never starts the preview game: on a first visit it stopped the menu for seconds (3D presets ~5 + 3.5 s,
+TiberFCSL, ModDB, 2026-12-10), so only the picture the page shows is rendered; the preview game is dropped 8 s after the last request and when a game starts. One-frame runs render
 when asked (blocking); `D2K_PREVIEWS_DIR` sets the cache folder (also for one-frame runs), `D2K_PREVIEWS_ASYNC=1` keeps
 the spread-over-frames path in one-frame runs, `--menu-page graphics-custom-N` shows the comparison of row N
 (`PictureOption` number, e.g. 4 Effects, 5 Time of day, 2 Terrain).
@@ -161,6 +167,30 @@ ramp's darkest..brightest, and adjacent entries are interpolated. The result is 
 Without a `.house.png`, the mask is derived from the original frame's palette indices 240..255,
 sampled nearest at the pack resolution, unless `derive_house=0`.
 
+### Live infantry in Enhanced 2D
+With **Options → Controls → Smooth unit motion** on, Enhanced can use the infantry rigs from the selected
+redesign pack. The flat map and its drawing order stay in place.
+`render3d::InfantryAtlas` uses the 3D walk and turn animation to draw a fresh
+transparent sheet each frame. It draws the bodies on the left and their projected shadows on the right, with
+an orthographic camera fixed at 41 degrees. `MapRenderer` places the two tiles at the soldier's normal sort
+position. It still handles building overlap, visibility, infantry size and the time of day. The frame map's
+`anchor_px` keeps the contact point at the feet. This changes presentation only. The separate Infantry turns
+game rule still decides when a soldier may start moving.
+
+Newly trained troops walking south out of a friendly Emperor barracks (the lion gate) begin their first step half a tile inside
+the doorway. For up to 16 simulation ticks the renderer moves the soldier and shadow together from that
+point to the normal map position. The foot animation follows the same distance. The shade on the uniform
+and ground fades as the soldier steps out. This uses the unit's birth tick and the displayed fraction of a
+tick. Training, selection and movement in the world are unchanged. The pack's foreground layer should
+cover the lintel and jambs, leaving the passage floor on the rear layer. The Atreides, Ordos and Harkonnen
+barracks keep their current art and the plain exit (owner 2026-12-13, pending community feedback).
+
+The sheet grows to at most 2048 × 1024 pixels (1024 soldiers), or 1024 × 512 (256 soldiers) with MSAA off
+or on mobile. Soldiers beyond that limit, flattened poses and types without a compatible rig use the pack's
+normal frames. Those frames also work without SDL GPU, on allocation or upload failure, with Smooth unit motion
+off and in packs without rigs. For a direct comparison, start with `D2K_INFANTRY_2D=0` to keep the frames
+while leaving the other motion effects on. Original mode and the classic peek always use their own art.
+
 ### Shadows
 A shadow mask value `m` multiplies the destination by `1 - m/510`: 255 halves it, like the original
 index-1 shadow blit. The shadow is a separate `SDL_BLENDMODE_MOD` texture drawn before the sprite.
@@ -210,6 +240,10 @@ rubble, the heap grows back, then sinks away).
 ### Loading and filtering
 - Frames are decoded lazily on first use (`SDL_LoadPNG`), tinted per house, and cached per
   (frame, house, grey) like the original frames.
+- Building art loads in groups. The base and facade can appear together on screen, with a soldier
+  between them. The sprite cache always fetches the actual base. While a view of the facade loads,
+  only a view of that facade in the same damage state can stand in for it. To compare the first
+  frame after an art change with synchronous loading, start with `D2K_SPRITE_ASYNC=0`.
 - Texture memory (`SpriteCache::setMemoryBudget`, set by Session): unlimited on the desktop; iPad 384 MB,
   iPhone 256 MB as an LRU budget (sprites no frame drew for 2 frames freed oldest first down to 90 %),
   and the touch profiles prefetch one neighbour each side and only the objects in the 2D view.
@@ -224,6 +258,14 @@ rubble, the heap grows back, then sinks away).
   `32*scale` if their size differs and get their edges extruded into the padding. Missing tiles are
   Scale2x / 4x / 8x upscaled originals. Atlases at scale 4 or more also get a half-resolution copy
   for zoomed-out views.
+- Zoomed in (more than 1 output pixel per world pixel), the built-in upscaled atlas (no pack tiles) is
+  not drawn tile by tile: Scale2x hardly changes the noisy terrain tiles, so they would show 4x4
+  blocks next to the sharp redesigned sprites. `MapRenderer::drawTerrainComposite` draws the visible
+  cells at 1x (`TileAtlas::baseTexture`, nearest) into an offscreen target, every tile next to its
+  real neighbours, and magnifies that block linearly with the tiles' own screen mapping: no blocks,
+  no seams (`render/terrain_composite.hpp`, tested by game_test). This is the look of "Terrain:
+  Upscaled" and of Designed / Faithful without the SDL GPU renderer (Windows 7 / 8.1 on Direct3D 11,
+  OpenGL, software). Original tiles (scale 1) and art pack tiles keep the per-tile draw.
 - Loading a pack with ~5000 frames and 800 tiles adds about 1 s at game start (mostly the atlas).
 
 ## Designed terrain (`render3d/terrain_bake.*`)
@@ -699,7 +741,8 @@ column near destruction) and catch fire below ~30 %. Per burning point:
 Flames, glows and lit smoke use `Blend::Glow`: over-blending (they replace the colour under them) that the
 time of day does not darken (2D: no grade; 3D: the unlit straight-alpha pipe `kEmit`). Additive orange on
 the blue night picture read pink / purple (red saturates, the background's blue stays).
-**Placement**: a model's `fx_fire*` anchors when it has them (3D, point i -> anchor i mod n); else the event's
+**Placement**: a model's `fx_fire*` anchors when it has them (3D, point i -> anchor i mod n; Enhanced 2D: the pack's
+models.ini `2d.anchor.fx_fire*` of that building, `PackAnchors` - so far the Emperor's gate lion); else the event's
 drawn point split into ground point + height inside the solid cells' box (x clamped into it, ground y = south
 edge - 0.55 x height above it, the drawn point kept but never above the box's north edge: on the roof or the
 front, never in the air beside the building); 3D with models then moves it onto the model's top surface
@@ -709,6 +752,8 @@ building (state 17) hands over to the wreck's fire. Rates scale with `Effects::s
 Medium 0.7, High 1) and the particle budget. The small fires of ruins / debris / wrecks use the same tongues.
 `D2K_VFX_DEMO=fire ./build/d2k --map H5V1.MAP --vfx-demo --at 9 9 --zoom 3`: refinery, heavy factory, light
 factory and barracks of three houses at 40 % (north row) and 15 % (south row), hit every 200 ticks.
+`D2K_VFX_DEMO_HOUSE=IMPERIAL` makes the player the Emperor (the barracks burn as the gate lion), `D2K_VFX_DEMO_DX` /
+`_DY=N` move the rows N tiles (-7: the barracks under the camera); the fires need `--frames`, not `--ticks`.
 - **Walls breaking** (destroyed non-selectable structures, `Wreck::lite`): a short flash, a small kick
   (trauma 0.08), chunks (no burning / smoking ones) and dust; the EX_BUILDING bursts become small
   Medium bursts; no fireball chain, no smoke column, no ruin fires, sparks or embers, a faint scorch.
@@ -753,9 +798,19 @@ factory and barracks of three houses at 40 % (north row) and 15 % (south row), h
   one-pixel specks of the tile colour per tick (World::particles), now and then (rand % 80) a wormsign burst
   EX_WORMSN1..6, and when it swallows a vehicle its maw EX_WORM (the redesign pack renders it) and EX_WORMDUST. Modern
   skips the specks (`Effects::replacesWormParticles`, 2D and 3D) and the wormsign / dust sprites; driven by the worm's
-  position and state: a lit hump of sand heaving along over it (kMound tinted to the terrain, a bow wave ahead, a dark
-  ring of disturbed sand), furrows of pushed-aside sand settling behind it (scorch kind 5, ~5 s), ripples (kind 7, a
-  sand-coloured ring), sand dust and grains; each wormsign = a spray of sand, grains, dust and a ring of heaved sand; the
+  position and state. A broken ridge of sand (`kCrest`) rolls over the moving worm. In both Enhanced 2D and 3D,
+  `render/worm_motion.hpp` rounds the crest's path into the next route leg. The shoulders turn a little later and
+  the two banks of sand settle along the path the crest took. The effect stays within six pixels of the moving worm.
+  It leaves pathfinding, targeting, occupied tiles and swallow timing unchanged. The banks persist
+  (scorch kind 5, ~5 s), with ripples (kind 7), drifting dust and airborne grains. A wormsign throws sand out from the
+  ridge. In Modern effects each sign also triggers a brief electrical discharge (`Effects::spawnWormArc` and
+  `updateWormArcs`). The leading filament leaps to one side, a second answers across the ridge and a smaller one can
+  run down the wake. Each contact stays put while a bright pulse runs back along the channel. The light on the sand,
+  reflections and spray of sparks follow the same timing. The channels last 0.58–0.72 game seconds.
+  `render/wormsign.hpp` builds the same seeded paths in world space for Enhanced 2D and both 3D presets. Each view
+  projects the path and joins the edges into one continuous strip with a white core and a blue halo. In 3D the
+  path follows terrain height and observes `pointHidden`. The simulation still determines when a sign occurs.
+  `D2K_WORM_ARCS=1` keeps discharges over travelling worms for screenshots. The
   swallow = sand erupting round the maw, sand clumps and the victim's metal flung out, a sand-coloured shockwave and dust
   ring, a small camera kick, churned sand (kind 6, ~12 s) and the swallow's dust settling. The maw art stays (it is the
   worm itself; there is no SANDWORM model, so 3D draws it as before as a sprite). `D2K_VFX_DEMO=worm --vfx-demo --at 31
@@ -2109,8 +2164,9 @@ HOLD keep the original pulsing green.
   starport), then the production panel from y 212: power meter on the left, a segmented control of
   four tabs (22 tall, ready badge, progress line), the tray with the 2-column icon grid, two scroll
   buttons at the bottom.
-- Top: OPTIONS at the top-left, the mission timer centred over the battlefield, the power and credits
-  readouts against the column.
+- Top: the mission timer centred over the battlefield; OPTIONS, the power and the credits readouts against the
+  column (OPTIONS was at the top-left until 0.0.6, where clicks aimed at units opened it by accident -
+  sebastiannowak8443, YouTube; it now opens on release, and returns to the top-left only when the window is too narrow).
 - No selection panel: health shows as bars above the selected units and buildings (MapRenderer,
   health-bar setting; a selected building gets corner brackets around its whole footprint -
   tilesOccupiedAll, skirt included - and the bar centred above its art, plus the PRIMARY "1"; a
@@ -2146,3 +2202,25 @@ view (`cameraRange` in session.cpp): the view may slide until only min(6 cells, 
 screen, so a small map zoomed out far can be moved anywhere (edge scroll, keys, trackpad / right-drag pan, zoom around
 the cursor, glides all go through the same clamp). Zooming out past the fit centres the map once on that axis
 (`Session::zoomAround`); it never snaps back afterwards. Black look and Graphics: Original keep the original clamp.
+
+## Zoom-out limit (`render/zoom_limit.hpp`, Settings `zoomLimit`)
+
+Not original (Nixon, Discord #suggestions 2026-12-04; Polf-h7t, YouTube; TAK02: an option, not a fixed change): how
+much of the MAP the battlefield view may show at most when zoomed out, Enhanced and 3D (Graphics: Original has no
+zoom). The cap is a ground AREA in world px, so it does not depend on the window / display size, its pixel density,
+the UI scale or the window's shape (a wide window sees wider and a little less tall, same number of cells):
+
+| value | area | e.g. 1040 x 800 px view |
+|---|---|---|
+| `free` | none (the view's own 0.25x / 3D 0.3x) | - |
+| `original` | 480 x 380 world px (178 cells): the 1998 battlefield, its 640x400 game screen minus the 160 px sidebar and the 20 px options bar (re/notes/ui.md §2) | 15.2 x 11.7 cells |
+| `wider` | 1.5 x 1.5 times that (720 x 570 px, 401 cells) | 22.8 x 17.6 cells |
+
+2D: the smallest zoom = sqrt(viewW * viewH / area) (`viewW_ x viewH_`, the visible battlefield; the phone layout: the
+whole screen). `Session::minZoom()` is the floor of the wheel / pinch / trackpad / gamepad (LT) zoom and of the Smooth
+camera's zoom target, and `Session::enforceZoomLimit()` (every frame, before the map-edge clamp) zooms a wider view in
+around its centre (a saved `lastZoom`, `--zoom`, the option changed in the pause menu, a window resize). Zooming in,
+the edge clamp and the minimap frame are unchanged (the frame is drawn from the same camera). Free = the code paths
+of before (screenshots byte-identical). The graphics previews (`presetPreview`) frame their own shots: no limit.
+For the 3D camera see docs/3d-mode.md "Zoom-out limit". Screenshot runs: `--zoom-limit free|wider|original`.
+

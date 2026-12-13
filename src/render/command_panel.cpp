@@ -13,14 +13,18 @@ using Icon = UiSkin::Icon;
 using State = UiSkin::State;
 // Layout in original pixels, relative to the column's left edge (x) and the window top (y).
 constexpr float kRadarX = 8, kRadarY = 8, kRadarSize = 144;  // minimap frame
-constexpr float kRow1Y = 158, kRow1H = 24, kRow2Y = 186, kRow2H = 20;
+constexpr float kRow1Y = 158, kRow1H = 24, kRow2Y = 186, kRow2H = 20, kRow3Y = 210, kRow3H = 22;
 struct Def { float x, y, w, h; Icon icon; };
 constexpr Def kDefs[] = {
     {8, kRow1Y, 34, kRow1H, Icon::Repair},     {46, kRow1Y, 34, kRow1H, Icon::Sell},
     {84, kRow1Y, 34, kRow1H, Icon::Guard},     {122, kRow1Y, 34, kRow1H, Icon::Retreat},
     {8, kRow2Y, 72, kRow2H, Icon::Upgrade},    {84, kRow2Y, 72, kRow2H, Icon::Starport},
-    {4, 3, 70, 17, Icon::Options},  // top-left of the window
+    {4, 3, 70, 17, Icon::Options},  // x: left of the power well (CommandPanel::buttonRect); top-left when that has no room
+    // Transfers to allies (setCoop): give the selected units, send 500 / 1000 / 5000 credits.
+    {8, kRow3Y, 52, kRow3H, Icon::None},  {63, kRow3Y, 29, kRow3H, Icon::None},
+    {95, kRow3Y, 29, kRow3H, Icon::None}, {127, kRow3Y, 29, kRow3H, Icon::None},
 };
+constexpr int kCreditAmounts[3] = {500, 1000, 5000};
 }  // namespace
 
 void CommandPanel::layout(float panelX, int outW, int outH) {
@@ -36,8 +40,18 @@ SDL_FRect CommandPanel::radarRect() const {
 
 SDL_FRect CommandPanel::buttonRect(int b) const {
     const Def& d = kDefs[b];
-    const float x0 = b == kOptions ? 0 : panelX_;
-    return {x0 + skin_.px(d.x), skin_.px(d.y), skin_.px(d.w), skin_.px(d.h)};
+    if (b == kOptions) {
+        // Not at the battlefield's top-left corner any more (sebastiannowak8443, YouTube 2026-12-02: clicks and boxes
+        // aimed at units there opened the pause menu): in the top-right group beside the power and credits wells,
+        // where the map is already covered. A window too narrow for it (the mission timer in the way) keeps the
+        // top-left place.
+        const float w = skin_.px(d.w), gap = skin_.px(4);
+        float x = powerRect().x - gap - w;
+        const float leftLimit = timerShown_ ? timerRect().x + timerRect().w + gap : skin_.px(d.x);
+        if (x < leftLimit) x = skin_.px(d.x);
+        return {x, skin_.px(d.y), w, skin_.px(d.h)};
+    }
+    return {panelX_ + skin_.px(d.x), skin_.px(d.y), skin_.px(d.w), skin_.px(d.h)};
 }
 
 // The original shows UPGRADE while something can be upgraded (FUN_00446760) and STARPORT with a
@@ -45,11 +59,14 @@ SDL_FRect CommandPanel::buttonRect(int b) const {
 bool CommandPanel::enabled(int b, const game::World& w, int side) const {
     if (b == kUpgrade) return !w.upgradableBuildings(side).empty() || w.upgradeQueue(side).active;
     if (b == kStarport) return w.starportOpen(side);
+    if (b == kGive) return coopRow_ && coopGive_ && coopHasUnits_;
+    if (b >= kCr500 && b <= kCr5000) return coopRow_ && coopCredits_ && w.transferableCredits(side) >= kCreditAmounts[b - kCr500];
     return true;
 }
 
 int CommandPanel::hit(float x, float y) const {
     for (int b = 0; b < kCount; ++b) {
+        if (b >= kGive && !coopRow_) continue;
         const SDL_FRect rc = buttonRect(b);
         if (x >= rc.x && y >= rc.y && x < rc.x + rc.w && y < rc.y + rc.h) return b;
     }
@@ -85,9 +102,16 @@ void CommandPanel::drawBlock(const game::World& w, int side, int cursorMode, boo
     skin_.panel({panelX_, 0, float(outW_) - panelX_, float(outH_)});
     skin_.frame({panelX_ + skin_.px(kRadarX), skin_.px(kRadarY), skin_.px(kRadarSize), skin_.px(kRadarSize)});
     const int hot = hit(mouseX, mouseY);
-    static const char* const kLabels[kCount] = {"", "", "", "", "UPGRADE", "STARPORT", "OPTIONS"};
+    static const char* const kLabels[kCount] = {"", "", "", "", "UPGRADE", "STARPORT", "OPTIONS", "GIVE", "", "", ""};
     for (int b = 0; b < kCount; ++b) {
-        if (b == kOptions) continue;
+        if (b == kOptions || (b >= kGive && !coopRow_)) continue;
+        if (b >= kCr500) {  // the amounts are plain numbers (not translated)
+            const bool on = enabled(b, w, side);
+            const State s = !on ? State::Disabled : pressed_ == b ? State::Pressed : hot == b ? State::Hot : State::Normal;
+            const int a = kCreditAmounts[b - kCr500];
+            skin_.button(buttonRect(b), Icon::None, s, a >= 1000 ? std::to_string(a / 1000) + "k" : std::to_string(a));
+            continue;
+        }
         const bool on = enabled(b, w, side);
         const bool lit = (b == kRepair && cursorMode == 2) || (b == kSell && cursorMode == 3) || (b == kUpgrade && upgradeLit) ||
                          (b == kStarport && starportLit);
@@ -107,6 +131,7 @@ void CommandPanel::drawBlock(const game::World& w, int side, int cursorMode, boo
 }
 
 void CommandPanel::drawTopBar(const game::World& w, int side, float mouseX, float mouseY) {
+    timerShown_ = w.missionTimer() >= 0;  // (before the OPTIONS button: its place depends on it)
     const int hot = hit(mouseX, mouseY);
     skin_.button(buttonRect(kOptions), Icon::Options, pressed_ == kOptions ? State::Pressed : hot == kOptions ? State::Hot : State::Normal,
                  tr("OPTIONS"));
@@ -146,7 +171,6 @@ void CommandPanel::drawTopBar(const game::World& w, int side, float mouseX, floa
     skin_.label(pw, p.x + skin_.px(15) + (room - skin_.textW(pw, ps)) / 2, p.y + (p.h - skin_.textH(ps)) / 2, pc, ps);
 
     // Mission timer (FUN_004255e0: "%02d:%02d" of t / 1500, t / 25 % 60), red like FONTCOL.
-    timerShown_ = w.missionTimer() >= 0;
     if (timerShown_) {
         const SDL_FRect t = timerRect();
         skin_.well(t);
@@ -158,11 +182,18 @@ void CommandPanel::drawTopBar(const game::World& w, int side, float mouseX, floa
     }
 }
 
+CommandAction CommandPanel::mouseUp(float x, float y) {
+    const bool options = pressed_ == kOptions && hit(x, y) == kOptions;
+    pressed_ = -1;
+    return options ? CommandAction{CommandAction::Options} : CommandAction{};
+}
+
 CommandAction CommandPanel::mouseDown(float x, float y, int button, const game::World& w, int side) {
     if (button != SDL_BUTTON_LEFT) return {};
     const int b = hit(x, y);
     if (b < 0 || !enabled(b, w, side)) return {};
     pressed_ = b;
+    if (b == kOptions) return {};  // opens on release over it (mouseUp): a press that slides off does nothing
     switch (b) {
     case kRepair: return {CommandAction::RepairMode};
     case kSell: return {CommandAction::SellMode};
@@ -170,7 +201,10 @@ CommandAction CommandPanel::mouseDown(float x, float y, int button, const game::
     case kRetreat: return {CommandAction::Retreat};
     case kUpgrade: return {CommandAction::Upgrade};
     case kStarport: return {CommandAction::Starport};
-    case kOptions: return {CommandAction::Options};
+    case kGive: return {CommandAction::GiveUnits};
+    case kCr500:
+    case kCr1000:
+    case kCr5000: return {CommandAction::SendCredits, kCreditAmounts[b - kCr500]};
     default: return {};
     }
 }
@@ -197,8 +231,23 @@ std::vector<UiSkin::TipLine> CommandPanel::tooltipAt(float x, float y, const gam
     case kUpgrade: return {{tr("Upgrades"), UiSkin::kGold}, {on ? tr("Shows the building upgrades") : tr("Nothing can be upgraded now"), hint}};
     case kStarport: return {{tr("Starport"), UiSkin::kGold}, {on ? tr("Order units at today's prices (CHOAM)") : tr("Needs a Starport"), hint}};
     case kOptions: return {{tr("Options"), UiSkin::kGold}, {tr("Pause menu (Esc)"), hint}};
+    case kGive:
+        return {{trf("Give units to %s", coopPartner_.c_str()), UiSkin::kGold},
+                {on ? tr("The selected units change sides (not aircraft or the MCV)") : tr("Select your ground units first"), hint}};
+    case kCr500:
+    case kCr1000:
+    case kCr5000:
+        return {{trf("Send %d credits to %s", kCreditAmounts[hit(x, y) - kCr500], coopPartner_.c_str()), UiSkin::kGold},
+                {on ? tr("Taken from your cash first, then your spice") : tr("Not enough credits"), hint}};
     default: return {};
     }
+}
+
+std::vector<SDL_FRect> CommandPanel::navButtons(const game::World& w, int side) const {
+    std::vector<SDL_FRect> v;
+    for (int b = 0; b < kCount; ++b)
+        if (enabled(b, w, side)) v.push_back(buttonRect(b));
+    return v;
 }
 
 }  // namespace d2k::render

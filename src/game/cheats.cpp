@@ -15,10 +15,7 @@ using namespace cell_flags;
 
 namespace {
 
-bool isSpecialWeapon(int beh) {  // same set as production.cpp
-    return beh == behaviour::kOrnithopter || beh == behaviour::kDeathHand || beh == behaviour::kSaboteur ||
-           beh == behaviour::kFremen;
-}
+bool isSpecialWeapon(int beh) { return isPalacePower(beh); }  // same set as production.cpp
 // Flyers / worms: nothing can carry them; a delivery spawns them directly at the drop point.
 bool spawnsDirectly(int beh) {
     return beh == behaviour::kCarryall || beh == behaviour::kFrigate || beh == behaviour::kOrnithopter ||
@@ -408,8 +405,8 @@ bool World::cheatProductionNoFactory(int side, ProductionSlot& q) {
         q.progress = kBuildDone;
     }
     cheats_.deliveryBacklog[side].push_back(static_cast<std::uint8_t>(q.type));
+    unitReadyMentat(side, q.type);
     q.type = -1;
-    mentat(side, "UNITREADY", true);
     return true;
 }
 

@@ -4,6 +4,8 @@
 //   Original mouse scheme: with an own factory selected (and no units), Alt+left click on the
 //     ground sets its rally point (plain left / right clicks keep their original meaning).
 //   Modern scheme: with an own factory selected (and no units), right click on the ground.
+//   Touch / gamepad: the touch bar's Rally point button / the command ring's Rally point slice arms it (Session::
+//     rallyArmed), then the next tap / A acts as the Alt+left click; Clear rally drops the point.
 //   Either click on the factory itself clears the point.
 
 #include "game/world.hpp"

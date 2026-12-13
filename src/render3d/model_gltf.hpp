@@ -84,6 +84,7 @@ struct FrameMapEntry {
 };
 struct FrameMap {
     int dirs = 8;
+    float anchorX = 0, anchorY = 0;  // 2D hotspot relative to the projected model origin
     std::vector<FrameMapEntry> frames;  // by key; anim empty = no entry
 };
 bool loadFrameMap(const std::string& path, FrameMap& out, std::string& err);

@@ -76,6 +76,9 @@ constexpr std::uint32_t kMaxElements = 1u << 20;
 constexpr std::uint32_t kModernTailMagic = 0x4E444F4D;  // "MODN"
 constexpr std::uint32_t kRulesTailMagic = 0x4C555352;   // "RSUL": optional rules (v13)
 constexpr std::uint32_t kMpTailMagic = 0x4D4C5550;      // "PULM": several human sides (v11)
+constexpr std::uint32_t kDifficultyTailMagic = 0x46464944;  // "DIFF": per-side AI difficulty (v17)
+constexpr std::uint32_t kInfantryTurnsMagic = 0x4E525554;  // "TURN": on foot, move while turning (v26)
+constexpr std::uint32_t kYourHouseTailMagic = 0x45535548;  // "HUSE": "Your house" swapped sides (v19)
 
 
 struct CountAr {
@@ -199,7 +202,13 @@ struct InAr {
     template <class T> void local(T& v) { one(v); }
     void modernUnits(std::vector<Unit>& v);
     void bornTicks(Side& s) {
-        for (int i = s.firstUnit; i != -1; i = s.nextObject(i)) one(s.units[std::size_t(i)].bornTick);
+        // Runs inside io(), before load() validated the pools: check every step (and stop a cycle).
+        const std::size_t n = std::min(s.units.size(), s.links.size());
+        std::size_t steps = 0;
+        for (int i = s.firstUnit; i != -1; i = s.nextObject(i)) {
+            if (i < 0 || std::size_t(i) >= n || ++steps > n) throw SaveError("save game: bad unit list");
+            one(s.units[std::size_t(i)].bornTick);
+        }
     }
 };
 
@@ -364,7 +373,7 @@ struct SaveAccess {
             w.unlimitedObjects_ = false;  // older saves: the original 1000-slot pools
         }
         // (Always written when a later tail follows, so the reader knows where it ends.)
-        if (ar.version >= 9) ar.optionalTail(w.attackMoves_, w.modernMovement_ || w.mp_.active || w.starportRetry_ || w.buildTopRow_ || w.modernAi_);  // absent when empty (Original)
+        if (ar.version >= 9) ar.optionalTail(w.attackMoves_, w.modernMovement_ || w.mp_.active || w.starportRetry_ || w.buildTopRow_ || w.modernAi_ || w.wallRepair_ || w.starportOrderLimit_ != 6 || w.ignoreLastHarvesters_ || w.wormsEatThumpers_ || w.freeHarvester_ || w.infantryTurns_ || w.hasSideDifficulties() || w.houseSwapped_ != 0);  // absent when empty (Original)
         else w.attackMoves_.clear();
         // v10: Modern movement (not original): present only in Modern games, so an Original
         // game saves and hashes exactly as before.
@@ -386,14 +395,44 @@ struct SaveAccess {
         // v13: the optional per-game rules (starport retry, top-row building): a marker and a bit mask, only
         // when one is on, so a game with both off saves and hashes exactly as before.
         // v15: "AI: Modern" (bit 4) and then its armies (World::modernArmies_), only when it is on.
-        std::uint8_t ruleBits = (w.starportRetry_ ? 1 : 0) | (w.buildTopRow_ ? 2 : 0) | (w.modernAi_ ? 4 : 0);
+        // v20: "Wall repair" (bit 8).
+        // v21: "Starport order limit" (bit 16, then the limit as a byte: 10 / 15 / 20 / 0 = Unlimited), only when not 6.
+        // v22: "Last enemy units: Ignore harvesters" (bit 32), only when it is on.
+        // v23: "Worms eat thumpers" (bit 64), only when it is on.
+        // v24: "Free harvester when none left" (bit 128, then the per-side wait ticks), only when it is on.
+        std::uint8_t ruleBits = (w.starportRetry_ ? 1 : 0) | (w.buildTopRow_ ? 2 : 0) | (w.modernAi_ ? 4 : 0) | (w.wallRepair_ ? 8 : 0) |
+                                (w.starportOrderLimit_ != 6 ? 16 : 0) | (w.ignoreLastHarvesters_ ? 32 : 0) | (w.wormsEatThumpers_ ? 64 : 0) |
+                                (w.freeHarvester_ ? 128 : 0);
         if (ar.version >= 13 && ar.markedTail(kRulesTailMagic, ruleBits != 0)) ar(ruleBits);
         else ruleBits = 0;
         w.starportRetry_ = (ruleBits & 1) != 0;
         w.buildTopRow_ = (ruleBits & 2) != 0;
         w.modernAi_ = ar.version >= 15 && (ruleBits & 4) != 0;
+        w.wallRepair_ = ar.version >= 20 && (ruleBits & 8) != 0;
+        w.ignoreLastHarvesters_ = ar.version >= 22 && (ruleBits & 32) != 0;
+        w.wormsEatThumpers_ = ar.version >= 23 && (ruleBits & 64) != 0;
+        w.freeHarvester_ = ar.version >= 24 && (ruleBits & 128) != 0;
+        if (ar.version >= 21 && (ruleBits & 16)) {
+            auto limit = static_cast<std::uint8_t>(w.starportOrderLimit_);
+            ar(limit);
+            w.starportOrderLimit_ = World::validStarportLimit(limit);
+        } else {
+            w.starportOrderLimit_ = 6;
+        }
         if (w.modernAi_) ar(w.modernArmies_);
         else w.modernArmies_ = {};
+        if (w.freeHarvester_) ar(w.freeHarvesterSince_);
+        else w.freeHarvesterSince_.fill(0);
+        // v17: the computer players' own difficulty levels (team skirmish lobbies), only when a side has one, so
+        // every game with the one lobby-wide difficulty saves and hashes exactly as before.
+        if (ar.version >= 17 && ar.markedTail(kDifficultyTailMagic, w.hasSideDifficulties())) ar(w.sideDifficulty_);
+        else w.sideDifficulty_.fill(-1);
+        // v19: "Your house" (not original): the sides whose house changed at the start, only when there are any, so
+        // every game with the mission's own houses saves and hashes exactly as before (the houses are in Side).
+        if (ar.version >= 19 && ar.markedTail(kYourHouseTailMagic, w.houseSwapped_ != 0)) ar(w.houseSwapped_);
+        else w.houseSwapped_ = 0;
+        // v26: no per-unit data. Keep the world byte-identical with the rule off.
+        w.infantryTurns_ = ar.version >= 26 && ar.markedTail(kInfantryTurnsMagic, w.infantryTurns_);
     }
     template <class Ar> static constexpr void io(Ar& ar, ModernAiArmy& a) {
         ar(a.phase, a.group, a.targetSide, a.targetX, a.targetY, a.stageX, a.stageY, a.rallyX, a.rallyY, a.leg, a.legs, a.legsToStage, a.phaseTick,
@@ -412,6 +451,61 @@ struct SaveAccess {
         io(ar, w);
         if (snapshot) ar.copyShared();
     }
+    // Every index a loaded game follows without a check (object lists, slot references, template types, sides):
+    // a corrupt or crafted save / replay / .d2kmp is refused here instead of reaching memory outside the pools.
+    static void validateObjects(const World& w) {
+        auto fail = [](const char* what) { throw SaveError(std::string("save game: bad ") + what); };
+        const auto& T = *w.rules_.templates;
+        const int nExpl = static_cast<int>(T.explosions.size());
+        auto poolOf = [&](int side) -> std::size_t {
+            return side >= 0 && side < kMaxSides ? w.sides_[std::size_t(side)].links.size() : 0;
+        };
+        // A slot reference into `side`'s pool (the game masks these sides with & 7): kNoIndex (none) or a slot that exists.
+        auto refOk = [&](int index, int side) { return index == kNoIndex || (index >= 0 && std::size_t(index) < poolOf(side & 7)); };
+        auto sideOk = [](int side) { return side >= 0 && side < kMaxSides; };
+        if (!sideOk(w.mySide_) || w.scriptSide_ < -1 || w.scriptSide_ >= kMaxSides) fail("player side");
+        for (std::size_t si = 0; si < w.sides_.size(); ++si) {
+            const Side& s = w.sides_[si];
+            const std::size_t n = s.links.size();
+            auto idx = [n](int i) { return i == -1 || (i >= 0 && std::size_t(i) < n); };
+            for (const ObjectLink& l : s.links)
+                if (!idx(l.next) || !idx(l.prev)) fail("object link");
+            const std::pair<int, int> lists[] = {{s.firstUnit, s.lastUnit},
+                                                 {s.firstBuilding, s.lastBuilding},
+                                                 {s.firstBullet, s.lastBullet},
+                                                 {s.firstExplosion, s.lastExplosion}};
+            for (const auto& [first, last] : lists) {
+                if (!idx(first) || !idx(last)) fail("object list");
+                std::size_t steps = 0;
+                for (int i = first; i != -1; i = s.links[std::size_t(i)].next)
+                    if (++steps > n) fail("object list (cycle)");
+            }
+            for (int p : s.primaryBuilding)
+                if (!refOk(p, int(si))) fail("primary building");
+            for (std::size_t i = 0; i < n; ++i) {
+                const Unit& u = s.units[i];
+                if (u.alive) {
+                    if (u.type < 0 || u.type >= formats::kMaxUnitTypes || !sideOk(u.side)) fail("unit");
+                    if (!refOk(u.enemyIndex, u.enemySide) || !refOk(u.attackerIndex, u.attackerSide) ||
+                        !refOk(u.refineryIndex, u.side) || !refOk(u.repairPadIndex, u.side))
+                        fail("unit reference");
+                    if (u.cellspotFrom < 0 || u.cellspotFrom > 4 || u.cellspotTo < 0 || u.cellspotTo > 4) fail("unit sub-cell");
+                }
+                const Building& b = s.buildings[i];
+                if (b.alive) {
+                    if (b.type < 0 || b.type >= formats::kMaxBuildingTypes || !sideOk(b.side)) fail("building");
+                    if (!refOk(b.enemyIndex, b.enemySide) || !refOk(b.attackerIndex, b.attackerSide)) fail("building reference");
+                }
+                const Bullet& bu = s.bullets[i];
+                if (bu.alive && (bu.type < 0 || bu.type >= formats::kMaxWeapons || !sideOk(bu.side) || !refOk(bu.firerIndex, bu.side) ||
+                                 (bu.homingSide != -1 && !refOk(bu.homingIndex, bu.homingSide))))
+                    fail("bullet");
+                const Explosion& e = s.explosions[i];
+                if (e.alive && (e.type < 0 || e.type >= nExpl || !sideOk(e.side) || !refOk(e.unitIndex, e.side))) fail("explosion");
+            }
+        }
+    }
+
     static void load(World& w, SaveReader& in, std::uint32_t version) {
         const int width = w.width_, height = w.height_;
         InAr ar{in, version};
@@ -425,12 +519,15 @@ struct SaveAccess {
                 throw SaveError("save game: inconsistent object pool");
             for (int i : s.freeList)
                 if (i < 0 || std::size_t(i) >= n) throw SaveError("save game: bad free slot");
+        }
+        validateObjects(w);
+        for (Side& s : w.sides_)
             // Unlimited: the capacity a new game reserves, so growing never moves an object.
             if (w.unlimitedObjects_) s.reservePool(kMaxObjectsUnlimited);
-        }
         w.sounds_.clear();
         w.uiSounds_.clear();
         w.shots_.clear();
+        w.transfers_.clear();
     }
 };
 
@@ -446,8 +543,15 @@ template <class T> void OutAr::one(T& v) {
         w.f32(v);
     } else if constexpr (std::is_integral_v<T>) {
         using U = std::make_unsigned_t<T>;
-        const auto u = static_cast<std::uint64_t>(static_cast<U>(v));
-        for (std::size_t i = 0; i < sizeof(T); ++i) w.u8(static_cast<std::uint8_t>(u >> (8 * i)));
+        const U u = static_cast<U>(v);
+        if constexpr (sizeof(T) == 1) w.u8(static_cast<std::uint8_t>(u));
+        else if constexpr (sizeof(T) == 2) w.u16(static_cast<std::uint16_t>(u));
+        else if constexpr (sizeof(T) == 4) w.u32(static_cast<std::uint32_t>(u));
+        else if constexpr (sizeof(T) == 8) w.u64(static_cast<std::uint64_t>(u));
+        else {
+            const auto wide = static_cast<std::uint64_t>(u);
+            for (std::size_t i = 0; i < sizeof(T); ++i) w.u8(static_cast<std::uint8_t>(wide >> (8 * i)));
+        }
     } else if constexpr (IsStdArray<T>::value) {
         if constexpr (std::is_same_v<typename T::value_type, std::uint8_t>) w.bytes(v.data(), v.size());
         else for (auto& e : v) one(e);
@@ -512,7 +616,13 @@ template <class T> void InAr::one(T& v) {
         v = r.f32();
     } else if constexpr (std::is_integral_v<T>) {
         std::uint64_t u = 0;
-        for (std::size_t i = 0; i < sizeof(T); ++i) u |= std::uint64_t(r.u8()) << (8 * i);
+        if constexpr (sizeof(T) == 1) u = r.u8();
+        else if constexpr (sizeof(T) == 2) u = r.u16();
+        else if constexpr (sizeof(T) == 4) u = r.u32();
+        else if constexpr (sizeof(T) == 8) u = r.u64();
+        else {
+            for (std::size_t i = 0; i < sizeof(T); ++i) u |= std::uint64_t(r.u8()) << (8 * i);
+        }
         v = static_cast<T>(static_cast<std::make_unsigned_t<T>>(u));
     } else if constexpr (IsStdArray<T>::value) {
         if constexpr (std::is_same_v<typename T::value_type, std::uint8_t>) r.bytes(v.data(), v.size());
@@ -630,7 +740,7 @@ D2K_SAVE_SIZE(Bullet, 92);
 D2K_SAVE_SIZE(Explosion, 56);
 D2K_SAVE_SIZE(Side, 5120);  // (links: a vector since v8)
 D2K_SAVE_SIZE(PathFinder, 24068);
-D2K_SAVE_SIZE(World, 132944);  // (+736: modernAi_ + modernArmies_, saved in the rules tail (v15); +8: netWorms_, not saved - from the setup; +248: MpState, saved in the multiplayer tail; viewSide_: presentation, not saved; Modern movement scratch: not saved; +8: Rules::ext and Rules::unlimitedObjects, not saved - set by the loader; orderUnitLimit_: a UI setting, not saved)
+D2K_SAVE_SIZE(World, 133088);  // (+24: ownTemplates_ + sardaukarDropType_ / sardaukarIconType_, not saved - rebuilt from the setup (the Sardaukar drop); +24: transfers_, the render-only transfer events of the last tick, not saved; +32: freeHarvester_ + freeHarvesterSince_, saved in the rules tail (v24) when on; +8: starportOrderLimit_, saved in the rules tail (v21) when not 6; +8: sideDifficulty_, saved in the v17 difficulty tail; +736: modernAi_ + modernArmies_, saved in the rules tail (v15); +8: netWorms_, not saved - from the setup; +248: MpState, saved in the multiplayer tail; viewSide_: presentation, not saved; Modern movement scratch: not saved; +8: Rules::ext and Rules::unlimitedObjects, not saved - set by the loader; orderUnitLimit_: a UI setting, not saved)
 #undef D2K_SAVE_SIZE
 #endif
 
@@ -666,7 +776,14 @@ void writeMeta(SaveWriter& w, const SaveMeta& m) {
     // Version 10.
     w.u8(m.modernMovement ? 1 : 0);
     // Version 13.
-    w.u8((m.starportRetry ? 1 : 0) | (m.buildTopRow ? 2 : 0) | (m.modernAi ? 4 : 0));  // (bit 4: v15)
+    w.u8((m.starportRetry ? 1 : 0) | (m.buildTopRow ? 2 : 0) | (m.modernAi ? 4 : 0) | (m.cdRules106 ? 8 : 0) | (m.wallRepair ? 16 : 0) |
+         (m.starportOrderLimit != 6 ? 32 : 0) | (m.ignoreLastHarvesters ? 64 : 0) | (m.wormsEatThumpers ? 128 : 0));  // (4: v15, 8: v18, 16: v20, 32: v21, 64: v22, 128: v23)
+    // Version 19.
+    w.i32(m.yourHouse);
+    // Version 21: the starport order limit, only when bit 32 says it is not 6.
+    if (m.starportOrderLimit != 6) w.u8(static_cast<std::uint8_t>(m.starportOrderLimit));
+    // Second rules byte (v24), also used by "Infantry turns" from v26.
+    w.u8((m.freeHarvester ? 1 : 0) | (m.infantryTurns ? 2 : 0));
 }
 
 SaveMeta readMeta(SaveReader& r, std::uint32_t version) {
@@ -706,11 +823,24 @@ SaveMeta readMeta(SaveReader& r, std::uint32_t version) {
         m.missionNumber = r.i32();
     }
     if (version >= 10) m.modernMovement = r.u8() != 0;
+    bool hasStarportLimit = false;
     if (version >= 13) {
         const std::uint8_t bits = r.u8();
         m.starportRetry = (bits & 1) != 0;
         m.buildTopRow = (bits & 2) != 0;
         m.modernAi = version >= 15 && (bits & 4) != 0;
+        m.cdRules106 = version >= 18 && (bits & 8) != 0;
+        m.wallRepair = version >= 20 && (bits & 16) != 0;
+        hasStarportLimit = version >= 21 && (bits & 32) != 0;
+        m.ignoreLastHarvesters = version >= 22 && (bits & 64) != 0;
+        m.wormsEatThumpers = version >= 23 && (bits & 128) != 0;
+    }
+    if (version >= 19) m.yourHouse = r.i32();
+    if (hasStarportLimit) m.starportOrderLimit = World::validStarportLimit(r.u8());
+    if (version >= 24) {
+        const std::uint8_t bits2 = r.u8();
+        m.freeHarvester = (bits2 & 1) != 0;
+        m.infantryTurns = version >= 26 && (bits2 & 2) != 0;
     }
     return m;
 }

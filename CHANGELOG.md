@@ -3,6 +3,514 @@
 All notable changes to OpenD2K. Versions follow `MAJOR.MINOR.PATCH`; while the major version is 0,
 any release may change settings or save games (old saves keep loading where possible).
 
+## 0.0.6 - 2026-12-13
+
+### Added
+- **Attack-move and rally points on phones and tablets** (foxtrot2novmbr, ModDB): the touch command bar had no way to use
+  them. With your own armed units selected it now shows an **Attack-move** button (no need to turn on Options, Attack-move:
+  that option is for the A key on a keyboard; in multiplayer the lobby's Attack-move rule still applies): tap it (it lights up), then tap the
+  map, and the units attack-move there (an enemy under your finger is attacked); tap the button again, X or Menu to
+  cancel. With exactly one factory selected (barracks, light / heavy factory, high-tech, WOR, starport) it shows **Rally
+  point**: tap it, then tap the ground to set the rally point (a tap on the factory clears it), and **Clear rally** when
+  the factory has one; the flag and dashed line show as on the computer. On the phone, the tablet and Graphics: Original
+  (where the buttons wrap onto a second row if the screen is narrow). On a gamepad the command ring's Attack-move slice
+  becomes **Rally point** when a factory is selected. Translated in all eight languages.
+- **The host sends a multiplayer save in the lobby** (crc4430, GitHub #67): when the host resumes a saved multiplayer game
+  and a joiner does not have that `.d2kmp`, the joiner gets "The host can send you this saved game" with **Get save from
+  host** (or it starts by itself with "Send missing files automatically"), with the same progress bar as community maps.
+  The joiner checks the file (size, checksum, and that it is exactly the host's save) before it goes into its own
+  saves/mp folder under a safe name (at most 16 MB); joiners who already have the save get nothing. Works on LAN and
+  through the online relay; no new protocol version. Translated in all eight languages.
+- **First-run controls question** (Slon, Discord, 2026-12-10): a Modern-RTS player right-clicked to give orders in the default
+  Original mouse scheme (right click deselects, right-drag pans the screen), lost his selection and found the game
+  unplayable; Options, Controls, Mouse controls: Modern was there but not found. A new player is now asked once, after the
+  welcome page, over the main menu (Original and Enhanced): *Classic (1998)* (left click gives orders, right click
+  deselects) or *Modern RTS* (left click selects, right click gives orders), highlighted Classic with Graphics: Original,
+  Modern otherwise; Esc takes the highlighted one. Mouse, keyboard and gamepad. The keys follow the scheme. Never asked of
+  players with a settings.ini, of touch / TV devices, or after Mouse controls was set in Options (`controlsChosen`).
+  `--menu-page first-controls`.
+- **The Emperor barracks: the gate lion** (darthskarr8975, YouTube: every house's barracks shows its house animal; the
+  owner approved round 4 on 2026-12-10; TAK02, Discord: more soot and small open flames on damaged buildings). A barracks
+  owned by the Emperor is now a colossal lion of dusty gold lying on a marble plinth, with the soldiers' gate in its chest,
+  a cloth in the house colour over its hips, braziers and sentinels at its paws and flags at the back - in Graphics 3D
+  (Reimagined models pack) and Enhanced 2D (redesign pack). Below half health it is a broken building: a bite out of the
+  mane, the ear gone, a crack across the face, blast holes with the inside showing, the tail broken, the cloth burnt, and
+  the damage fires burn at those wounds (in Enhanced 2D too). Render only: the Emperor still builds the Harkonnen-style
+  barracks, with the same cells, rules and sounds.
+  In 3D the soldiers now walk out through the lion's open mouth (TAK02, Discord: soldiers walking out of the lion's mouth,
+  as in the Psi-Corps barracks): tall infantry crouch under the arch and step down the paving with their feet on the
+  ground (Smooth motion on). Render only.
+  In Enhanced 2D the lion has new layered art with the roof, lintel and posts in front, and newly trained soldiers step
+  out of the shade inside its mouth (Smooth unit motion on; render only). The Atreides, Ordos and Harkonnen barracks are
+  unchanged.
+- **Co-op awareness** (strategyfun and MrChaser, YouTube co-op stream; the owner): while your ally places a building you
+  see a translucent outline of it in the ally's colour on the tiles under the ally's cursor, with the ally's name, red
+  where it cannot be placed; it disappears when the ally places or cancels. **Pings**: Alt+click on the map or the
+  minimap (or the radar), or press **V** at the cursor (rebindable), and your allies see a pulsing mark on the map and
+  on the minimap with a short sound (at most about one per second). Your ally's view shows as a thin frame in the
+  ally's colour on your minimap. All of it travels in a small separate network message outside the game's order
+  stream, so it can never desync a game, and a lost message is simply replaced by the next; it works on LAN and through
+  the online relay, and only allies receive it. New option **Show partner's cursor / pings / camera** (Options >
+  Controls, on by default). Part of the kMpProtocol 30 update. Translated in all eight languages.
+- **Transfers to allies** (strategyfun and MrChaser, YouTube co-op stream; the owner): in co-op "Own base" and "Play the
+  ally", and in team games with allied human players, you can give your selected ground units to your ally (harvesters
+  included; aircraft and the MCV not for now) and send credits. Press **J**, the **GIVE** button under the command
+  buttons (Enhanced), or hold **Alt** and drag from your selected units onto the ally's unit or building. The units change
+  owner and colour at once, keep their health and spice load, and your ally hears "Reinforcements have arrived" and sees
+  a notice. **Shift+J** sends 1000 credits; the **500 / 1k / 5k** buttons send those amounts (taken from your cash
+  first, then your spice; refused with a message when you have less). With several allies, pressing J again within a
+  moment picks the next one (the name shows). Never to enemies or computer players. New lobby rule **Transfers to
+  allies: Off / Units / Units + credits** (Units + credits in co-op, Off in versus by default; `--mp-rules
+  transfers=off|units|all`); both keys can be rebound (Options > Controls > Key bindings). The transfers are ordinary
+  lockstep orders, so every player sees the same game and saves keep them. New network protocol (kMpProtocol 30): every
+  player needs this version. Translated in all eight languages.
+- **The Emperor in skirmish and multiplayer** (the owner; X3M, Discord): the skirmish and multiplayer lobbies offer a
+  fourth house, "Emperor (OpenD2K)", for you and for the computer players. The Emperor plays the Harkonnen-style base with
+  the Imperial heavy factory, the Imperial palace and the Sardaukar, and you hear the Emperor's unit voices over the radio.
+  The computer players build and attack with it like with the other houses. Graphics: Original's SKIRMISH page keeps the
+  three original houses. The remembered lobby settings keep the Emperor. New network protocol (kMpProtocol 29): every
+  player needs this version. Translated in all eight languages. The Emperor cannot build the Harkonnen palace (no Death Hand; the
+  owner): its palace is the Imperial one (kMpProtocol 31). **Sardaukar drop**: the Imperial palace's power, like the
+  Fremen of the Atreides palace: when it is charged, click it on the sidebar, pick a spot on the map and a carryall brings
+  5 Sardaukar there. The computer Emperor uses it too. **Guild favour**: the Emperor's starport is 25 % cheaper and the
+  frigate arrives 30 % sooner. **Imperial tribute**: an Imperial palace brings a steady 350 credits a minute (at the
+  default game speed). Skirmish and multiplayer only; translated in all eight languages.
+- **The lobby remembers the host's settings, and "Back to lobby" after a match** (strategyfun and MrChaser, YouTube co-op
+  stream; the owner). A hosted room (LAN or online) now starts from the host's last lobby of that mode: versus, co-op
+  skirmish and co-op mission each remember the map or mission, starting credits, tech level, units, worms, crates, the
+  difficulty, every game rule, game speed, the pause rules, Sync day/night, a leaver's side, the co-op mode and mission
+  rules, "Send missing files automatically" and the computer players with their house, colour, team and difficulty
+  (settings.ini `mpLobbyVersus` / `mpLobbyCoop` / `mpLobbyMission`; unknown or damaged values fall back to the defaults).
+  A new **Reset to defaults** button in the host's lobby puts every value and rule back to what the current graphics
+  preset gives. At the end of a multiplayer or co-op match the result page offers **Back to lobby** next to Continue:
+  whoever picks it returns to the same room with the same players and settings (each player keeps house, colour, team and
+  start position, nobody is ready), the host can change settings or press Start for a rematch, players who leave free
+  their slot, and an online room is listed and joinable again. After a won co-op mission the campaign's next mission is
+  already chosen, so going on is one click. The lobby also shows the AI rule (Original / Modern) to everybody in its
+  subtitle and next to the AI difficulty. New network protocol (kMpProtocol 28): every player needs 0.0.6. The online room
+  servers get a small update for the statistics (they keep working with 0.0.6 before it). Translated in all eight
+  languages.
+- **Menu music on the mission screens** (TAK02, Discord): in the Enhanced front end the main-menu theme (options.aud) now goes
+  on, without a restart, through the campaign house/territory/briefing pages, mission lists, custom missions, community
+  campaigns, the skirmish, multiplayer and co-op lobbies and Options, instead of silence. The score page keeps score.aud and
+  the mission's track still takes over when it starts. Graphics: Original keeps the original's silent pages.
+- **Next music track** (the owner): the key M (or the keyboard's media next-track key), rebindable as "Next music track"
+  in Options, Controls, Key bindings, and a "Next track" button in the in-game options (Enhanced: next to Music volume;
+  Graphics: Original: the options page's Music button) skip to another track, picked as when a track ends (the house's
+  list, never the same one twice in a row). A small "Music: name" note shows for three seconds. Nothing happens with the
+  music volume at 0 or without music files. Translated in all eight languages.
+- **Russian without any download** (the owner, after a Russian streamer's language list showed no Russian at all: he had
+  no translation folder, no Russian PS1 disc and no AI voices): the language list always offers **Русский**, like
+  Українська - OpenD2K's own Russian text now ships with the game on every platform (desktop, macOS app, iOS, tvOS,
+  Android), with English speech and cutscenes, also in Graphics: Original (OpenD2K's own Cyrillic letters). With the
+  optional Russian AI voices installed, Русский speaks with them: the former *Русский (AI, оригинальные голоса)* entry is
+  now this one (saved `ru-ai` settings and `--language ru-ai` keep working; the code is `ru`). Русский (перевод) and
+  Русский (PS1) are unchanged and show up when their files are there.
+- **Health bars: Selected + hover** (TAK02, Discord #suggestions): a new choice for Options, Graphics, Health bars (also
+  the in-game Health row) - bars stay hidden except over selected units / buildings and the unit or building under the
+  mouse pointer, Tiberian Sun / Red Alert 2 style (nothing under the shroud, no cloaked enemies). Enhanced and 3D; the
+  other modes are unchanged. settings.ini `healthBars=hover`, `--health-bars hover`.
+- **Double-click selects: On screen / within 5, 10 or 15 cells** (TAK02, Discord, World in Conflict style): Options,
+  Controls. A double-click (touch and gamepad: double tap) on an own unit selects the units of its type on the screen
+  (as before, the default) or only those within that many cells of it, on screen or not. Shift + double-click still
+  takes the whole map. settings.ini `doubleClickSelect`.
+- **Box select harvesters: On / Off** (l0cal, Discord; Deimos_Fresh, YouTube): Options, Controls. Off: a selection box
+  that also catches other units leaves the harvesters and MCVs out; a box with only harvesters / MCVs still takes them.
+  Modern controls' box (2D and 3D) and the touch / gamepad box; the Original controls' box stays the 1998 one.
+  settings.ini `boxSelectHarvesters`.
+- **Drag scrolling: Grab / Push** (a ModDB guest, 2026-12-07; older wishes "reverse mouse scrolling" and "right-mouse
+  map scrolling like C&C"): Options, Controls. Grab (the default) = the map follows the pointer while the right button
+  is held; Push = the view scrolls in the drag's direction, faster the farther the pointer is from where the button went
+  down (Command & Conquer style; the Scroll speed setting scales it). settings.ini `dragScroll`.
+  All four are presentation / input only: no change to the simulation, saves or multiplayer rules.
+- **Infantry size 0.5x** (onewayplay7437 and WindzSkyz, YouTube): Options, Graphics, Infantry size now goes down to half
+  size (0.5x / 0.8x / Original / 1.25x / 1.5x; `--infantry-scale 0.5`). Enhanced and 3D, render only.
+- **The Emperor campaign on the territory map** (owner idea): the Emperor button on the house-selection page now opens
+  the original campaign flow, like the three Houses - the map unfolds, you pick the next territory on the map of Arrakis,
+  read the picture-book briefing, fight, see the score page and return to the map. The Emperor's territories are filled
+  **violet** (the player's own region pictures recoloured at run time; nothing new is shipped), with violet arrows over
+  the next target and a violet score page. Nine steps across the map, one territory each, from the deep desert in the
+  middle (E1) to the final stand back in that same region (E9), while the Houses' own war moves around it
+  (docs/emperor-campaign.md section 12; the table is data in `campaigns/emperor/campaign.ini`). Saves on the map,
+  Load, the score page and high scores work as for the Houses, in Graphics: Original and Enhanced. The mission list
+  stays for replays (Select mission -> Emperor tab; Original: Select Mission -> Community).
+  Reworked after the owner's play-through (2026-12-07): the Emperor's regions now stay violet to the end (no House
+  retakes one), the Houses only expand next to their own lands, a captured region shows its old owner until the violet
+  fades in over it, and the violet keeps growing until only the Houses' start regions are left before E9. After E9's
+  score page a **final map** turns all of Arrakis violet before the credits. The map has **announcer lines** like the
+  original's, OpenD2K's own wording, one per step plus the final one ("Arrakis belongs to the Emperor."), in English,
+  Russian, Ukrainian, German, French and Spanish (text-to-speech, the Emperor campaign's voices).
+- **Українська (Ukrainian)** (contributed by nitogel, GitHub PR #70): OpenD2K's own Ukrainian text for the game (with
+  our own short briefings for all 27 campaign missions and descriptions of all units and buildings), the Enhanced / 3D
+  interface with every option description, and the Emperor campaign. Options -> Language, or `--language uk` (`ua`
+  works too). The original voices and the cutscenes stay English; Graphics: Original and the original-style pages in
+  Enhanced draw the Ukrainian letters with OpenD2K's own Cyrillic bitmap glyphs (below). The Emperor campaign's announcer and unit replies speak Ukrainian (Piper TTS, voice uk_UA-ukrainian_tts-medium, CC0 dataset; generated by nitogel). Shipped on every platform (Windows, macOS, Linux / Flatpak, iOS, tvOS, Android).
+  docs/languages.md "Українська".
+- **简体中文 (Simplified Chinese)** (contributed by zhouyq, GitHub PR #72): OpenD2K's own Simplified Chinese text for the
+  game (the original campaigns' briefings and messages as our own Chinese summaries, unit and building descriptions), the
+  Enhanced / 3D interface with every option description, the original-style pages of Graphics: Original, and the
+  Emperor campaign. Options -> Language (also offered on the first-run data page), or `--language zh-CN`. The
+  Chinese characters are drawn with the bundled Noto Sans SC font (SIL OFL 1.1, `assets/lang/zh-CN`), also over the
+  original bitmap fonts; voices and cutscenes stay English. Names, save descriptions, chat and room titles may now use
+  any Unicode text: player names, chat and room titles go over the network as UTF-8 (clipped at a character boundary);
+  ASCII and Western European room passwords stay compatible, other non-ASCII passwords need 0.0.6 on both ends.
+  Old saves and names in the old code pages still load and show. Shipped on every platform (Windows, macOS, Linux /
+  Flatpak, iOS, tvOS, Android). docs/languages.md "Simplified Chinese".
+- **Nederlands (Dutch)** (owner, who lives in the Netherlands; tester X3M, Discord): OpenD2K's own Dutch text for the
+  game (our own short briefings for the campaign missions and our own unit / building descriptions; the interface-type
+  game strings translated), the Enhanced / 3D interface with every option description, and the Emperor campaign
+  ("De Verborgen Hand"). Options -> Language -> Nederlands, or `--language nl`. Graphics: Original draws it with the
+  game's own bitmap fonts, which have the accents (ë é ï). Voices and cutscenes stay English. Term list:
+  `assets/lang/nl/glossary.tsv` (spice = "specerij").
+- **Cyrillic in Graphics: Original without the Fargus files** (owner idea, for the Ukrainian translation, GitHub PR
+  #70 by nitogel): OpenD2K now draws its own Cyrillic bitmap letters (Russian А-Я а-я Ё ё, Ukrainian Є є І і Ї ї Ґ ґ,
+  № « ») in the style of the game's text font and of its coloured message font, and adds them to the player's own
+  fonts at load time. Russian text in Graphics: Original no longer falls back to English when the Russian translation
+  folder is missing, and without it Ё ё are drawn as such (the Fargus fonts have no Ё). The glyphs are our own pixel art (`assets/fonts/cyrillic/glyphs.txt`,
+  GPL-3.0-or-later); nothing of the original fonts is copied. With the Fargus folder its fonts are used as before;
+  English, French, German and Spanish are unchanged. docs/languages.md "Fonts".
+- **Starport order limit** (game rule; requested by Duke Falcon, forum.dune2k.com 2026-12-08: "the six unit limit is a
+  burden"): Original (6) / 10 / 15 / 20 / Unlimited units per starport order. The per-type stock (0..5) is unchanged, so
+  a higher limit matters when several types are in stock; Unlimited stops at 40 (every unit the 8 starport types can
+  hold, one full frigate). The computer players follow the same limit (their purchase may take all 8 types above 6).
+  The Enhanced starport panel shows the units picked / the limit; the Original page greys its icons when the limit is
+  reached. Original (6) in every preset (a balance change); Options -> Game rules, the skirmish lobby and a multiplayer
+  lobby rule (protocol 24). Save version 21 (older saves load; a game with 6 saves as before).
+- **Last enemy units: Original / Ignore harvesters** (game rule; strategyfun and MrChaser, YouTube co-op stream; the owner): a mission no longer drags on
+  because the enemy's last harvester is hiding somewhere. With Ignore harvesters, a computer player with no buildings
+  left is defeated even while unarmed vehicles (harvesters and the like) remain; armed units, infantry and the MCV still
+  keep it in the game. Your own side (and every human side in co-op and multiplayer) keeps the original counting, so a
+  lone harvester of yours never loses the game. Original in the Original preset, Ignore harvesters in Enhanced / 3D;
+  Options -> Game rules, the skirmish lobby and a multiplayer / co-op lobby rule (protocol 25). Save version 22 (older
+  saves load; a game with the rule off saves as before).
+- **Worms eat thumpers: Original / On** (game rule; X3M, Discord): in the original a sandworm goes to a deployed
+  thumper and stays there, but never eats it (worms only eat vehicles). With On, a worm that reaches a working thumper
+  waits about 3 seconds next to it (60 game ticks), then swallows it like a vehicle: the WORMATTACK warning for the
+  owner, the thumper counts as lost, and the worm digests and goes on as usual. Original in the Original preset, On in
+  Enhanced / 3D; Options -> Game rules, the skirmish lobby and a multiplayer / co-op lobby rule (protocol 26,
+  `--mp-rules worms-eat-thumpers`). Save version 23 (older saves load; a game with the rule off saves as before).
+- **Co-op enemy strength: Normal / Co-op / Hard co-op** (co-op lobby rule; the owner, after strategyfun and MrChaser's
+  co-op stream, where two players in Shared base steamrolled Emperor missions 1 to 5): until now only Own base made
+  the computer enemies stronger. With Co-op (the default in co-op games) every co-op mode scales them: Own base keeps
+  its values (credits x1.5, units built 1.5x as often, attack strength +25 %), Shared base, Play the ally and co-op
+  skirmish get a lighter version (credits x1.25, build rate intervals a quarter shorter, attack strength +15 %). On
+  top of that, in co-op missions the enemy's scripted reinforcements and unit spawns bring about 1.5x the units
+  (rounded up per unit type), and the computer sides' starting units are about 1.5x: the copies stand on free cells
+  next to the originals, placed in a fixed order without any random draw. Hard co-op: credits x1.75, build rate
+  intervals halved, attack strength +30 %, starting units and waves x2. Normal = the scaling before this rule (only Own
+  base). The lobby row shows only in co-op lobbies, and the rules summary the guests see says "Enemy strength: Co-op
+  (scaled)"; Options -> Game rules "Co-op enemy strength" sets the host's default. Versus and single player are never
+  changed. Protocol 27, `--mp-rules enemy-strength=normal|coop|hard`.
+- **Free harvester when none left: Original / On** (game rule; Module and TAK02, Discord): a side that still owns a
+  refinery but has lost every harvester, with none on its way, gets one by carryall to its refinery about 20 seconds
+  later (400 game ticks), just like a new refinery's free harvester. It counts for every side, players and computer
+  players alike. A mission that replaces the harvester with its own script is left to the script, and there is never a
+  second one while one is on its way; in co-op it replaces the partner's harvester replacement. Original in the
+  Original preset (only a new refinery brings a free harvester), On in Enhanced / 3D; Options -> Game rules, the
+  skirmish lobby and a multiplayer / co-op lobby rule (protocol 27, `--mp-rules free-harvester`). Save version 24
+  (older saves load; a game with the rule off saves as before).
+- **Show last enemies** (strategyfun and MrChaser, YouTube co-op stream; the owner): when a computer player has no buildings and at most 5 ground units left
+  (harvesters included), they pulse on the minimap (the Original radar too) and a marker at the screen edge points
+  toward each group of them, with the group's size; on screen they get a pulsing ring. Only after that computer player
+  has lost buildings (a mission whose enemy never had a base, like the first Atreides mission, never shows it), and
+  never for human opponents. Optional: Options -> Controls, off by default (it can give a mission away).
+  settings.ini `showLastEnemies`.
+- **Wall repair** (game rule; requested by Wolfblade, Discord #suggestions "Wall repair"; the C&C-style replacement
+  suggested by TAK02): repair mode works on your own walls, at the normal building repair rate of the original
+  (Model_RepairBuildings: `((cost * BuildingRepairValue) >> 1) / maxHP` credits, at least 1, per 12 HP every 8 ticks -
+  for a 2000 HP wall of cost 20 that is 1 credit per step, about 117 credits from 30 % to full), and a finished wall
+  placed from the sidebar on one of your damaged walls restores it to full health (the built wall is used up). Off in
+  the Original preset (walls cannot be repaired, bit-exact), on in Enhanced / 3D; Options -> Game rules, the skirmish
+  lobby and a multiplayer lobby rule (protocol 23). The computer players' repair pass may include their walls too. Save
+  version 20 (older saves load). A wall repairs at its own price: a full repair costs at most what a new wall costs (20 credits).
+- **Your house** (requested by Luca, Discord #suggestions "faction choice versions"; TAK02 commented): play a mission or
+  a whole campaign with another of the three great houses. Enhanced briefing page: "Your house" next to "Play as";
+  Graphics: Original custom / community pages: a "House: <house>" button; the campaign's "Do you want to play House
+  X?" page: "Play as: <house>" under Yes / No for the whole campaign (kept from mission to mission and in saves; the
+  territory map and score page show your house). An enemy that had your house takes the mission's house in exchange,
+  and the house-only units the mission gives you become your house's (O6V1 as the Atreides: the Deviator delivery
+  brings Sonic Tanks; Raider <-> Trike, Fremen <-> Saboteur, the palaces, ...; table in docs/play-as.md "Your house").
+  Missions that check for one of your house's buildings or units (O6V1's starport, A5V1's captured barracks) check
+  the traded house's version, so they no longer fail or win at once (every campaign mission is tested with each
+  house). Single player only; the mission's own house is unchanged and bit-exact. `--your-house atreides|harkonnen|ordos`.
+  Save version 19 (older saves load).
+- **Zoom-out limit** (requested by Nixon, Discord #suggestions "Limit Zoom-out in Campaign"; Polf-h7t, YouTube; made an
+  option rather than a fixed change after TAK02's point that some players like the wide view). Options -> Graphics ->
+  Zoom-out limit, Enhanced and 3D: **Free** (as before), **Wider** (1.5 times the original view across, about 22 x 18
+  cells) or **Original** (the battlefield of the 1998 game: its 640x400 screen minus the sidebar, about 15 x 12 cells).
+  The limit is an amount of map, so a 4K screen sees no more than a laptop at the same setting; in 3D it caps the
+  camera's ground footprint and keeps the camera from tilting far towards the horizon (Wider: 55 degrees, Original: 45).
+  The 3D Classic preset now uses Wider; the Enhanced and 3D presets stay Free. Camera only (no game rule; the minimap
+  frame follows). docs/enhanced-graphics.md, docs/3d-mode.md "Zoom-out limit".
+- **Receive files over Wi-Fi with a QR code** (owner idea; first for the Apple TV, which has no Files app or USB).
+  Data page -> Receive files over Wi-Fi, on every platform: the screen shows a QR code and the address of a small
+  upload page; open it with the phone's camera (or type the address in a browser on the same Wi-Fi) and send your own
+  game installer (.exe), original CD image (.iso), PS1 disc (.cue + .bin), cutscenes (.vqa) or saved games (.sav).
+  The files go to the same importers as the file dialogs, with the progress and the result on both screens; the page
+  also lets you download your saves as a backup. It only runs while the page is open, every opening has a new random
+  code, only those file types are accepted and a save never replaces another. Apple TV and Android TV show the page
+  by themselves while no game data is set up. QR codes: Project Nayuki's QR Code generator (MIT). docs/wifi-receive.md.
+- **Send to another device** (owner idea 2026-12-06): the other half of Receive files over Wi-Fi. Data page -> Send to
+  another device (phones, tablets and computers; not on a TV): point the camera at the QR code the receiving OpenD2K
+  shows (a TV, tablet or computer on its Receive files over Wi-Fi page), or type the address shown there, check what to
+  send (game data folder, cutscenes, saved games, with their sizes) and Send. The already unpacked game data goes
+  straight to the other device, which uses it at once, so it needs no installer; cutscenes go to its cutscene folder and
+  saves into its free slots (never over a save). Progress, Cancel and the result (with any refused file) show on the
+  phone, the progress also on the TV. Only addresses of the local network with the receive page's one-time code are
+  ever contacted, and the other side must answer as OpenD2K first. Phones and tablets open the camera with the page,
+  computers only on "Use camera"; the system asks for camera access once (iOS / macOS camera text, Android camera
+  permission). QR codes are read with quirc (ISC). Translated in all eight languages. docs/wifi-receive.md.
+- **Stereo 3D (VR)** (architecture and port base by rodion-dolin, GitHub #75 / #76; requested by PKgamer425, GitHub #31 /
+  discussion #26; rodion-dolin, discussion #26; JinXter, Discord). Options -> Graphics -> Display (and the pause menu's
+  Graphics tab): **Stereo** Off / Side by side (full / half / true aspect) / Top-bottom (full / half), Eye separation,
+  Convergence and Swap eyes. Stereo is a display format of the whole app: menus, movies and the 2D views show flat in
+  both eyes, so the headset or TV can stay in its 3D mode; the 3D battlefield is rendered once per eye (real geometric
+  stereo) from one shared frame preparation (shadows, particles, wrecks, lights, storm and the model list are prepared
+  once, each eye only draws), with eye-aware ambient occlusion, sandstorm and markers (order markers, placement,
+  pings, rally points drawn at their depth in each eye). Mouse and touch work from either eye's picture; Eye separation
+  and Convergence can be adjusted live on the battlefield. Eye separation now goes up to 400 % and replaces the first
+  test build's World scale (saved settings are converted). docs/3d-mode.md "Stereo (side by side / top-bottom)".
+- **Confine mouse** (rodion-dolin, GitHub #75 review): Options -> Controls; keeps the pointer inside the game window,
+  and with stereo inside one eye's picture so it cannot jump to the other one (edge scrolling works at that picture's
+  edges). Off by default.
+- **Gamepad and TV remote controls** (requested by edemirkan, GitHub #35). Play a whole mission or skirmish with a
+  controller, menus included (docs/gamepad.md): a cursor on the left stick (speeds up, slows over units, edge push
+  scrolls), right stick scroll, LT / RT zoom, A select / order / box / double tap for all of a type, B
+  cancel / deselect, X repair / sell mode, D-pad control groups 1-4 (tap, tap again centres, hold assigns), Start menu
+  (hold: tactical pause), R3 repeats the last build. **Y opens the build panel** like the PlayStation version: a
+  highlight walks the sidebar (Enhanced and Graphics: Original), A builds (+1, held: more), X one fewer / hold, RB + A
+  build forever, LB / RB tabs; the sidebar is half transparent over the map while you play with a gamepad, solid in
+  the panel. **LB holds a command ring**: Guard, Scatter, Attack-move, Stop, Deploy, Force fire, Force move, Repeat
+  build. Button hints show your controller's own symbols (Xbox, PlayStation, Nintendo). The last device you touch wins:
+  the mouse works exactly as before. Options -> Controls -> Key bindings has a Gamepad column (presets Default and
+  PS1-style with L1 + face buttons for teams) and TV mode (larger panel, cursor and hints). Android TV: the app is on
+  the TV home screen with a banner; air-mouse remotes open the ring with a long OK and their Back button deselects
+  first.
+- **Gamepad build ring** (owner idea): hold RB (R1) for a radial menu of what the sidebar can build, drawn like the
+  command ring: Units first, D-pad up / down switches to Buildings, Special (palace weapons, upgrades) and the Starport,
+  D-pad left / right shows the next 8. Each slot has the sidebar's icon, price, queue count and build progress (greyed
+  like the sidebar; the price red when the credits do not cover it). Point with a stick: A = +1 (held: more), X = one
+  fewer / hold, Y = build forever (Extended queue) or the starport's Purchase; a ready building starts its placement
+  when you let go of RB (or press A). Same clicks as the sidebar, so nothing changes for saves or multiplayer. The
+  precision cursor is gone from the Default layout (the analog stick is already slow when pushed a little); the
+  PS1-style layout keeps R1 = slow cursor and opens the build ring with L3. docs/gamepad.md "Build ring".
+- **Screen layout: TV** (owner, tested on an Android TV): Options -> Graphics -> Screen layout (was "Touch UI") is now
+  Auto / Phone / Tablet / TV. TV = the normal layout with TV-mode sizes and no on-screen touch buttons (they appear only
+  if the screen is actually touched); Auto picks it on Android TV and Apple TV (a 1080p Android TV used to get the
+  phone layout).
+- **Gamepad: option descriptions on demand** (owner, tested on a TV): with a controller the description of the focused
+  option shows only while you hold Y / Triangle (a hint says so); the Siri Remote gets a short line at the bottom. The
+  mouse keeps the hover descriptions.
+- **Key bindings: rebind every battlefield key** (requested by WindyQ / AlphaZeroQ, GitHub #41; JosephD2K, YouTube; a
+  ModDB guest asking for WASD). Options -> Controls -> Key bindings (Enhanced main menu and in-game options) lists every
+  action - orders, interface keys, camera scroll, 3D camera, control groups - with two keys each: click, press the new
+  key, Esc cancels, Backspace clears. Keys used twice are found per context (battlefield / 3D camera / groups) and you
+  can swap, clear the other or keep both (marked red). Presets: Default (as before, per mouse controls), Original,
+  Modern and WASD (W A S D scroll the camera; Stop moves to Z, Deploy to F, Attack-move to C); Reset to defaults. Saved
+  in settings.ini; with nothing changed every key works exactly as before. Control groups now follow the physical digit
+  row (they also work on AZERTY keyboards).
+- **Offline team skirmish: you + computer allies vs computer enemies** (CTLN7, Discord). The Enhanced skirmish lobby
+  has a Players table: your team, and for each computer player its house (or Random), colour (or Auto), team and AI
+  difficulty. The multiplayer lobby's computer rows get the same house / colour / difficulty choices, and the host
+  can start alone when the players form at least two sides that fight. Allies never attack each other; you win when
+  every enemy team is beaten. The original skirmish (no teams, one difficulty) plays exactly as before; the Graphics:
+  Original Practice page is unchanged. Save version 17, multiplayer protocol 20.
+- **The sandworm's blue lightning is back in the Modern effects** (the owner): the original's wormsign shows blue
+  lightning over a travelling worm, and the Modern effects only drew a sand burst there. Each wormsign now crackles with
+  a forked electrical discharge: a bright white-hot leader with branching forks, a return pulse and small contact sparks
+  on the sand, with a blue glow that falls off over the ground and a cold blue light at night. Behind the worm the sand
+  crest rolls into two banks that settle slowly, and the crest and wake now bend smoothly through the worm's turns
+  instead of snapping to a new direction (Astra). Our own procedural drawing, in Enhanced and in 3D (on the terrain
+  height), never over the shroud; Graphics: Original and Classic effects keep the earlier look. Render only.
+- **Russian repack prompt** (owner 2026-12-10, a Russian player's video): when the game's own text is a non-original
+  Russian translation (a repack that replaced the English Text.UIB), the main menu says so once, in Russian, and offers
+  **Download and switch to Russian**: the Russian AI voices download with its progress, then the language Русский
+  (OpenD2K's Russian text and voices). With the voices already installed it only switches. **Not now** closes it,
+  **Don't show again** remembers it for that game folder. Works in Graphics: Original and Enhanced.
+- **Unit ready announcement** (Slovnoslon, YouTube): new option in Options > Controls (and the in-game options),
+  **Every unit** (the original, default) or **When the order is complete**. With the Extended production queue the
+  second choice says "unit ready" only when the last unit of a factory's queue comes out, so a queued group of ten
+  tanks is announced once instead of ten times (an infinite queue stays quiet). Speech only: the game itself is
+  unchanged. settings.ini `unitReadySpeech=every|order`. Translated in all eight languages.
+- **Double-click selects type with the Original controls** (Slovnoslon, YouTube): new option in Options > Controls
+  (shown with the Original mouse controls, off by default so they stay exact). On: a double-click on one of your units
+  also selects your other units of that type, like the Modern controls; the "Double-click selects" range applies and
+  Shift + double-click takes the whole map. A double-click on the ground or an enemy keeps its original meaning.
+  settings.ini `doubleClickOriginal=1`. Translated in all eight languages.
+- **Copy log** (Tempgame, Discord: on Android 15 the app's folder, and with it opend2k.log, cannot be opened): the data
+  page (Options > Game data folder) has a **Copy log** button on every platform. It puts the log on the clipboard, ready
+  to paste into Discord or a GitHub issue: the first lines (version, device, settings) and the last 300 lines, with your
+  home folder shown as "~" so your account name is not in it. The "GPU device lost" message on phones and TVs now points
+  to it. Translated in all eight languages.
+
+### Changed
+- **Drag scrolling: Off** (Slovnoslon, YouTube): Options > Controls > Drag scrolling now has Grab / Push / **Off**. With Off the
+  mouse buttons never move the map (the screen edges, the keys and the minimap still do), and a right-button press that
+  moves a little while held still counts as a click (deselect with the Original controls, an order with Modern).
+  Description translated in all languages.
+- **3D infantry movement and new infantry models** (khaiphamba5991 and MrChaser, YouTube). With Smooth motion on, soldiers take steps to
+  match the ground they cover. They plant a foot to turn, bend their knees on slopes, and break into a run at
+  higher speeds. They also lower themselves to the ground and crawl on alternating knees. The existing pack works
+  as-is. With the original rules, timing and sprite animation are unchanged.
+  In Enhanced 2D with Smooth unit motion on, soldiers are now drawn live from the same 3D rigs at a fixed angle, so
+  they walk, turn, settle and cast shadows as smoothly as in 3D, while the map stays 2D. Without a GPU renderer, or
+  with Smooth unit motion off, the pack's frames are used as before. Render only: no rules, saves or multiplayer change.
+- **Infantry turns** (optional trial). In Enhanced and 3D, select **On the move** under Options → Game rules
+  before starting a game. Soldiers take short steps as they turn to follow their route. The default is
+  **Original**. This affects movement timing, so saved games remember the rule and the multiplayer host
+  chooses it for everyone. It works with the existing models and sprites.
+- **Field gear** (art trial). The eight infantry generators can also build new field uniforms for a separate
+  3D and Enhanced pack. The current pack and the movement rule work independently of this trial.
+- **AI: Modern is the default in the Enhanced and 3D presets** (the owner, after strategyfun and MrChaser's co-op
+  stream, where few enemy attacks came in Emperor missions 1 to 5): new games there start with the computer players
+  gathering their armies and attacking in massed waves. The Original preset keeps the original AI and Custom keeps your
+  choice; a settings file from before moves to Modern once in Enhanced / 3D. A co-op or multiplayer host's lobby starts
+  from it too, and the rules summary the guests see shows "AI: Original / Modern". Before switching, every campaign
+  mission (original, community and Emperor) ran headless with both AIs, and AI-only skirmishes on four maps: no crash,
+  no stuck game. The sweep found one problem, now fixed: in missions whose base guard is complete with 2 or 3 units
+  (Emperor 4 and 5 among them), the Modern army never formed and no wave left.
+- **Android on 32-bit devices** (many Android TVs, e.g. a TCL Smart TV Pro): the APK also carries armeabi-v7a.
+  Saves and multiplayer are the same on 32 and 64 bit (two save fields had a pointer-size type); checked with the
+  simulation test, game_test and a 32-bit vs 64-bit multiplayer game (docs/android.md).
+- **Players with the original 1998 CD (version 1.00) can play online with 1.06 / Gruntmods players**: OpenD2K plays the
+  CD's data with the 1.06 rules (Options -> Game rules -> "Game rules (1998 CD data)": Auto = 1.06 in skirmish and
+  multiplayer, the CD's own 1.00 in the campaign; 1.00; 1.06) from its own table of the 1.06 values - the faster
+  trike / raider / quad and light factory, the Fremen weapons, Devastator range, and the Grenadier, Stealth Raider and
+  multiplayer Sardaukar (drawn from the redesign art pack, or stand-ins from the original art). The result is exactly
+  the rules Gruntmods 1.6.7 players have (with the Gruntmods Edition's map-special entries and skirmish mission:
+  thanks to its team), so the lobby lets them play together. The data page and the lobby say when game data
+  version 1.00 is the reason two players cannot play. Saves record the choice (save version 18). docs/cd-vs-106.md.
+- **Faster, lighter game (code contributions by morfidon, GitHub #52-#64)**, no change to how the game plays (the
+  simulation and save files stay identical): splash damage skips buildings out of reach, Modern movement reuses its
+  route search buffers, faster save writing; 3D: model draws batched, terrain culling buffers reused, the SSAO depth
+  reused for cinematic smoke, tile uploads skipped where unused; Enhanced: bloom downsampled in two passes, one minimap
+  rebuild per frame. Multiplayer: round trip and jitter kept paired for the input delay, less duplicate relay traffic,
+  fast resend of lost file chunks, network games stay responsive in a background window. Server: rooms indexed and the
+  public room list cached.
+- **No more download links for the game data** (morfidon's question, GitHub #68): the data page, the welcome page,
+  the README and the docs no longer link to or recommend a download of Dune 2000 or its cutscenes (the "Get the free
+  Gruntmods Edition" and "Get cutscenes" buttons are gone). OpenD2K still reads the same data: the original CD, an
+  installed game, the Gruntmods Edition and cutscene installers, .VQA files and PS1 disc images.
+- **Packaging**: Windows / Linux packaging fails when a campaign file is left out (0.0.5 shipped the Emperor campaign
+  without its maps there; erenard, GitHub #65, fix by akiamuradev #66), and Android ships the built-in campaigns.
+- **The in-game OPTIONS button (Enhanced / 3D) moved out of the way** (sebastiannowak8443, YouTube): it sat on the
+  battlefield's top-left corner, where clicks and selection boxes aimed at units opened the pause menu by accident. It
+  now sits in the top-right group next to the power and credits readouts, and it opens when the mouse button is
+  released over it (a press that slides off does nothing). Esc still opens the menu. Graphics: Original keeps the
+  original OPTIONS button in its place.
+- **A clearer message when 3D cannot start on Windows** (sebastiannowak8443, YouTube, Windows 7): instead of only "3D is
+  not available on this GPU", the game now says that 3D needs Vulkan or Direct3D 12 and, for Windows 7 / 8.1 (which
+  have no Direct3D 12), to update the graphics driver and choose Options > Graphics > Graphics API: Vulkan; with Graphics
+  API: Direct3D 11 it says to pick Vulkan or Auto and restart. The README's Windows section explains the same, plus the
+  Windows 7 update KB3140245 (TLS 1.2) that the in-game art pack download needs. Translated in all eight languages.
+
+### Fixed
+- **Co-op / multiplayer desync between Mac and Windows** (the owner's co-op test): a shot at a spot far off the map
+  (for example after a player's side was defeated) overflowed the bullet setup's math, which compilers handle
+  differently, so a Mac and a Windows player could end up with a different bullet and the game stopped with DESYNC. The
+  math now wraps like the original game's. Multiplayer protocol 33.
+- Switching graphics during a match no longer briefly draws a second copy of a building's front, or an undamaged layer
+  over a damaged building, while Enhanced art loads.
+- **Security hardening** (Demian Rootring, private report): a multiplayer host or player, or a crafted file, can no
+  longer make the game read files outside its folders or corrupt memory. Map, mission and campaign names from the lobby
+  and the file transfer must be plain file names; Templates.bin, save games, replays and multiplayer saves, mission
+  scripts and 3D models in art packs are checked before use (a bad file is refused); invalid build orders are ignored;
+  art-pack links must be web addresses; the room server limits how many addresses it tracks. Thanks Demian for
+  reporting it privately.
+- Options: hovering a choice's arrows or value (or a slider's track, a toggle's switch) no longer shows the description popover over the value being chosen; it appears over the label and the (i) mark only (streamer report).
+- Art pack list: the titles of the extras (Russian / Ukrainian / Chinese / Dutch AI voices, 3D Reimagined models, Ground clutter) are translated in every language, also when the downloaded list carries an English title (matched by pack name).
+- **Menus switching between English and your language** (TiberFCSL, ModDB): while the pictures of Options -> Graphics
+  were being made, OpenD2K's own menu labels kept flipping between English and the chosen language (Spanish in the
+  report). The preview pictures drew their own labels in English and left that language behind for the next menu
+  frame. The menus now keep your language all the time, and the labels next to the pictures ("Your settings",
+  "Rendering preview" and others) are now translated into French, German and Spanish too.
+- **Graphics options pictures froze the menus** (TiberFCSL, ModDB): opening Options -> Graphics no longer renders
+  pictures in the background for tabs and rows you have not pointed at (that alone stopped the menu for up to several
+  seconds, longest for the 3D presets). The included pictures load without stopping the menu, a picture that has to be
+  rendered on your computer first shows the closest included picture with "Rendering preview..." until it is ready,
+  and the terrain textures for it are read ahead in the background.
+- **Russian repacks showed garbled text** (owner 2026-12-10, a Russian player's video): some Russian repacks replace the
+  game's English text file with a Russian one, and OpenD2K read it as English, so the original pages (the territory
+  map, Load / Cancel and others) showed "Çàãðóçèòü" instead of "Загрузить". Such text is now recognised and shown as
+  Russian with Cyrillic letters (the repack's own fonts when it has them) whatever language is selected, and as long as
+  you never picked a language, OpenD2K's own menus switch to Russian too. A language you chose (English included) is kept.
+- **Pixelated terrain when zoomed in** (sebastiannowak8443, YouTube): in Graphics: Enhanced on a PC without the GPU
+  renderer the 3D mode needs (Windows 7 / 8.1, or Graphics API: Direct3D 11), and with Terrain: Upscaled everywhere, the
+  ground showed its pixels as blocks when zooming in while units and buildings stayed sharp. The terrain is now smooth at
+  every zoom, with no seams between the tiles. Graphics: Original and Terrain: Original tiles keep the exact original
+  pixels.
+- **Display scaling on high-density screens** (JacksonAllan, GitHub #7): **Render: Half** now works on Windows with
+  display scaling (for example 2880 x 1800 at 200 %): the game draws at the desktop's scaled size (1440 x 900, each pixel
+  a 2 x 2 block) instead of changing nothing, because Windows never gives a window the separate "high density" mode the
+  setting relied on. **3D resolution: Auto** no longer halves a picture that is already halved: it never goes below half
+  of the screen's real pixels, so with Resolution (fullscreen) 50 % the 3D view stays at 100 % of it instead of sinking
+  to a blurry quarter of the screen over a few seconds (seen on Vulkan), and when stepping down does not make the frames
+  faster (a present or vsync limit rather than the pixel count) it goes back up after three steps and waits instead of
+  sinking to its floor. New option **3D upscale: Smooth / Sharp** (Options > Graphics > Quality, under 3D resolution;
+  settings.ini `upscale3d`, `--upscale3d`): Sharp shows a 3D view at 50 % as crisp 2 x 2 pixel blocks instead of
+  blending them (uneven scales such as 75 % stay smooth). The help texts of Render, Resolution (fullscreen) and 3D
+  resolution now explain how the three stack. Translated in all eight languages.
+- **Low power no longer makes the base flicker** (the owner): the lights and glowing windows stay steadily dimmed, and
+  every 6 to 10 seconds each building's lights sag slowly for about a second and come back, like a brownout, at its own
+  moment, instead of all flickering several times a second (Enhanced and 3D).
+- **Emperor mission 5: a stronger Harkonnen camp in the north** (the owner, after strategyfun and MrChaser's co-op stream
+  took it too easily): three rocket turrets and two gun turrets on its two open sides, a wall with a gate across the
+  south-west slope, two more wind traps and three more tanks.
+- **Emperor mission 5: the Baron's assault on a captured smugglers' den** (strategyfun and MrChaser, YouTube co-op
+  stream): the Harkonnen carryall no longer lands its party inside the den on top of your units. It lands outside the walls
+  at the foot of the western slope and storms the den from there, and a warning 45 seconds before gives time to man the
+  west wall (all 8 languages).
+- **3D: the Sardaukar stood taller than the other infantry** (players on strategyfun and MrChaser's co-op stream,
+  YouTube): the model was enlarged 14 % as a whole (the others 4 to 7 %), so in 3D it read as a tall, slim figure.
+  It is now as tall as the light infantry and broader and heavier instead (wider armour, heavy shoulder plates, a
+  cuirass, hip plates, a lower helmet), as the original's broad Sardaukar sprite; rig, animations and colours unchanged.
+- **Co-op lobby: no map preview for missions** (strategyfun and MrChaser, YouTube co-op stream): the lobby showed a
+  wrong, older map for built-in campaign missions (it could not find their maps). Co-op missions now keep the map hidden
+  until the mission starts, like the campaign; skirmish maps still show their preview.
+- **Co-op: the building placement cursor** (strategyfun and MrChaser, YouTube co-op stream): when the partner placed
+  the finished building first, your cursor kept its outline (the game already refused a second building, so nothing was
+  duplicated); it now closes by itself, also when the partner cancels the building.
+- **Spanish: "MISIÓN CUMPLIDA"** (reported by corral1976, GitHub #74): the original Spanish art (`ui_SPA.r16`) spells
+  the mission-won banner "MISIÓN COMPLIDA". The player's own banner is corrected in memory when it loads (the O becomes
+  a U, drawn in the frame's own colours; only the exact original frame is touched, game files are never changed), in
+  Graphics: Original and Enhanced.
+- **The Raider's description in the Ordos mission 2 briefing** (reported by Luca, Discord): the original page
+  (`lo2mis2.uil`) asks for the text "B_raider" while Text.UIB has "B_Raider"; the original's text lookup ignores case,
+  ours did not, so the page showed only the title and the picture. The briefing pages now look up their text the same
+  way, in every language. (Ordos building no Missile Tank is original: the 1998 rules give it to the Atreides and the
+  Harkonnen only; the Ordos get the Deviator.)
+- **The territory map's Next button no longer skips missions** (reported by Nixon, Discord #suggestions "Campaing
+  rewind": "I can complete missions by pushing 'Next' button"; l0cal: "you have to play at least the final mission to
+  complete the campaign"). The original's Prev / Next step through all nine maps without a check; now Next goes no
+  further than the furthest map you reached by winning (or by loading a save), Prev back to any earlier one to replay
+  a won mission. The button that cannot step is greyed out. Kept per campaign in `campaign_progress.ini` next to
+  settings.ini. All four campaigns.
+- **A carryall could be selected** (owner, E9V1: a box over freshly delivered Sardaukar also took the landed
+  reinforcement carryall). The Modern click / box select (also the 3D box, double-click, touch and gamepad, which end
+  there) took every live own unit; it now skips what the original never lets you select (carryall, frigate,
+  ornithopter, Death Hand, sandworm, bird; carried / flying units), through one shared check (`render/selection.hpp`)
+  that control groups use too. The Original box select already skipped them. UI only: the simulation is unchanged.
+- **Ukrainian: the Emperor's announcer and the Sardaukar spoke English** (owner). The Emperor uses the Harkonnen
+  advisor from the player's game data, which has no Ukrainian speech, so the shipped Ukrainian Emperor announcer
+  (`campaigns/emperor/voice/uk`) was never played. With Ukrainian speech the Emperor now takes that announcer (any event
+  it lacks: the Harkonnen line), and the Sardaukar answers with the Ukrainian trooper lines. Russian, German, French
+  and Spanish are unchanged (their game data speaks those languages).
+- **Clicking a driving MCV to deploy it moved it somewhere else** (X3M, Discord): the sprite of a moving MCV covers more
+  than the one cell it holds, so a click on its body often hit the next cell and became a move order there (Original
+  controls) or only re-selected it (Modern controls). With the Enhanced / 3D presentation or Unit movement: Modern, a
+  click on the body of a selected MCV (or another deployer) now deploys it where it stands. Graphics: Original with the
+  original movement keeps the original's exact click.
+- **Carryall hovering for ever over a building with a harvester** (Module and Random Bystander, Discord): a carryall
+  delivery (a harvester reinforcement, the free harvester of a refinery) whose drop point had become an exit tile of
+  your own building (a factory exit, a repair pad) went down, waited, climbed and tried again until the building was
+  destroyed - the original game does the same. With the rule "Retry blocked deliveries" on (renamed from "Starport: retry blocked deliveries") (Enhanced / 3D
+  presets) it now drops the units on the nearest free ground. In co-op, the replacement harvester of a partner's
+  refinery is delivered to its dock again (it was aimed three rows lower). Multiplayer protocol 21.
+- **Buildings missing in Enhanced with game data from the original 1998 CD** (GitHub #69 by revanmj; also Jaypers in #7): the CD's 1.00
+  data numbers its sprite frames differently from 1.06 (one unit art, two projectiles, one animation and three unit
+  icons fewer), so the redesign art pack looked up the wrong frames for every building. The frame numbers are now
+  mapped onto the pack's (render/data_frame_layout.hpp); Gruntmods / 1.06 data is unchanged.
+
 ## 0.0.5 — 2026-12-06
 
 ### Added

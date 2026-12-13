@@ -4,6 +4,8 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -17,7 +19,19 @@ Options parseArgs(int argc, char** argv) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
         try {
-            bool rest = false;
+            bool rest = false, rest2 = false;
+            if (a == "--cd-rules") {  // (outside the chain below: MSVC's nesting limit, C1061)
+                const std::string v = next();
+                o.cdRules = v == "1.06" || v == "106" ? 1 : v == "1.00" || v == "100" ? 0 : -1;
+                continue;
+            }
+            if (a == "--your-house") {  // "Your house" (not original): atreides|harkonnen|ordos or 0..2 (outside the chain: C1061)
+                std::string v = next();
+                for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                o.yourHouse = v == "atreides" || v == "a" || v == "0" ? 0 : v == "harkonnen" || v == "h" || v == "1" ? 1
+                              : v == "ordos" || v == "o" || v == "2" ? 2 : -1;
+                continue;
+            }
             if (a == "--data") o.dataDir = next();
             else if (a == "--install-from") o.installFrom = next();
             else if (a == "--install-from-cd") { o.installFrom = next(); o.installFromCd = true; }
@@ -63,6 +77,11 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--build-limit") o.buildLimit = std::stoi(next());
             else if (a == "--ticks") o.ticks = std::stoi(next());
             else if (a == "--battle") o.battle = true;
+            else if (a == "--infantry-turns") {
+                const auto mode = next();
+                if (mode == "moving" || mode == "original") o.infantryTurns = mode == "moving" ? 1 : 0;
+                else SDL_Log("--infantry-turns wants original or moving, not '%s'", mode.c_str());
+            }
             else if (a == "--movement") o.movement = next() == "modern" ? 1 : 0;
             else if (a == "--vfx-demo") o.vfxDemo = true;
             else if (a == "--select") o.selectAll = true;
@@ -91,6 +110,7 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--dust-haze") o.dustHaze = next();
             else if (a == "--ground-dust") o.groundDust = next();
             else if (a == "--tilt-with-zoom") o.tiltWithZoom = next();
+            else if (a == "--zoom-limit") o.zoomLimit = next();  // free | wider | original
             else if (a == "--aerial-haze") o.aerialHaze = next();
             else rest = true;   // (the chain in two halves: MSVC stops at 128 nested blocks, C1061)
             if (rest) {
@@ -104,6 +124,7 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--game-speed") o.gameSpeed = std::stoi(next());
             else if (a == "--time-of-day") o.timeOfDay = next();
             else if (a == "--skirmish-ai") o.skirmishAi = std::atoi(next().c_str());
+            else if (a == "--skirmish-house") o.skirmishHouse = std::clamp(std::atoi(next().c_str()), 0, 3);
             else if (a == "--mp-local-sides") {
                 const std::string v = next();
                 o.mpLocalSides.clear();
@@ -123,8 +144,18 @@ Options parseArgs(int argc, char** argv) {
                     p = q + 1;
                 }
             }
+            else if (a == "--mp-teams") {  // hot-seat teams per player (equal non-zero = allies), e.g. 1,1
+                const std::string v = next();
+                o.mpTeams.clear();
+                for (std::size_t p = 0; p <= v.size();) {
+                    const std::size_t q = std::min(v.find(',', p), v.size());
+                    if (q > p) o.mpTeams.push_back(std::clamp(std::atoi(v.substr(p, q - p).c_str()), 0, 8));
+                    p = q + 1;
+                }
+            }
             else if (a == "--mp-view") o.mpView = std::atoi(next().c_str());
             else if (a == "--mp-selftest") o.mpSelftest = o.simtest = true;  // headless like --simtest
+            else if (a == "--wifi-receive-selftest") o.wifiSelftest = true;
             else if (a == "--host") { o.mpHost = true; o.skirmish = true; }
             else if (a == "--join") { o.mpJoin = next(); o.skirmish = true; }
             else if (a == "--port") o.mpPort = std::atoi(next().c_str());
@@ -171,9 +202,18 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--hdr") o.hdr = next();
             else if (a == "--hdr-output") o.hdrOutput = next();
             else if (a == "--display") o.display = next();
+            else if (a == "--stereo") o.stereo = next();
+            else if (a == "--stereo-separation") o.stereoSeparation = int(std::lround(std::atof(next().c_str())));
+            else if (a == "--stereo-convergence") o.stereoConvergence = int(std::lround(std::atof(next().c_str())));
+            else if (a == "--stereo-swap") {  // bare = on; an explicit on|off|1|0|true|false is taken (not the next flag)
+                const std::string v = i + 1 < argc ? argv[i + 1] : "";
+                if (v == "on" || v == "off" || v == "1" || v == "0" || v == "true" || v == "false") o.stereoSwap = next();
+                else o.stereoSwap = "on";
+            }
             else if (a == "--msaa") o.msaa = std::stoi(next());
             else if (a == "--aniso") o.aniso = std::stoi(next());
             else if (a == "--resolution3d") o.resolution3d = next();
+            else if (a == "--upscale3d") o.upscale3d = next();
             else if (a == "--vsync") o.vsync = next();
             else if (a == "--fps-limit") o.fpsLimit = std::stoi(next());
             else if (a == "--graphics") {
@@ -183,7 +223,10 @@ Options parseArgs(int argc, char** argv) {
                     o.graphics.clear();
                 }
             }
-            else if (a == "--graphics-preset") {
+            else rest2 = true;  // (and the second half in two again: C1061)
+            }
+            if (rest2) {
+            if (a == "--graphics-preset") {
                 o.graphicsPreset = next();
                 if (o.graphicsPreset != "original" && o.graphicsPreset != "enhanced" && o.graphicsPreset != "3d" &&
                     o.graphicsPreset != "3d-classic") {
@@ -220,7 +263,7 @@ Options parseArgs(int argc, char** argv) {
                 o.infantryScale = next();
                 if (Settings::infantryScaleFrom(o.infantryScale) == 100 && o.infantryScale != "1" && o.infantryScale != "100" &&
                     o.infantryScale != "1x" && o.infantryScale != "1.0") {
-                    SDL_Log("--infantry-scale wants 0.8, 1, 1.25 or 1.5, not '%s'", o.infantryScale.c_str());
+                    SDL_Log("--infantry-scale wants 0.5, 0.8, 1, 1.25 or 1.5, not '%s'", o.infantryScale.c_str());
                     o.infantryScale.clear();
                 }
             }
@@ -246,6 +289,7 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--classic-peek") o.classicPeek = true;
             else if (a == "--tactical-pause") o.tacticalPause = true;
             else if (a == "--perf-overlay") o.perfOverlay = true;
+            else if (a == "--game-end") { const std::string v = next(); o.gameEnd = v == "won" ? 1 : v == "lost" ? 2 : 0; }
             else if (a == "--kill-building") { const int x = std::stoi(next()); const int y = std::stoi(next()); o.killBuilding = {x, y}; }
             else if (a == "--classic-ui") o.graphics = "original";
             else if (a == "--no-music") o.noMusic = true;
@@ -272,8 +316,13 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--resolution") o.resolution = next();
             else if (a == "--ui-scale") o.uiScale = next();
             else if (a == "--phone-layout") o.touchLayout = "phone";
+            else if (a == "--gamepad-script") o.gamepadScript = next();
+            else if (a == "--pad-preset") o.padPreset = next();
+            else if (a == "--gpu-probe") o.gpuProbe = next();
+            else if (a == "--gpu-probe-dump") o.gpuProbeDump = next();
             else if (a == "--phone-menus") o.phoneMenus = std::stof(next());
             else if (a == "--tablet-layout") o.touchLayout = "tablet";
+            else if (a == "--tv-layout") o.touchLayout = "tv";  // TV screen layout on any machine (recordings)
             else if (a == "--ui-size") o.phoneUiSize = next();
             else if (a == "--safe-insets") {
                 const std::string v = next();

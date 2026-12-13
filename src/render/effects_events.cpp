@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace d2k::render {
 
@@ -1123,53 +1124,75 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
             if (t_.bin.units[u.type].specialBehavior != game::behaviour::kSandworm) continue;
             WormLook* k = nullptr;
             for (WormLook& o : worms_)
-                if (o.side == s && o.index == i) k = &o;
-            const float x = float(u.posX) / 65536.0f, y = float(u.posY) / 65536.0f;
+                if (o.side == s && o.index == i && o.course.sameWorm(u)) k = &o;
             if (!k) {
                 worms_.push_back(WormLook{});
                 k = &worms_.back();
                 k->side = s;
                 k->index = i;
-                k->x = x;
-                k->y = y;
                 k->seed = hash32(std::uint32_t(s) * 977u + std::uint32_t(i) * 7919u + 1u);
             }
             k->seen = true;
-            const int tx = int(x) >> 5, ty = int(y) >> 5;
-            k->visible = x >= vx0 && x <= vx1 && y >= vy0 && y <= vy1 &&
-                         !(showShroud && w.inBounds(tx, ty) && (w.cell(tx, ty).shroud & 0xF) == 1);
-            const float mx = x - k->x, my = y - k->y, d = std::hypot(mx, my);
-            const bool stepped = d > 0.01f && d < 24;
-            // Travelling under the sand where the original drops its particles: state 27, not cloaked.
             const bool travel = u.state == game::UnitState::Wandering && !(u.flags & game::unit_flags::kCloaked);
-            if (stepped) k->heading = std::atan2(my, mx);
-            k->x = x;
-            k->y = y;
+            auto& path = k->course;
+            const float lastX = path.x, lastY = path.y, lastAngle = path.heading;
+            const float oldX = path.rawX, oldY = path.rawY;
+            const float moved = path.advance(u, travel, dt);
+            const float x = path.x, y = path.y;
+            auto hidden = [&](float wx, float wy) {
+                const int tx = int(wx) >> 5, ty = int(wy) >> 5;
+                return showShroud && w.inBounds(tx, ty) && (w.cell(tx, ty).shroud & 0xF) == 1;
+            };
+            k->visible = x >= vx0 && x <= vx1 && y >= vy0 && y <= vy1 &&
+                         !hidden(path.rawX, path.rawY) && !hidden(x, y);
+            const float d = std::hypot(path.rawX - oldX, path.rawY - oldY);
+            if (!k->visible || !travel || (moved == 0 && d > 0.01f)) k->wake = false;
             if (dt <= 0) continue;
             k->moving += ((travel ? 1.0f : 0.0f) - k->moving) * std::min(1.0f, dt * (travel ? 5.0f : 1.6f));
             // A swallow (state 28 with the 50-tick countdown): the sand churns over it for a while.
             if (u.state == game::UnitState::Eating && u.animDelay > 40 && k->churn <= 0) k->churn = 2.6f;
             k->churn = std::max(0.0f, k->churn - dt);
             if (!k->visible) continue;
+            // D2K_WORM_ARCS=1 (screenshots of the wormsign's lightning; render only): a discharge over a travelling
+            // worm whenever none is younger than 0.3 s, instead of only on the random wormsign events.
+            static const bool arcDemo = std::getenv("D2K_WORM_ARCS") != nullptr;
+            if (arcDemo && travel) {
+                bool fresh = false;
+                for (const auto& a : wormArcs_)
+                    if (a.age < 0.3f && std::fabs(a.x - x) < 48 && std::fabs(a.y - y) < 48) fresh = true;
+                if (!fresh) spawnWormArc(x, y);
+            }
             k->sand = terrainColour(w, atlas, x, y);
             const std::uint32_t sand = k->sand, light = lerpColour(sand, rgba(255, 242, 214, 255), 0.35f), dark = scaleRgb(sand, 0.82f);
             const std::uint32_t dust = lerpColour(sand, rgba(250, 226, 184, 255), 0.4f);  // dust in the air reads paler
             const float ld = load();
-            const float hx = std::cos(k->heading), hy = std::sin(k->heading);
-            if (travel && stepped) {
-                // Furrows of sand pushed aside, every ~6 px of travel.
+            const float hx = std::cos(path.heading), hy = std::sin(path.heading);
+            const float rx = std::cos(path.rear), ry = std::sin(path.rear);
+            if (travel && moved > 0 && d > 0.01f) {
+                // Keep the emission cadence tied to the original travel distance. Place each
+                // furrow on the previous crossing of the curve, never on a rotated offset.
+                if (!k->wake) {
+                    k->wakeX = x;
+                    k->wakeY = y;
+                    k->wakeAngle = lastAngle;
+                    k->wake = true;
+                }
                 k->trailAcc += d;
                 while (k->trailAcc >= 6) {
                     k->trailAcc -= 6;
-                    addScorch(x - hx * 9, y - hy * 7, rnd(22, 28), rnd(4.0f, 5.0f), 5, 1.0f, sand);
-                    if (!scorch_.empty()) scorch_.back().rot = k->heading;
+                    addScorch(k->wakeX, k->wakeY, rnd(22, 28), rnd(4.0f, 5.0f), 5, 1.0f, sand);
+                    if (!scorch_.empty()) scorch_.back().rot = k->wakeAngle;
+                    const float t = 1 - k->trailAcc / d;
+                    k->wakeX = lastX + (x - lastX) * t;
+                    k->wakeY = lastY + (y - lastY) * t;
+                    k->wakeAngle = lastAngle + std::remainder(path.heading - lastAngle, 2 * kPi) * t;
                 }
             }
             if (travel) {  // ripples running out from the hump
                 k->rippleAcc += dt;
                 if (k->rippleAcc > 0.45f) {
                     k->rippleAcc = rnd(0, 0.12f);
-                    addScorch(x + hx * 4, y + hy * 3, rnd(46, 64), 1.3f, 7, 0.45f, sand);
+                    addScorch(x + hx * 4, y + hy * 3, rnd(46, 64), 1.3f, 7, 0.25f, sand);
                 }
             }
             // Dust and grains while it travels (and churning where it ate).
@@ -1180,8 +1203,8 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
                 k->dustAcc -= 1;
                 Particle p{};
                 const float a = rnd(0, 2 * kPi), r = rnd(4, 12);
-                p.x = x + std::cos(a) * r - hx * rnd(0, 10);
-                p.y = y + std::sin(a) * r * 0.8f - hy * rnd(0, 8);
+                p.x = x + std::cos(a) * r - rx * rnd(0, 10);
+                p.y = y + std::sin(a) * r * 0.8f - ry * rnd(0, 8);
                 p.z = rnd(0, 3);
                 p.vx = std::cos(a) * rnd(4, 12) + kWindX * 0.6f;
                 p.vy = std::sin(a) * rnd(3, 8);
@@ -1233,30 +1256,70 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
     }
 }
 
-// The hump of sand over a travelling worm: a soft dark ring of disturbed sand, the shadow on the
-// south-east, a long lit dome heaving with a slow swell, and a bow wave of sand ahead of it.
+// Irregular, overlapping crests of sand over the travelling worm. The last part of
+// the bank curls off either side of the wave into the settling furrows.
 void Effects::wormMarks() {
     for (const WormLook& k : worms_) {
         if (!k.visible || k.moving < 0.02f || !k.sand) continue;
+        const auto& path = k.course;
         const float m = k.moving;
         const float swell = 1 + 0.08f * std::sin(time_ * 5.3f + float(k.seed & 255));
         const float L = 15 * swell, W = 9 * swell;
-        const float hx = std::cos(k.heading), hy = std::sin(k.heading);
-        marks_.push_back({k.x, k.y, L * 1.6f, W * 1.7f, k.heading, kScorch, Blend::Alpha,
+        const float hx = std::cos(path.heading), hy = std::sin(path.heading);
+        marks_.push_back({path.x, path.y, L * 1.6f, W * 1.7f, path.heading, kScorch, Blend::Alpha,
                           withAlpha(scaleRgb(k.sand, 0.7f), int(55 * m))});
-        marks_.push_back({k.x + 3, k.y + 3, L * 1.1f, W * 1.05f, k.heading, kGlow, Blend::Alpha, rgba(70, 46, 24, int(80 * m))});
-        const std::uint32_t hi = rgba(255, 242, 214, 255);  // the dome texture shades it: tint towards a warm highlight
-        marks_.push_back({k.x, k.y, L, W, k.heading, kMound, Blend::Alpha, withAlpha(lerpColour(k.sand, hi, 0.55f), int(235 * m))});
-        marks_.push_back({k.x - 3, k.y - 3, L * 0.45f, W * 0.4f, k.heading, kGlow, Blend::Alpha, withAlpha(lerpColour(k.sand, hi, 0.7f), int(70 * m))});
-        // Bow wave: a crescent of sand piling up ahead.
-        marks_.push_back({k.x + hx * L * 0.85f, k.y + hy * L * 0.7f, W * 1.1f, W * 0.8f, k.heading, kArc, Blend::Alpha,
-                          withAlpha(lerpColour(k.sand, hi, 0.4f), int(120 * m))});
+        marks_.push_back({path.x + 3, path.y + 3, L * 1.1f, W * 1.05f, path.heading, kGlow, Blend::Alpha, rgba(70, 46, 24, int(80 * m))});
+        const auto sun = lerpColour(k.sand, rgba(255, 242, 214, 255), 0.52f);
+        const float roll = std::sin(time_ * 9.0f + float(k.seed & 255));
+        marks_.push_back({path.x + hx * 2, path.y + hy * 2, L * 1.44f, W * 1.40f, path.heading + roll * 0.09f,
+                          kCrest, Blend::Alpha, withAlpha(sun, int(232 * m))});
+        const float rx = std::cos(path.rear), ry = std::sin(path.rear);
+        for (int side : {-1, 1}) {
+            const float across = side * W * (0.46f + 0.07f * roll);
+            marks_.push_back({path.x - rx * 4 - ry * across, path.y - ry * 4 + rx * across, L, W * 0.85f,
+                              path.rear + side * (0.36f + 0.09f * roll), kCrest, Blend::Alpha, withAlpha(sun, int(162 * m))});
+        }
+    }
+    // The light follows the channel's current. On the sand the contacts persist briefly
+    // between pulses, with one much smaller, bright spot exactly where the leader lands.
+    for (const auto& a : wormArcs_) {
+        const float e = wormsign::current(a.age / a.life);
+        marks_.push_back({a.x, a.y, 32, 18, a.heading, kGlow, Blend::Alpha, rgba(43, 82, 242, int(95 * e))});
+        marks_.push_back({a.x, a.y, 15, 11, a.heading, kGlow, Blend::Add, rgba(34, 117, 230, int(120 * e))});
+    }
+    for (const auto& c : wormChannels_) {
+        if (c.arrival <= 0) continue;
+        // Low arcs shed a little light along the furrow. Raised sections stay clear of the sand.
+        for (int j = 0; j < c.n; j += 4) {
+            const auto& p = c.p[j];
+            const float f = p.light * (1 - smooth01(2, 9, p.z));
+            if (f > 0.02f)
+                marks_.push_back({p.x, p.y, 6, 5, 0, kGlow, Blend::Add, rgba(20, 87, 255, int(63 * f))});
+        }
+        const auto& tip = c.p[c.n];
+        const float e = tip.light;
+        if (e <= 0.01f) continue;
+        marks_.push_back({tip.x, tip.y, 8, 6, 0, kGlow, Blend::Add, rgba(42, 114, 255, int(92 * e))});
+        marks_.push_back({tip.x, tip.y, 2.15f, 1.8f, 0, kGlow, Blend::Add, rgba(178, 229, 255, int(207 * e))});
     }
 }
 
 // Wormsign (EX_WORMSN1..6, rand % 80 per tick while the worm travels): the sand over it bursts - a
 // spray of sand and grains thrown up, a puff of dust, a ring of sand heaved out.
 void Effects::spawnWormSign(const game::World& w, const TileAtlas& atlas, float x, float y) {
+    // Anchor a nearby sign to the visible crest once. The contacts then stay fixed in the world.
+    const wormsign::Course* source = nullptr;
+    float nearest = 8;
+    for (const WormLook& k : worms_) {
+        const float d = std::hypot(k.course.rawX - x, k.course.rawY - y);
+        if (!k.visible || d >= nearest) continue;
+        source = &k.course;
+        nearest = d;
+    }
+    if (source) {
+        x = source->x;
+        y = source->y;
+    }
     const std::uint32_t sand = terrainColour(w, atlas, x, y);
     const std::uint32_t light = lerpColour(sand, rgba(255, 242, 214, 255), 0.35f), dark = scaleRgb(sand, 0.82f);
     const float ld = load();
@@ -1323,7 +1386,97 @@ void Effects::spawnWormSign(const game::World& w, const TileAtlas& atlas, float 
         d.vrot = rnd(-0.6f, 0.6f);
         add(d);
     }
-    addScorch(x, y, 76, 0.9f, 7, 0.8f, sand);
+    addScorch(x, y, 76, 0.9f, 7, 0.41f, sand);
+    spawnWormArc(x, y);  // and the blue lightning the original's wormsign art shows
+}
+
+// The wake charges at the visible wormsign event. Lock the heading to this patch of
+// sand so that a turn does not spin a live discharge or move a contact that already struck.
+void Effects::spawnWormArc(float x, float y) {
+    if (wormArcs_.size() >= 24) return;
+    wormsign::Discharge a;
+    a.x = x;
+    a.y = y;
+    a.life = rnd(0.58f, 0.72f);
+    a.seed = std::uint32_t(rnd() * 16777215.0f) * 2654435761u + 0x51ED27u;
+    a.detail = load() > 0.65f;
+    float nearest = 35;
+    for (const WormLook& k : worms_) {
+        const float d = std::hypot(k.course.x - x, k.course.y - y);
+        if (!k.visible || d >= nearest) continue;
+        a.heading = k.course.heading;
+        nearest = d;
+    }
+    wormArcs_.push_back(a);
+    addFlash(x, y - 4, 4, 90, rgba(45, 122, 255, 130), a.life * 0.85f, 0.058f);
+}
+
+void Effects::updateWormArcs(float dt) {
+    wormChannels_.clear();
+    for (std::size_t i = 0; i < wormArcs_.size();) {
+        auto& a = wormArcs_[i];
+        const float last = a.age;
+        a.age += dt;
+        if (a.age >= a.life) {
+            a = wormArcs_.back();
+            wormArcs_.pop_back();
+            continue;
+        }
+        const std::size_t first = wormChannels_.size();
+        wormsign::trace(a, [&](const wormsign::Channel& c) {
+            wormChannels_.push_back(c);
+            if (c.arrival <= 0) return;
+            if (wormChannels_.size() == first + 1) {
+                // A single hot contact in the dust covers the open ends of the ribbons.
+                const auto& p = c.p[0];
+                Particle core{};
+                core.x = p.x;
+                core.y = p.y;
+                core.z = p.z;
+                core.size0 = core.size1 = 10 + 7 * p.light;
+                core.life = 1;
+                core.tex = kSpark;
+                core.blend = Blend::Add;
+                core.c0 = core.c1 = rgba(125, 196, 255, int(206 * p.light));
+                beams_.push_back(core);
+            }
+            const auto& end = c.p[c.n];
+            // Only emit on crossing the arrival time. A pause can rebuild the ribbon
+            // but must never add a second shower or another light.
+            if (last < c.arrival && a.age >= c.arrival) {
+                addFlash(end.x, end.y - 1, 1, 29, rgba(64, 144, 255, 114), 0.18f, 0.016f);
+                // The electrical contact kicks a fine fan of grains along the sand.
+                // Those at the crest trail behind the moving ridge.
+                const float angle = std::atan2(end.y - c.p[0].y, end.x - c.p[0].x);
+                const int grains = int(9 * load());
+                for (int j = 0; j < grains; ++j) {
+                    const bool tip = j % 2 == 0;
+                    const auto& origin = tip ? end : c.p[0];
+                    const float an = (tip ? angle : a.heading + kPi) + rnd(-1.1f, 1.1f);
+                    const float sp = rnd(37, 97);
+                    Particle s{};
+                    s.x = origin.x;
+                    s.y = origin.y;
+                    s.z = origin.z;
+                    s.vx = std::cos(an) * sp;
+                    s.vy = std::sin(an) * sp;
+                    s.vz = rnd(39, 86);
+                    s.gravity = -315;
+                    s.drag = 2.3f;
+                    s.life = rnd(0.18f, 0.34f);
+                    s.size0 = rnd(1.7f, 2.45f);
+                    s.size1 = 0.45f;
+                    s.c0 = j & 2 ? rgba(156, 229, 255, 255) : rgba(250, 252, 255, 255);
+                    s.c1 = rgba(61, 126, 255, 0);
+                    s.tex = kStreak;
+                    s.blend = Blend::Add;
+                    s.streak = true;
+                    add(s);
+                }
+            }
+        });
+        ++i;
+    }
 }
 
 // The swallow (EX_WORM at the victim's cell; the maw art plays over it): the sand erupts round the

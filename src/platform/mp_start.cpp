@@ -10,9 +10,16 @@ std::uint32_t lobbyRulesOf(const Settings& s) {
     namespace r = game::mp_rules;
     std::uint32_t v = 0;
     if (s.modernMovement) v |= r::kModernMovement;
+    if (s.newGameInfantryTurns()) v |= r::kInfantryTurns;
     if (s.starportRetry) v |= r::kStarportRetry;
     if (s.buildTopRow) v |= r::kBuildTopRow;
     if (s.modernAi) v |= r::kModernAi;
+    if (s.wallRepair) v |= r::kWallRepair;
+    v = r::withStarportLimit(v, s.starportOrderLimit);
+    if (s.ignoreLastHarvesters) v |= r::kIgnoreLastHarvesters;
+    if (s.wormsEatThumpers) v |= r::kWormsEatThumpers;
+    if (s.freeHarvester) v |= r::kFreeHarvester;
+    v = r::withEnemyStrength(v, s.coopEnemyStrength);  // (co-op lobbies only; versus ignores it)
     if (s.unlimitedUnits) v |= r::kUnlimitedUnits;
     if (s.rallyPoints) v |= r::kRallyPoints;
     if (s.extendedQueue()) v |= r::kExtendedQueue;
@@ -55,7 +62,7 @@ game::MpStart hotSeatStart(const GameStart& base, const std::vector<int>& player
     m.worms = base.sk.worms;
     m.difficulty = base.sk.difficulty;
     m.crates = base.sk.crates;
-    m.rules = lobbyRulesOf(host);
+    m.rules = game::mp_rules::withTransfers(lobbyRulesOf(host), game::mp_rules::kTransfersAll);  // (hot-seat: allied sides may give)
     m.gameSpeed = host.gameSpeed;
     return m;
 }

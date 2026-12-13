@@ -131,40 +131,7 @@ void nodeTrs(const cgltf_node& n, float t[3], float r[4], float sc[3]) {
     r[3] = 1;
     sc[0] = sc[1] = sc[2] = 1;
     if (n.has_matrix) {
-        const float* m = n.matrix;
-        t[0] = m[12], t[1] = m[13], t[2] = m[14];
-        float c[3][3];
-        for (int k = 0; k < 3; ++k) {
-            sc[k] = std::sqrt(m[k * 4] * m[k * 4] + m[k * 4 + 1] * m[k * 4 + 1] + m[k * 4 + 2] * m[k * 4 + 2]);
-            for (int j = 0; j < 3; ++j) c[k][j] = sc[k] > 1e-12f ? m[k * 4 + j] / sc[k] : (j == k ? 1.0f : 0.0f);
-        }
-        // rotation matrix (columns c[k]) -> quaternion; R(row j, col k) = c[k][j]
-        const float tr = c[0][0] + c[1][1] + c[2][2];
-        if (tr > 0) {
-            const float q = std::sqrt(tr + 1) * 2;
-            r[3] = 0.25f * q;
-            r[0] = (c[1][2] - c[2][1]) / q;
-            r[1] = (c[2][0] - c[0][2]) / q;
-            r[2] = (c[0][1] - c[1][0]) / q;
-        } else if (c[0][0] > c[1][1] && c[0][0] > c[2][2]) {
-            const float q = std::sqrt(1 + c[0][0] - c[1][1] - c[2][2]) * 2;
-            r[3] = (c[1][2] - c[2][1]) / q;
-            r[0] = 0.25f * q;
-            r[1] = (c[1][0] + c[0][1]) / q;
-            r[2] = (c[2][0] + c[0][2]) / q;
-        } else if (c[1][1] > c[2][2]) {
-            const float q = std::sqrt(1 + c[1][1] - c[0][0] - c[2][2]) * 2;
-            r[3] = (c[2][0] - c[0][2]) / q;
-            r[0] = (c[1][0] + c[0][1]) / q;
-            r[1] = 0.25f * q;
-            r[2] = (c[2][1] + c[1][2]) / q;
-        } else {
-            const float q = std::sqrt(1 + c[2][2] - c[0][0] - c[1][1]) * 2;
-            r[3] = (c[0][1] - c[1][0]) / q;
-            r[0] = (c[2][0] + c[0][2]) / q;
-            r[1] = (c[2][1] + c[1][2]) / q;
-            r[2] = 0.25f * q;
-        }
+        mat4ToTrs(n.matrix, t, r, sc);
         return;
     }
     if (n.has_translation) std::memcpy(t, n.translation, 3 * sizeof(float));
@@ -271,6 +238,13 @@ bool loadGltfModel(const std::string& path, const GltfAdjust& adj, formats::Mode
     if (cgltf_load_buffers(&opt, data, path.c_str()) != cgltf_result_success) {
         cgltf_free(data);
         err = "cannot load the buffers of " + path;
+        return false;
+    }
+    // Art packs may come from anywhere: accessor / buffer ranges, index bounds, attribute counts and node cycles are
+    // checked once here, before anything below reads them.
+    if (cgltf_validate(data) != cgltf_result_success) {
+        cgltf_free(data);
+        err = "invalid glTF data in " + path;
         return false;
     }
     const cgltf_material* texMat = nullptr;
@@ -415,7 +389,7 @@ bool loadGltfModel(const std::string& path, const GltfAdjust& adj, formats::Mode
             for (cgltf_size j = 0; j < skin->joints_count; ++j) {
                 float jw[16], ibm[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
                 cgltf_node_transform_world(skin->joints[j], jw);
-                if (skin->inverse_bind_matrices) cgltf_accessor_read_float(skin->inverse_bind_matrices, j, ibm, 16);
+                if (skin->inverse_bind_matrices && j < skin->inverse_bind_matrices->count) cgltf_accessor_read_float(skin->inverse_bind_matrices, j, ibm, 16);
                 mat4Mul(jw, ibm, &jointBind[j * 16]);
             }
             sk.skinned = true;
@@ -479,6 +453,7 @@ bool loadGltfModel(const std::string& path, const GltfAdjust& adj, formats::Mode
             const std::size_t first = part.tris.size();
             for (cgltf_size k = 0; k < n; ++k) {
                 const cgltf_size vi = prim.indices ? cgltf_accessor_read_index(prim.indices, k) : k;
+                if (vi >= pos->count) continue;  // (cgltf_validate refuses these; never read past the vertices)
                 formats::MeshVertex v;
                 float p[3] = {}, w[3];
                 cgltf_accessor_read_float(pos, vi, p, 3);
@@ -522,7 +497,7 @@ bool loadGltfModel(const std::string& path, const GltfAdjust& adj, formats::Mode
                 }
                 if (uv) cgltf_accessor_read_float(uv, vi, v.uv, 2);
                 float c[4] = {1, 1, 1, 1};
-                if (col) cgltf_accessor_read_float(col, vi, c, cgltf_num_components(col->type));
+                if (col && cgltf_num_components(col->type) <= 4) cgltf_accessor_read_float(col, vi, c, 4);
                 for (int r = 0; r < 3; ++r) v.rgba[r] = linearToSrgb(c[r] * factor[r]);
                 v.rgba[3] = c[3] * factor[3];
                 v.house = matHouse;
@@ -625,6 +600,11 @@ bool loadFrameMap(const std::string& path, FrameMap& out, std::string& err) {
         return false;
     }
     if (const int d = j.get(0, "dirs"); d >= 0) out.dirs = std::max(1, int(j.num(d)));
+    if (const int a = j.get(0, "anchor_px"); a >= 0 && j.tok[std::size_t(a)].type == JSMN_ARRAY &&
+        j.tok[std::size_t(a)].size == 2) {
+        out.anchorX = j.num(a + 1);
+        out.anchorY = j.num(a + 2);
+    }
     const int fr = j.get(0, "frames");
     if (fr < 0 || j.tok[std::size_t(fr)].type != JSMN_OBJECT) {
         err = path + ": no \"frames\"";

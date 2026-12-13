@@ -38,6 +38,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <queue>
 
@@ -51,6 +52,7 @@ namespace {
 constexpr std::size_t kGroups = 0x2c, kGroupSize = 0x2c;
 constexpr std::size_t gTargetIndex = 0x02, gTask = 0x1c, gSub = 0x1d, gFlags = 0x20, gUsed = 0x26, gMode = 0x27;
 constexpr std::size_t kNewUnitsGroup = 0x1d3c, kDefendGroup = 0x1d07, kGuardBase = 0x1d, kAreaCount = 0x1d51;
+constexpr std::size_t kBaseArea = 0x1d52, kAreas = 0x1d54, kAreaSize = 0x14, gStrength = 0x0c;  // defend areas (re/notes/ai.md §2)
 
 constexpr std::uint32_t kRefresh = 32;               // ticks between two refreshes of one side's army
 constexpr int kStageMargin = 3;                      // tiles beyond the longest reach of the target's armed buildings
@@ -206,18 +208,37 @@ struct ModernAiController {
         return n;
     }
 
+    // The original's own test (ai.cpp doDefendChecks): the base defend group's strength
+    // (group +0x0c) has reached what its defend area wants (area +8 = sqrt(base area) x GuardGroupSize), so the
+    // original would send it no more units. (2026-12-09 sweep: in missions whose GuardGroupSize is met by 2 or 3
+    // units, e.g. Emperor E4 / E5, the count rule below never held and the army never formed.)
+    bool defendGroupSatisfied(int dg) const {
+        if (dg < 1 || dg >= 32 || countGroup(dg) == 0) return false;
+        const int area = static_cast<std::int8_t>(aiB(kBaseArea));
+        if (area < 0 || area >= aiB(kAreaCount)) return false;
+        auto u32 = [&](std::size_t off) {
+            std::uint32_t v;
+            std::memcpy(&v, A.raw.data() + off, 4);
+            return v;
+        };
+        const auto want = static_cast<std::int32_t>(u32(kAreas + static_cast<std::size_t>(area) * kAreaSize + 8));
+        const auto have = static_cast<std::int32_t>(u32(kGroups + static_cast<std::size_t>(dg) * kGroupSize + gStrength));
+        return want > 0 && have >= want;
+    }
+
     // New combat units join the army once the original base defence has its share: the defend group holds
-    // 4 / 6 / 8 units (by difficulty), or the new-units pool has twice that waiting, or there is no defend area.
+    // 4 / 6 / 8 units (by difficulty), or the new-units pool has twice that waiting, or there is no defend area, or
+    // the defend group is as strong as the original wants it (defendGroupSatisfied).
     void absorb() {
         const int nu = aiB(kNewUnitsGroup);
         int waiting = 0;
         for (int i = S.firstUnit; i != -1; i = S.nextObject(i))
             if (S.units[i].groupId == static_cast<std::uint8_t>(nu) && eligible(S.units[i])) ++waiting;
         if (waiting == 0) return;
-        const int reserve = 4 + 2 * std::clamp(w.difficulty, 0, 2);
+        const int reserve = 4 + 2 * std::clamp(w.sideDifficulty(s), 0, 2);
         const int dg = aiB(kDefendGroup);
         const bool defended = aiB(kGuardBase) == 0 || aiB(kAreaCount) == 0 || dg == 0xff ||
-                              countGroup(dg) >= reserve || waiting > 2 * reserve;
+                              countGroup(dg) >= reserve || waiting > 2 * reserve || defendGroupSatisfied(dg);
         if (!defended) return;
         int have = countGroup(a.group);
         for (int i = S.firstUnit; i != -1 && have < kMaxArmy; i = S.nextObject(i)) {
@@ -695,7 +716,7 @@ struct ModernAiController {
             a.peak = ready;
             a.peakTick = now;
         }
-        const int want = World::modernWaveSize(w.difficulty);
+        const int want = World::modernWaveSize(w.sideDifficulty(s));
         const std::uint32_t waited = now - a.phaseTick;
         bool go = ready >= want || (waited >= kGatherTimeout && ready * 2 >= want) ||
                   (now - a.peakTick >= kStallTicks && ready >= kMinWave) || (waited >= kGatherHardTimeout && ready >= kMinWave);

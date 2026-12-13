@@ -42,6 +42,10 @@ public:
     // Mip-aware variants: the half-resolution atlas when the full one would be minified > 2x.
     SDL_Texture* texture(float zoom) const { return useHalf(zoom) ? half_ : texture_; }
     SDL_FRect sourceRect(int tile, float zoom) const;
+    // The original tiles at 1x (nearest, no blending) next to an upscaled built-in atlas; nullptr for a
+    // scale-1 atlas or an art pack's tiles. baseRect = a tile's 32x32 rectangle in it.
+    SDL_Texture* baseTexture() const { return base_; }
+    SDL_FRect baseRect(int tile) const;
     // Original-resolution tile pixel (RGBA8 decoded from RGB555), for effects that sample the
     // terrain colour (sandworm particles, FUN_0045d650). Out of range -> opaque black.
     formats::Rgba pixel(int tile, int x, int y) const;
@@ -50,6 +54,7 @@ private:
     std::vector<formats::Rgba> pixels_;  // count_ x 32 x 32
     SDL_Texture* texture_ = nullptr;
     SDL_Texture* half_ = nullptr;  // 2x box downsample (scale >= 4)
+    SDL_Texture* base_ = nullptr;  // the original tiles at 1x (upscaled built-in atlas only)
     int count_ = 0;
     int scale_ = 1;
     int packTiles_ = 0;

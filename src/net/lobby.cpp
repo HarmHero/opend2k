@@ -2,6 +2,9 @@
 
 #include "net/lobby.hpp"
 
+#include "common/utf8.hpp"
+
+#include "formats/content_transfer.hpp"
 #include "net/protocol.hpp"
 
 #include <algorithm>
@@ -34,8 +37,7 @@ SaveReader body(std::span<const std::uint8_t> d, MsgType t) {
 }
 
 std::string clip(std::string s, std::size_t n) {
-    if (s.size() > n) s.resize(n);
-    return s;
+    return opend2k::clipUtf8(std::move(s), n);
 }
 
 void writeRow(SaveWriter& w, const LobbyPlayer& p) {
@@ -56,15 +58,18 @@ void writeRow(SaveWriter& w, const LobbyPlayer& p) {
     w.u8(static_cast<std::uint8_t>(p.files));
     w.u8(static_cast<std::uint8_t>(p.xfer));
     w.u8(p.xferPct);
+    w.i32(p.difficulty);  // protocol 20 (computer rows; house / colour 0xFF above = random / automatic)
 }
 
 LobbyPlayer readRow(SaveReader& r) {
     LobbyPlayer p;
     p.human = r.u8() != 0;
     p.name = clip(r.str(), 32);
-    p.house = r.u8();  // 0..2, or 3 / 6 for the co-op partner's free choice (Emperor / Mercenaries)
-    if (!game::coopFreeHouseValid(p.house)) p.house = std::clamp(p.house, 0, 2);
-    p.color = r.u8() & 7;
+    p.house = r.u8();  // 0..2, 3 the Emperor (skirmish / multiplayer rows, protocol 29), or 6 for the co-op partner's free choice (Mercenaries)
+    p.color = r.u8();
+    if (!p.human && p.house == 0xFF) p.house = -1;  // a computer row: random house
+    else if (!game::coopFreeHouseValid(p.house)) p.house = std::clamp(p.house, 0, 2);
+    p.color = !p.human && p.color == 0xFF ? -1 : p.color & 7;  // a computer row: automatic colour
     p.customRgb = r.u32() & 0xFFFFFF;
     p.team = std::clamp<int>(r.u8(), 0, 4);
     p.spawn = std::clamp(r.i32(), -1, 7);
@@ -78,6 +83,7 @@ LobbyPlayer readRow(SaveReader& r) {
     p.files = static_cast<FilesState>(std::min<int>(r.u8(), 3));
     p.xfer = static_cast<XferState>(std::min<int>(r.u8(), 4));
     p.xferPct = std::min<std::uint8_t>(r.u8(), 100);
+    p.difficulty = std::clamp(r.i32(), -1, 2);
     return p;
 }
 
@@ -96,6 +102,7 @@ std::vector<std::uint8_t> encodeLobbyState(const LobbyState& s, int yourRow, std
     w.i32(yourRow);
     w.u32(yourChatAck);
     w.u32(s.version);
+    w.u32(s.round);  // protocol 28
     w.u8(s.briefPhase ? 1 : 0);
     w.u8(s.moviePhase ? 1 : 0);
     const LobbySettings& t = s.set;
@@ -170,6 +177,7 @@ LobbyStateMsg decodeLobbyState(std::span<const std::uint8_t> d) {
     m.chatAck = r.u32();
     LobbyState& s = m.state;
     s.version = r.u32();
+    s.round = r.u32();
     s.briefPhase = r.u8() != 0;
     s.moviePhase = r.u8() != 0;
     LobbySettings& t = s.set;
@@ -186,6 +194,9 @@ LobbyStateMsg decodeLobbyState(std::span<const std::uint8_t> d) {
     t.mission = r.str();
     t.missionTitle = r.str();
     t.campaignId = r.str();
+    // Names a joiner looks up in its own folders: one plain file name each, never a path (absolute, UNC, "..").
+    for (const std::string* name : {&t.map, &t.mission, &t.campaignId})
+        if (!name->empty() && !formats::isSafeFileName(*name)) throw SaveError("lobby: bad file name");
     t.missionSide = r.i32();
     t.allySide = r.i32();
     t.missionHouse = r.u8();
@@ -310,7 +321,7 @@ bool colourFree(const LobbyState& s, int row, int c) {
     if (s.set.mode != LobbyMode::Versus) return true;  // co-op: the partners share the host's side colour
     for (int i = 0; i < static_cast<int>(s.players.size()); ++i) {
         const LobbyPlayer& o = s.players[static_cast<std::size_t>(i)];
-        if (i == row || !o.human) continue;
+        if (i == row || (!o.human && o.color < 0)) continue;  // (a computer row with a fixed colour holds it too)
         if (o.customRgb ? formats::colourDistance(formats::presetRgb(c), o.customRgb) < formats::kMinColourDistance : o.color == c) return false;
     }
     return true;
@@ -323,7 +334,8 @@ formats::ColourVerdict colourVerdict(const LobbyState& s, int row, std::uint32_t
             if ((s.set.usedColours >> c) & 1) others.push_back(formats::presetRgb(c));
     } else if (s.set.mode == LobbyMode::Versus) {
         for (int i = 0; i < static_cast<int>(s.players.size()); ++i)
-            if (i != row && s.players[static_cast<std::size_t>(i)].human) others.push_back(rowRgb(s.players[static_cast<std::size_t>(i)]));
+            if (i != row && (s.players[static_cast<std::size_t>(i)].human || s.players[static_cast<std::size_t>(i)].color >= 0))
+                others.push_back(rowRgb(s.players[static_cast<std::size_t>(i)]));
     }
     return formats::checkCustomColour(rgb, others);
 }
@@ -415,7 +427,8 @@ game::MpStart startFromLobby(const LobbyState& s, std::uint32_t seed) {
         q.name = p.name.empty() ? "Player " + std::to_string(k + 1) : p.name;
         q.human = true;
         q.peer = k;
-        q.house = t.mode == LobbyMode::CoopCampaign ? p.house : std::clamp(p.house, 0, 2);  // only a co-op partner may be 3 / 6
+        // Only a co-op partner may be 6 (the Mercenaries); the Emperor (3) is a skirmish / multiplayer house too.
+        q.house = t.mode == LobbyMode::CoopCampaign || game::skirmishHouseValid(p.house) ? p.house : std::clamp(p.house, 0, 2);
         q.color = p.color;
         q.customRgb = p.customRgb;
         q.team = p.team;
@@ -454,6 +467,9 @@ game::MpStart startFromLobby(const LobbyState& s, std::uint32_t seed) {
             q.name = p.name.empty() ? "Computer" : p.name;
             q.human = false;
             q.team = p.team;
+            q.aiHouse = game::skirmishHouseValid(p.house) ? p.house : -1;  // (-1: random, as the original: one of the three)
+            q.aiColor = p.color >= 0 ? (p.color & 7) : -1;
+            q.difficulty = p.difficulty >= 0 ? std::min(p.difficulty, 2) : -1;
             m.players.push_back(std::move(q));
         }
     m.techLevel = t.techLevel;
@@ -521,10 +537,24 @@ std::string contentKey(const LobbySettings& s) {
     return std::to_string(static_cast<int>(s.mode)) + "|" + s.map + "|" + s.mission + "|" + s.campaignId + "|" + std::to_string(s.contentHash);
 }
 
+bool lobbyHasEnemies(const LobbyState& s) {
+    // Distinct sides of the fight: each non-zero team is one, every player without a team is one of their own.
+    std::vector<int> teams;
+    int loners = 0;
+    for (const LobbyPlayer& p : s.players) {
+        if (p.team == 0) ++loners;
+        else if (std::find(teams.begin(), teams.end(), p.team) == teams.end()) teams.push_back(p.team);
+    }
+    return loners + static_cast<int>(teams.size()) >= 2;
+}
+
 std::string lobbyBlocker(const LobbyState& s) {
     const LobbySettings& t = s.set;
     const int h = humans(s), rows = static_cast<int>(s.players.size());
-    if (h < 2) return "waiting for another player to join";
+    // Offline team skirmish (CTLN7, Discord): the host alone may start a Versus game against computer players
+    // when the players form at least two sides that are not allied (a team, or a player without a team).
+    if (h < 2 && !(h == 1 && t.mode == LobbyMode::Versus && !t.loading() && rows > 1)) return "waiting for another player to join";
+    if (h < 2 && !lobbyHasEnemies(s)) return "every computer player is on your team: give one another team";
     if (!t.loading()) {
         FilesState what = FilesState::Same;
         if (const int row = firstFilesProblem(s, &what); row >= 0) {
@@ -576,7 +606,54 @@ LobbyHost::LobbyHost(Transport& t, LobbySettings set, LobbyPlayer host, std::uin
     state_.players.push_back(std::move(host));
     state_.players[0].color = state_.players[0].color & 7;
     clients_.resize(1);
-    log_.push_back("Hosting");
+    log_.push_back({LogEntry::Kind::Hosting, {}, {}});
+}
+
+LobbyHost::LobbyHost(Transport& t, const LobbyReturn& back, std::uint64_t rulesHash) : t_(t), rulesHash_(rulesHash) {
+    const LobbyState& p = back.previous;
+    state_.set = p.set;
+    state_.chat = p.chat;
+    state_.version = p.version + 1;
+    state_.round = p.round + 1;
+    // A resumed save was played: the next game is a new one with the same rules.
+    LobbySettings& t2 = state_.set;
+    t2.saveHash = 0;
+    t2.saveTitle.clear();
+    t2.saveTick = 0;
+    t2.saveSeats.clear();
+    for (std::size_t i = 0; i < p.players.size(); ++i) {
+        LobbyPlayer row = p.players[i];
+        row.ready = !row.human || i == 0;
+        row.briefDone = row.movieDone = false;
+        row.seat = -1;
+        row.haveSave = false;
+        row.xfer = XferState::None;
+        row.xferPct = 0;
+        if (i == 0) {
+            row.human = true;
+            row.peer = -1;
+            state_.players.push_back(row);
+        } else if (!row.human) {
+            row.peer = -1;
+            state_.players.push_back(row);
+        } else if (row.peer >= 0) {
+            returning_.push_back({row.peer, row, back.nowMs});
+        }
+    }
+    if (state_.players.empty()) {  // (an empty previous state: a bare host row)
+        LobbyPlayer h;
+        h.ready = true;
+        state_.players.push_back(h);
+    }
+    clients_.resize(state_.players.size());
+    readyResetAt_ = state_.version;
+    log_.push_back({LogEntry::Kind::Hosting, {}, {}});
+}
+
+std::vector<std::string> LobbyHost::returning() const {
+    std::vector<std::string> out;
+    for (const Returning& r : returning_) out.push_back(r.row.name);
+    return out;
 }
 
 int LobbyHost::rowOfPeer(int peer) const {
@@ -629,6 +706,8 @@ bool LobbyHost::addComputer() {
     LobbyPlayer p;
     p.human = false;
     p.name = "Computer " + std::to_string(computers + 1);
+    p.house = -1;  // random (the original's choice) until the host picks one
+    p.color = -1;  // automatic
     p.ready = true;
     state_.players.push_back(p);
     clients_.emplace_back();
@@ -643,7 +722,7 @@ void LobbyHost::removeRow(int row) {
         const auto r = encodeReject("the host removed you from the game");
         for (int i = 0; i < 3; ++i) t_.send(p.peer, r);
         kicked_.push_back(p.peer);
-        log_.push_back(p.name + " was removed");
+        log_.push_back({LogEntry::Kind::Removed, p.name, {}});
     }
     state_.players.erase(state_.players.begin() + row);
     clients_.erase(clients_.begin() + row);
@@ -687,8 +766,8 @@ void LobbyHost::poll(std::uint64_t now) {
                 }
                 continue;
             }
-            if (*type == MsgType::Hello) {
-                const HelloMsg h = decodeHello(d);
+            if (*type == MsgType::Hello || *type == MsgType::Rejoin) {
+                const HelloMsg h = *type == MsgType::Rejoin ? decodeRejoin(d).hello : decodeHello(d);
                 if (row < 0) {
                     std::string why;
                     if (h.protocol != kNetProtocol)
@@ -710,7 +789,7 @@ void LobbyHost::poll(std::uint64_t now) {
                     if (!why.empty()) {
                         const auto r = encodeReject(why);
                         t_.send(peer, r);
-                        log_.push_back("Refused " + t_.peerName(peer) + ": " + why);
+                        log_.push_back({LogEntry::Kind::Refused, t_.peerName(peer), why});
                         continue;
                     }
                     LobbyPlayer p;
@@ -725,10 +804,31 @@ void LobbyHost::poll(std::uint64_t now) {
                     state_.players.insert(state_.players.begin() + at, p);
                     clients_.insert(clients_.begin() + at, Client{});
                     state_.players[static_cast<std::size_t>(at)].color = firstFreeColour(state_, at);
+                    // Back from the match: the player's row of that lobby (house, colour, team, start position), as far as
+                    // it is still free.
+                    for (auto it = returning_.begin(); it != returning_.end(); ++it) {
+                        if (it->peer != peer) continue;
+                        LobbyPlayer& np = state_.players[static_cast<std::size_t>(at)];
+                        const LobbyPlayer& old = it->row;
+                        np.house = old.house;
+                        np.team = old.team;
+                        if (old.customRgb && colourVerdict(state_, at, old.customRgb).ok()) {
+                            np.customRgb = old.customRgb;
+                            np.color = formats::nearestPreset(old.customRgb);
+                        } else if (!old.customRgb && colourFree(state_, at, old.color)) {
+                            np.color = old.color;
+                        }
+                        bool spawnFree = old.spawn < state_.set.maxPlayers;
+                        for (std::size_t i = 0; i < state_.players.size(); ++i)
+                            if (static_cast<int>(i) != at && old.spawn >= 0 && state_.players[i].spawn == old.spawn) spawnFree = false;
+                        if (spawnFree) np.spawn = old.spawn;
+                        returning_.erase(it);
+                        break;
+                    }
                     row = at;
                     clients_[static_cast<std::size_t>(row)].peer = peer;
                     clients_[static_cast<std::size_t>(row)].lastHeard = now;
-                    log_.push_back(p.name + " joined from " + t_.peerName(peer));
+                    log_.push_back({LogEntry::Kind::Joined, p.name, t_.peerName(peer)});
                     changed(false);
                 }
                 if (started_) {
@@ -776,7 +876,9 @@ void LobbyHost::poll(std::uint64_t now) {
                 p.xfer = m.row.xfer;
                 p.xferPct = m.row.xferPct;
                 refreshContent();
-                bool any = p.xfer != before.xfer || p.xferPct != before.xferPct || p.files != before.files || p.content != before.content || p.contentFor != before.contentFor || p.name != before.name || p.house != before.house || p.color != before.color || p.customRgb != before.customRgb || p.team != before.team ||
+                // Coalesce xferPct-only progress updates into the periodic kStateEveryMs broadcast
+                // instead of flooding full LobbyState packets to every client on every 1% step.
+                bool any = p.xfer != before.xfer || p.files != before.files || p.content != before.content || p.contentFor != before.contentFor || p.name != before.name || p.house != before.house || p.color != before.color || p.customRgb != before.customRgb || p.team != before.team ||
                            p.spawn != before.spawn || p.ready != before.ready || p.seat != before.seat || p.haveSave != before.haveSave || p.briefDone != before.briefDone || p.movieDone != before.movieDone;
                 for (std::size_t i = 0; i < m.chat.size(); ++i) {
                     const std::uint32_t idx = m.chatBase + static_cast<std::uint32_t>(i);
@@ -792,7 +894,7 @@ void LobbyHost::poll(std::uint64_t now) {
                     c.lastSent = now;
                 }
             } else if (*type == MsgType::Abort && !started_) {
-                log_.push_back(state_.players[static_cast<std::size_t>(row)].name + " left");
+                log_.push_back({LogEntry::Kind::Left, state_.players[static_cast<std::size_t>(row)].name, {}});
                 state_.players.erase(state_.players.begin() + row);
                 clients_.erase(clients_.begin() + row);
                 changed(false);
@@ -802,12 +904,15 @@ void LobbyHost::poll(std::uint64_t now) {
         }
     }
     if (started_) return;
+    // The last match's players who did not come back in time: their old rows are forgotten.
+    returning_.erase(std::remove_if(returning_.begin(), returning_.end(), [&](const Returning& r) { return now > r.since + kReturnWaitMs; }),
+                     returning_.end());
     // Silent clients leave.
     for (int i = static_cast<int>(state_.players.size()) - 1; i >= 1; --i) {
         const LobbyPlayer& p = state_.players[static_cast<std::size_t>(i)];
         if (!p.human || p.peer < 0) continue;
         if (now - clients_[static_cast<std::size_t>(i)].lastHeard > kHostDropMs) {
-            log_.push_back(p.name + " left (connection lost)");
+            log_.push_back({LogEntry::Kind::Disconnected, p.name, {}});
             state_.players.erase(state_.players.begin() + i);
             clients_.erase(clients_.begin() + i);
             changed(false);
@@ -901,7 +1006,7 @@ bool LobbyHost::start(std::uint32_t seed, std::uint64_t dataHash) {
         c.startMsg = encodeStartMsg(c.player, start_, mesh);
         t_.send(p.peer, c.startMsg);
     }
-    log_.push_back("Starting");
+    log_.push_back({LogEntry::Kind::Starting, {}, {}});
     return true;
 }
 
@@ -924,6 +1029,8 @@ void LobbyHost::close() {
     for (const LobbyPlayer& p : state_.players)
         if (p.human && p.peer >= 0)
             for (int i = 0; i < 3; ++i) t_.send(p.peer, r);
+    for (const Returning& q : returning_)  // (the last match's players still on their way back)
+        for (int i = 0; i < 3; ++i) t_.send(q.peer, r);
 }
 
 std::vector<std::uint8_t> LobbyHost::beacon(std::uint16_t port) const {
@@ -1011,11 +1118,13 @@ void LobbyClient::poll(std::uint64_t now) {
                         mine_.briefDone = true;
                     }
                 }
+                rejoinIn_ = true;
             } else if (*type == MsgType::Reject) {
                 error_ = decodeReject(d);
                 state_ = State::Rejected;
                 return;
             } else if (*type == MsgType::Start) {
+                if (rejoin_ && !rejoinIn_) continue;  // back from a match: nothing starts before the lobby is there again
                 const StartMsg s = decodeStartMsg(d);
                 start_ = s.start;
                 player_ = s.player;
@@ -1032,7 +1141,8 @@ void LobbyClient::poll(std::uint64_t now) {
         }
     }
     if (state_ == State::Connecting && now - begin_ > timeout_) {
-        error_ = "no answer from the host (check the address, that the host is waiting, and its firewall / UDP port)";
+        error_ = rejoin_ ? "the host did not return to the lobby"
+                         : "no answer from the host (check the address, that the host is waiting, and its firewall / UDP port)";
         state_ = State::TimedOut;
         return;
     }
@@ -1043,7 +1153,7 @@ void LobbyClient::poll(std::uint64_t now) {
     }
     if (state_ == State::Connecting) {
         if (lastSent_ == 0 || now - lastSent_ >= 250) {
-            const auto h = encodeHello({kNetProtocol, rulesHash_, mine_.name});
+            const auto h = rejoin_ ? encodeRejoin({{kNetProtocol, rulesHash_, mine_.name}, round_}) : encodeHello({kNetProtocol, rulesHash_, mine_.name});
             t_.send(host_, h);
             lastSent_ = now;
         }

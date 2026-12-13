@@ -69,6 +69,11 @@ public:
     // assets/terrain (next to the executable / the bundle's Resources / the working directory),
     // "" when its material textures are missing.
     static std::string assetsDir();
+    // Decodes the assets' JPEGs now (a worker thread: the Graphics page's preview game, whose construction
+    // otherwise stopped the menu for ~0.7 s more); the next create() takes them. dropPrefetchedAssets() frees
+    // what nothing took.
+    static void prefetchAssets();
+    static void dropPrefetchedAssets();
 
     // nullptr (with a log line) when the assets or the pipelines are missing.
     // aniso: anisotropic filtering of the material textures (1 = off).
@@ -299,6 +304,8 @@ private:
     SDL_GPUBuffer* viewVB_ = nullptr;
     SDL_GPUBuffer* shadowVB_ = nullptr;
     std::uint32_t viewCap_ = 0, shadowCap_ = 0;
+    SDL_GPUTransferBuffer* cullTB_ = nullptr;
+    Uint32 cullTBCap_ = 0;
     RockSet viewSet_, shadowSet_;
     bool culled_ = false, culledShadow_ = false, cullUpload_ = false;
     void uploadCulled(SDL_GPUCommandBuffer* cmd);

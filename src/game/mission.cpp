@@ -7,6 +7,7 @@
 // 1.06p+) run the community event system instead (mission_ext.cpp, docs/extended-events.md).
 
 #include "game/world.hpp"
+#include "game/your_house.hpp"
 
 #include <cstring>
 
@@ -117,7 +118,9 @@ bool World::evaluateExists(int side, bool units) {
         const Unit& u = s.units[i];
         const auto& ut = T.units[u.type];
         if ((u.flags & unit_flags::kFlying) || ut.specialBehavior == behaviour::kSandworm) continue;
-        none = false;
+        // "Last enemy units: Ignore harvesters" (not original): a computer side without buildings is not kept
+        // alive by unarmed vehicles. The flags below still see the unit, exactly as the original.
+        if (!ignoreLastHarvesters_ || countsAsLastUnit(side, u, false)) none = false;
         if (buildingsExist_[side & 7] != 0) {
             fl = 0;
         } else if (!ut.isInfantry) {
@@ -132,6 +135,18 @@ bool World::evaluateExists(int side, bool units) {
     }
     unitsExist_[side & 7] = none ? 0 : 1;
     return none;
+}
+
+// "Last enemy units" (not original; World::ignoreLastHarvesters). False for what never counts (flying units,
+// sandworms) and, unless countHarvesters, for an unarmed ground vehicle (primaryWeapon -1, not infantry, not the
+// MCV) of a computer side with no buildings while the rule is on. Human sides always keep the original counting.
+bool World::countsAsLastUnit(int side, const Unit& u, bool countHarvesters) const {
+    const auto& T = rules_.templates->bin;
+    const auto& ut = T.units[u.type];
+    if ((u.flags & unit_flags::kFlying) || ut.specialBehavior == behaviour::kSandworm) return false;
+    if (countHarvesters || !ignoreLastHarvesters_ || isHuman(side) || buildingsExist_[side & 7] != 0) return true;
+    if (ut.isInfantry || ut.primaryWeapon != -1) return true;
+    return u.type == static_cast<std::uint8_t>(T.groupIds[group_ids::kMcv]);
 }
 
 // FUN_0044f770 (end of Game_Init): for i = 0..15, side i/2, buildings (even i) / units (odd i).
@@ -174,7 +189,8 @@ void World::checkEvents() {
     const int evalSide = (gameTicks_ & 0xF) >> 1;
     // The low bit of gGameTicks picks buildings (even ticks) or units (odd ticks).
     evaluateExists(evalSide, (gameTicks_ & 1) != 0);
-    if (mp_.active) coopHarvesterReplacement();
+    if (freeHarvester_) freeHarvesterCheck();  // "Free harvester when none left" (subsumes the co-op replacement)
+    else if (mp_.active) coopHarvesterReplacement();
     if (!skirmish && ext_.active) {
         extCheckEvents();  // Mod__HandleConditionsAndEvents (community event system)
         if (playAs()) checkPlayAsEnd();
@@ -352,6 +368,13 @@ void World::executeEvent(const MisEvent& e) {
         if (s.primaryBuilding[7] == kNoIndex) return;
         [[fallthrough]];
     case 0:  // Reinforcement (carryall)
+        if (coopWaveLevel() != mp_rules::kEnemyNormal) {  // co-op "Enemy strength" (not original): a bigger wave
+            const auto wave = coopScaledWave(side, e.data.data(), std::min<int>(e.amount, 25));
+            for (std::size_t at = 0; at < wave.size(); at += 39)  // (a delivery holds 39; the rest in a second one)
+                startReinforcement(side, e.x, e.y, wave.data() + at, static_cast<int>(std::min<std::size_t>(39, wave.size() - at)), e.arg4,
+                                   e.type == 0 ? 1 : 2);
+            return;
+        }
         startReinforcement(side, e.x, e.y, e.data.data(), std::min<int>(e.amount, 25), e.arg4, e.type == 0 ? 1 : 2);
         return;
     case 2:  // Allegiance: diplomacy[side][arg2] = arg3; ally/neutral drop current targets
@@ -375,6 +398,14 @@ void World::executeEvent(const MisEvent& e) {
         messages_.push_back({static_cast<int>(rd32(&e.data[21])), gameTicks_});
         return;
     case 18:  // Unit Spawn: each unit at the nearest free tile (radius 12) to (x, y)
+        if (coopWaveLevel() != mp_rules::kEnemyNormal) {  // co-op "Enemy strength" (not original): more units
+            for (std::uint8_t type : coopScaledWave(side, e.data.data(), std::min<int>(e.amount, 25))) {
+                int x = e.x, y = e.y;
+                nearestFreeTile(x, y, 12);
+                addUnit(side, type, x, y, x, y, 0, 0);
+            }
+            return;
+        }
         for (int n = 0; n < e.amount && n < 25; ++n) {
             int x = e.x, y = e.y;
             nearestFreeTile(x, y, 12);
@@ -405,6 +436,57 @@ void World::setupPlayAs(const formats::MisFile& mission) {
     if (used < 64) aiDefaults(s);
     ai_[s].b(0) = static_cast<std::uint8_t>(s);
     ai_[s].b(1) = 1;
+}
+
+// --- Your house (not original; docs/play-as.md "Your house", your_house.hpp) ---------------------
+
+// After the .MIS houses and events are in, before the map objects: the human side takes `house`, a side
+// that had it takes the human side's house, and the units the vanilla events give a changed side
+// (Reinforcement, Starport Delivery, Unit Spawn) become its new house's. No RNG is drawn.
+void World::setupYourHouse(int house) {
+    std::array<int, kMaxSides> houses{};
+    for (int s = 0; s < kMaxSides; ++s) houses[static_cast<std::size_t>(s)] = sides_[s].house;
+    const int ownBefore = houses[static_cast<std::size_t>(mySide_ & 7)];
+    houseSwapped_ = swapHouses(houses, mySide_ & 7, house);
+    if (!houseSwapped_) return;
+    for (int s = 0; s < kMaxSides; ++s) sides_[s].house = houses[static_cast<std::size_t>(s)];
+    for (MisEvent& e : events_) {
+        if (e.type != 0 && e.type != 1 && e.type != 18) continue;
+        const int side = e.side & 7;
+        for (int n = 0; n < e.amount && n < 25; ++n)
+            e.data[static_cast<std::size_t>(n)] = static_cast<std::uint8_t>(yourHouseUnit(side, e.data[static_cast<std::size_t>(n)]));
+    }
+    // The Building Exists / Unit Exists conditions of a changed side: the two traded houses trade their versions
+    // too (owner 2026-12-11). O6V1 as the Harkonnen: "the player has an Ordos starport" -> the Harkonnen starport the
+    // map now gives it (it failed at once); A5V1 as the Harkonnen: "the player has captured a Harkonnen barracks" ->
+    // an Atreides one (the enemy's new house), not the player's own. A type of any other house stays.
+    if (rules_.templates) {
+        const auto& T = *rules_.templates;
+        const int mine = mySide_ & 7, own = ownBefore, chosen = sides_[mine].house;
+        auto trade = [&](std::uint8_t owners, int type, auto versionFor) {
+            const bool o = (owners >> own) & 1, c = (owners >> chosen) & 1;
+            return o && !c ? versionFor(type, chosen) : c && !o ? versionFor(type, own) : type;
+        };
+        for (MisCondition& c : conditions_) {
+            if (!((houseSwapped_ >> (c.side & 7)) & 1)) continue;
+            if (c.type == 0 && c.arg1 < std::min<int>(T.bin.buildingCount, formats::kMaxBuildingTypes))
+                c.arg1 = static_cast<decltype(c.arg1)>(trade(T.bin.buildings[c.arg1].ownerHouse, c.arg1,
+                                                             [&](int t, int h) { return yourHouseBuildingType(T, t, h); }));
+            else if (c.type == 1 && c.arg2 < std::min<int>(T.bin.unitCount, formats::kMaxUnitTypes))
+                c.arg2 = static_cast<decltype(c.arg2)>(trade(T.bin.units[c.arg2].ownerHouse, c.arg2,
+                                                             [&](int t, int h) { return yourHouseUnitType(T, t, h); }));
+        }
+    }
+}
+
+int World::yourHouseUnit(int side, int type) const {
+    if (!((houseSwapped_ >> (side & 7)) & 1) || !rules_.templates) return type;
+    return yourHouseUnitType(*rules_.templates, type, sides_[side & 7].house);
+}
+
+int World::yourHouseBuilding(int side, int type) const {
+    if (!((houseSwapped_ >> (side & 7)) & 1) || !rules_.templates) return type;
+    return yourHouseBuildingType(*rules_.templates, type, sides_[side & 7].house);
 }
 
 bool World::playAsHostile(int other) const {

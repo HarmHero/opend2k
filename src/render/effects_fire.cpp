@@ -122,7 +122,8 @@ bool Effects::feedBurn(const game::World& w, float x, float y, bool flame) {
 }
 
 void Effects::burnPlace(const game::World& w, const BurnSite& s, int i, float& gx, float& gy, float& z) const {
-    // 3D with a model that names its fire points: those.
+    // 3D with a model that names its fire points: those; Enhanced 2D: the pack's models.ini 2d.anchor.fx_fire_* of
+    // that building (PackAnchors; the gate lion's wounds, docs/3d-models.md "Emperor barracks").
     if (anchors_ && anchors_->buildingAnchors(w, s.side, s.index, "fx_fire", anchorTmp_) && !anchorTmp_.empty()) {
         const EffectAnchor& a = anchorTmp_[std::size_t(i) % anchorTmp_.size()];
         gx = a.x;

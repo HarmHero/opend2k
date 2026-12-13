@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,8 @@ struct DesyncReport {
     std::vector<std::uint8_t> start;   // encodeStart
     int localPlayer = 0;
     std::uint64_t localHash = 0;
+    int peerPlayer = -1;
+    std::optional<std::uint64_t> peerHash;  // present when we compared the hashes ourselves
 };
 
 class NetSession {
@@ -109,8 +112,25 @@ public:
     void leave(std::uint64_t nowMs);
     bool leaveDone(std::uint64_t nowMs) const;
     void sendChat(const std::string& text);
-    // A map ping (Alt+click), shown to everybody (a chat line in the lockstep's chat stream).
-    void sendPing(int px, int py);
+    // A map ping (Alt+click, the ping key): an AWARE event for the allies (sendAwarePing at the last poll / flush time).
+    bool sendPing(int px, int py);  // false: within a second of the last one
+
+    // Co-op awareness (docs/multiplayer.md section 17; presentation only): MsgType::Aware datagrams OUTSIDE the lockstep
+    // order stream - never part of a batch, never acknowledged, never read by the simulation or the sync hash. Sent only
+    // to the allied players (alliedPlayer): this player's building placement (type + tile, on change, at most 10 per
+    // second), its camera rectangle (at most 4 per second) and its pings (each sent again for about a second; at most
+    // one per second); a refresh every second keeps them alive. A ping that arrives is a NetEvent::Ping.
+    struct PartnerView {
+        bool known = false;
+        std::uint64_t heardMs = 0;  // local clock of the last datagram
+        int placeType = -1, placeX = 0, placeY = 0;  // building type in placement mode (-1: none) and the tile
+        int camX = 0, camY = 0, camW = 0, camH = 0;  // world pixels (camW 0: unknown)
+    };
+    void setAwareness(int placeType, int placeX, int placeY, int camX, int camY, int camW, int camH);
+    bool sendAwarePing(int px, int py, std::uint64_t nowMs);  // false: within a second of the last one
+    const PartnerView& partnerView(int player) const;
+    bool alliedPlayer(int player) const;  // a human sharing this player's side, its lobby team, or a co-op mission
+    std::uint64_t awareSent() const { return awareSent_; }
     // Phase C: pause (stamped into this player's next batch; refused when the pauses are used up),
     // resume (any player; not stamped: resuming only lets the ticks run on, the same ticks everywhere),
     // surrender of this player's side, and the host's "drop" of a player it waits for.
@@ -175,6 +195,9 @@ public:
     std::uint32_t lastSyncTick() const { return lastSyncTick_; }
     std::uint64_t hashAt(std::uint32_t tick) const;  // a local sync hash still kept, else 0
     bool leftGame(int player) const { return leftAt_[static_cast<std::size_t>(player)] != kNever; }
+    // A joiner: the host told this machine it closed the room (REJECT from the host's link: it left for the menu
+    // instead of the lobby), so "Back to lobby" has nowhere to go.
+    bool hostClosed() const { return hostClosed_; }
     std::uint32_t executedTick() const { return executedTick_; }
     std::uint32_t received(int player) const { return have_[static_cast<std::size_t>(player)]; }
     // Every link has acknowledged our batches up to `tick` (headless: safe to stop).
@@ -189,6 +212,7 @@ private:
         std::map<std::uint32_t, std::uint64_t> hashes;  // its sync hashes not yet compared
         std::uint32_t comparedUpTo = 0;
         std::uint64_t lastHeard = 0, lastSent = 0;
+        bool dirty = false;
         bool heard = false;
         // Round trip: its last time stamp (echoed back), when it came; the smoothed round trip and its
         // variation (ms, -1 unknown); its tick when last heard (pacing); its own worst round trip / jitter.
@@ -201,10 +225,10 @@ private:
     };
     void handleTick(LinkState& l, std::span<const std::uint8_t> d, std::uint64_t now);
     void markLeft(int player, std::uint32_t tick, NetEvent::Kind why, const std::string& reason);
-    void enterDesync(std::uint32_t tick, const std::string& detail);
+    void enterDesync(std::uint32_t tick, const std::string& detail, int peerPlayer, std::optional<std::uint64_t> peerHash = {});
     void end(const std::string& reason);
     void compare(LinkState& l, std::uint32_t tick, std::uint64_t theirs);
-    std::vector<std::uint8_t> buildPacket(const LinkState& l, std::uint64_t now) const;
+    std::vector<std::uint8_t> buildPacket(const LinkState& l, std::uint64_t now, bool periodic) const;
     bool humanActive(int p) const;
     bool activeAt(int p, std::uint32_t tick) const;  // a human still playing in that tick
     bool canPause(int p) const;
@@ -219,6 +243,7 @@ private:
     NetConfig cfg_;
     State state_ = State::Running;
     std::string endReason_;
+    bool hostClosed_ = false;
     game::OrderStamper stamper_;
     std::vector<game::StampedOrder> pending_;  // stamped for the next batch this peer closes
     std::vector<game::World::Order> sabotage_;
@@ -271,6 +296,23 @@ private:
     mutable bool waiting_ = false;
     mutable double paceSmooth_ = 1.0;  // paceFactor() eased over calls
     std::uint64_t leaveAt_ = 0;
+    // Co-op awareness (presentation only).
+    void sendAware(std::uint64_t now);
+    void handleAware(LinkState& l, std::span<const std::uint8_t> d, std::uint64_t now);
+    int placeType_ = -1, placeX_ = 0, placeY_ = 0, camX_ = 0, camY_ = 0, camW_ = 0, camH_ = 0;
+    bool awareDirty_ = false, camDirty_ = false;
+    std::uint16_t awareSeq_ = 0, nextPingId_ = 1;
+    std::uint64_t lastAwareSend_ = 0, lastCamSend_ = 0, lastPingMs_ = 0, lastNow_ = 0, awareSent_ = 0;
+    bool pinged_ = false;
+    struct MyPing {
+        std::uint16_t id;
+        int x, y;
+        std::uint64_t at;
+    };
+    std::vector<MyPing> myPings_;
+    std::vector<PartnerView> views_;            // per player
+    std::vector<int> viewSeq_, viewPingId_;     // per player: the last datagram / ping id seen (-1: none)
+    std::vector<std::uint64_t> viewPingMs_;     // per player: when its last ping was shown (spam guard)
 };
 
 // Writes the report as files into `dir` (created): desync-<tick>-p<player>/{world.bin, orders.bin,

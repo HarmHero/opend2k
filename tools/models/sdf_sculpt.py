@@ -459,6 +459,36 @@ def surface_nets(F):
     return verts, quads
 
 
+def parts(n_verts, quads):
+    """The connected parts of a surface: -> the label of every vertex (the smallest vertex number of its part)."""
+    e = np.concatenate([quads[:, [0, 1]], quads[:, [1, 2]], quads[:, [2, 3]]])
+    lab = np.arange(n_verts)
+    while True:
+        m = np.minimum(lab[e[:, 0]], lab[e[:, 1]])
+        new = lab.copy()
+        np.minimum.at(new, e[:, 0], m)
+        np.minimum.at(new, e[:, 1], m)
+        while True:                                        # (pointer jumping: a label is a vertex, whose label may be smaller)
+            nn = new[new]
+            if np.array_equal(nn, new):
+                break
+            new = nn
+        if np.array_equal(new, lab):
+            return lab
+        lab = new
+
+
+def outer_shell(verts, quads, keep=0.03):
+    """The quads of the surface's large parts: the greatest one and every other with more than `keep` of its quads.
+    (Where one solid lies on another the field has small closed pockets of air; their walls are parts of their own,
+    never seen - thousands of crumbs for a thinned mesh and an atlas to carry.) -> (quads, how many parts went)."""
+    lab = parts(len(verts), quads)
+    ql = lab[quads[:, 0]]
+    ids, cnt = np.unique(ql, return_counts=True)
+    big = ids[cnt > keep * cnt.max()]
+    return quads[np.isin(ql, big)], int(len(ids) - len(big))
+
+
 def mesh_object(name, verts, quads, material, target=None, smooth=1, keep=None):
     """The Blender object of a surface (px), its material from the generators' palette (combat_tank_v3.mat).
     smooth = rounds of light smoothing (takes the voxels' ripple off), target = the triangle budget it is thinned to

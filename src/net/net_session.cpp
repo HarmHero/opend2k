@@ -2,12 +2,14 @@
 
 #include "net/net_session.hpp"
 
+#include "common/utf8.hpp"
 #include "game/savegame.hpp"
 #include "net/protocol.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <tuple>
@@ -25,7 +27,13 @@ constexpr std::size_t kMaxBatchesPerPlayer = 64;
 constexpr std::uint64_t kResendMs = 40;     // resend / keep-alive without new data
 constexpr std::uint64_t kLeaveLingerMs = 2000;
 constexpr std::size_t kSnapshots = 3;
+// A peer's batch or sync hash this many ticks past what we have is dropped: no input delay reaches it, and it
+// keeps a hostile peer from growing the per-tick maps without bound.
+constexpr std::uint32_t kMaxTicksAhead = 4096;
 constexpr double kDelayMarginMs = 25;      // the adaptive delay: a frame of slack on each side
+double linkBudget(double rtt, double jitter) {
+    return rtt * 0.5 + 2 * jitter;
+}
 }  // namespace
 
 NetSession::NetSession(Transport& t, NetConfig cfg, std::uint64_t nowMs)
@@ -80,6 +88,7 @@ bool NetSession::activeAt(int p, std::uint32_t tick) const {
 // --- receiving -----------------------------------------------------------------------------
 
 void NetSession::poll(std::uint64_t now) {
+    lastNow_ = now;
     int peer = -1;
     std::vector<std::uint8_t> d;
     while (t_.receive(peer, d)) {
@@ -102,6 +111,7 @@ void NetSession::poll(std::uint64_t now) {
                 if (cfg_.host && !l->link.startMsg.empty()) t_.send(peer, l->link.startMsg);
                 break;
             case MsgType::Tick: handleTick(*l, d, now); break;
+            case MsgType::Aware: handleAware(*l, d, now); break;  // (presentation only: never the order stream)
             case MsgType::Abort:
                 if (cfg_.host) {
                     const auto [p, why] = decodeAbort(d);
@@ -110,6 +120,9 @@ void NetSession::poll(std::uint64_t now) {
                     l->heard = true;
                     markLeft(l->link.player, cfg_.start.startTick + delay_, NetEvent::Kind::PlayerLeft, why);
                 }
+                break;
+            case MsgType::Reject:  // the host left for the menu after the match (NetGame): its room is gone
+                if (!cfg_.host && l->link.player == 0) hostClosed_ = true;
                 break;
             default: break;  // WELCOME / START duplicates after the start
             }
@@ -260,13 +273,22 @@ void NetSession::handleTick(LinkState& l, std::span<const std::uint8_t> d, std::
     for (Got& g : got) {
         const auto sp = static_cast<std::size_t>(g.player);
         if (g.player == cfg_.localPlayer || g.tick <= have_[sp]) continue;  // ours / known
+        if (g.tick - have_[sp] > kMaxTicksAhead) continue;  // far beyond any input delay: not kept (bounded memory)
         batches_[sp].emplace(g.tick, std::move(g.batch));
         bool advanced = false;
         while (batches_[sp].count(have_[sp] + 1)) {
             ++have_[sp];
             advanced = true;
         }
-        if (advanced) newData_ = true;  // (passed on to the others)
+        if (advanced) {
+            // Wake only links that are behind on this third-party batch.
+            const std::uint32_t grace = std::max<std::uint32_t>(2u, delay_ / 2u);
+            for (LinkState& other : links_) {
+                if (other.link.player == l.link.player || other.link.player == g.player) continue;
+                if (other.ack[sp] < executedTick_ || have_[sp] > other.ack[sp] + grace || leftAt_[sp] != kNever)
+                    other.dirty = true;
+            }
+        }  // (passed on to the others)
     }
     for (auto& [p, idx, text] : lines) {
         const auto sp = static_cast<std::size_t>(p);
@@ -305,14 +327,15 @@ void NetSession::handleTick(LinkState& l, std::span<const std::uint8_t> d, std::
     // Sync hashes.
     for (const auto& [t, h] : hashes) compare(l, t, h);
     if (theirDesync != 0 && desyncTick_ == 0)
-        enterDesync(theirDesync, playerName(l.link.player) + " reports a desync at tick " + std::to_string(theirDesync));
+        enterDesync(theirDesync, playerName(l.link.player) + " reports a desync at tick " + std::to_string(theirDesync), l.link.player);
 }
 
 void NetSession::compare(LinkState& l, std::uint32_t tick, std::uint64_t theirs) {
     if (tick <= cfg_.start.startTick) return;
     const auto mine = localHashes_.find(tick);
     if (mine == localHashes_.end()) {
-        if (tick > lastSyncTick_) l.hashes[tick] = theirs;  // not there yet: compare when we are
+        // Not there yet: compare when we are (only near the present, so the map stays small).
+        if (tick > lastSyncTick_ && tick - lastSyncTick_ <= kMaxTicksAhead) l.hashes[tick] = theirs;
         return;
     }
     if (tick <= l.comparedUpTo) return;  // (every packet repeats the last few hashes)
@@ -326,7 +349,7 @@ void NetSession::compare(LinkState& l, std::uint32_t tick, std::uint64_t theirs)
     std::snprintf(buf, sizeof buf, "tick %u: %s has %016llx, %s has %016llx", tick, playerName(cfg_.localPlayer).c_str(),
                   static_cast<unsigned long long>(mine->second), playerName(l.link.player).c_str(),
                   static_cast<unsigned long long>(theirs));
-    enterDesync(tick, buf);
+    enterDesync(tick, buf, l.link.player, theirs);
 }
 
 void NetSession::markLeft(int player, std::uint32_t tick, NetEvent::Kind why, const std::string& reason) {
@@ -338,7 +361,7 @@ void NetSession::markLeft(int player, std::uint32_t tick, NetEvent::Kind why, co
     // A pending pause request may now have every vote it needs: checked in the next step (deterministic).
 }
 
-void NetSession::enterDesync(std::uint32_t tick, const std::string& detail) {
+void NetSession::enterDesync(std::uint32_t tick, const std::string& detail, int peerPlayer, std::optional<std::uint64_t> peerHash) {
     if (desyncTick_ != 0 || state_ == State::Ended) return;
     desyncTick_ = tick;
     state_ = State::Desync;
@@ -348,6 +371,8 @@ void NetSession::enterDesync(std::uint32_t tick, const std::string& detail) {
     report_.start = game::encodeStart(cfg_.start);
     report_.orders = game::encodeOrders(executed_);
     report_.localHash = hashAt(tick);
+    report_.peerPlayer = peerPlayer;
+    report_.peerHash = peerHash;
     report_.world.clear();
     for (const auto& [t, bytes] : snapshots_)
         if (t <= tick) {
@@ -572,7 +597,7 @@ bool NetSession::peersHave(std::uint32_t tick) const {
 
 // --- sending -------------------------------------------------------------------------------
 
-std::vector<std::uint8_t> NetSession::buildPacket(const LinkState& l, std::uint64_t now) const {
+std::vector<std::uint8_t> NetSession::buildPacket(const LinkState& l, std::uint64_t now, bool periodic) const {
     const int n = players();
     SaveWriter w;
     w.u32(kNetMagic);
@@ -588,8 +613,10 @@ std::vector<std::uint8_t> NetSession::buildPacket(const LinkState& l, std::uint6
         double rtt = -1, jit = 0;
         for (const LinkState& x : links_)
             if (leftAt_[static_cast<std::size_t>(x.link.player)] == kNever && x.srtt >= 0) {
-                rtt = std::max(rtt, x.srtt);
-                jit = std::max(jit, x.rttVar);
+                if (rtt < 0 || linkBudget(x.srtt, x.rttVar) > linkBudget(rtt, jit)) {
+                    rtt = x.srtt;
+                    jit = x.rttVar;
+                }
             }
         w.u16(static_cast<std::uint16_t>(rtt < 0 ? 0xFFFF : std::min(rtt, 60000.0)));
         w.u16(static_cast<std::uint16_t>(std::min(jit, 60000.0)));
@@ -609,7 +636,8 @@ std::vector<std::uint8_t> NetSession::buildPacket(const LinkState& l, std::uint6
             w.u64(h);
         }
     }
-    // Every batch the neighbour lacks (of every player but its own), up to the budget.
+    // Periodic resends always bridge third-party batches to support ring topologies.
+    const std::uint32_t grace = std::max<std::uint32_t>(2u, delay_ / 2u);
     const std::size_t countAt = w.data().size();
     w.u16(0);
     int nb = 0;
@@ -617,6 +645,8 @@ std::vector<std::uint8_t> NetSession::buildPacket(const LinkState& l, std::uint6
     for (int p = 0; p < n && !full; ++p) {
         const auto sp = static_cast<std::size_t>(p);
         if (p == l.link.player) continue;
+        if (p != cfg_.localPlayer && !periodic && leftAt_[sp] == kNever &&
+            l.ack[sp] >= executedTick_ && have_[sp] <= l.ack[sp] + grace) continue;
         std::size_t sent = 0;
         for (auto it = batches_[sp].upper_bound(l.ack[sp]); it != batches_[sp].end() && it->first <= have_[sp]; ++it) {
             if (sent >= kMaxBatchesPerPlayer || it->second.orders.size() > 0xFFFF) break;
@@ -669,6 +699,8 @@ std::vector<std::uint8_t> NetSession::buildPacket(const LinkState& l, std::uint6
 
 void NetSession::flush(std::uint64_t now) {
     if (state_ == State::Ended) return;
+    lastNow_ = now;
+    sendAware(now);
     if (pauseClock_) {
         pausedAtMs_ = now;
         pauseClock_ = false;
@@ -696,13 +728,15 @@ void NetSession::flush(std::uint64_t now) {
     if (blocked && !waiting_) waitSince_ = now;
     waiting_ = blocked;
     for (LinkState& l : links_) {
+        const bool periodic = now - l.lastSent >= kResendMs;
         if (leftAt_[static_cast<std::size_t>(l.link.player)] != kNever && state_ != State::Leaving) {
             // A peer that left: tell it a few more times that we know (then silence).
             if (now - l.lastSent < 200) continue;
-        } else if (!newData_ && now - l.lastSent < kResendMs) {
+        } else if (!newData_ && !l.dirty && !periodic) {
             continue;
         }
-        const auto pkt = buildPacket(l, now);
+        l.dirty = false;
+        const auto pkt = buildPacket(l, now, periodic);
         t_.send(l.link.peer, pkt);
         l.lastSent = now;
     }
@@ -716,24 +750,22 @@ void NetSession::evaluateDelay(std::uint64_t now) {
     // Warm-up: the first seconds of a game (loading, the first slow frames) say little about the network.
     const std::uint32_t tps = std::max<std::uint32_t>(1, cfg_.ticksPerSecond);
     if (executedTick_ < cfg_.start.startTick + 3 * tps) return;
-    // The worst round trip and jitter anyone sees (ours and what the others report).
-    double rtt = -1, jit = 0;
+    // Keep each RTT paired with its own jitter. Older clients may report
+    // independently selected maxima, which still give a conservative bound.
+    double worstMs = -1;
+    auto consider = [&](double rtt, double jitter) {
+        if (rtt >= 0) worstMs = std::max(worstMs, linkBudget(rtt, jitter));
+    };
     for (const LinkState& l : links_) {
         if (leftAt_[static_cast<std::size_t>(l.link.player)] != kNever) continue;
-        if (l.srtt >= 0) {
-            rtt = std::max(rtt, l.srtt);
-            jit = std::max(jit, l.rttVar);
-        }
-        if (l.reportRtt >= 0) {
-            rtt = std::max(rtt, double(l.reportRtt));
-            jit = std::max(jit, double(l.reportJitter));
-        }
+        consider(l.srtt, l.rttVar);
+        consider(l.reportRtt, l.reportJitter);
     }
-    if (rtt < 0) return;
+    if (worstMs < 0) return;
     // An order closed now runs inputDelay + 1 ticks later; its batch must reach every peer before then: half
     // the round trip, twice the jitter and a frame on each side.
     const double msPerTick = 1000.0 / tps;
-    const double needMs = rtt * 0.5 + 2 * jit + kDelayMarginMs;
+    const double needMs = worstMs + kDelayMarginMs;
     const auto need = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::ceil(needMs / msPerTick)) + 1, game::kMinInputDelay,
                                                 game::kMaxInputDelay);
     std::uint32_t want = delay_;
@@ -832,11 +864,126 @@ bool NetSession::leaveDone(std::uint64_t now) const {
 void NetSession::sendChat(const std::string& text) {
     if (text.empty() || state_ == State::Ended) return;
     const auto me = static_cast<std::size_t>(cfg_.localPlayer);
-    chat_[me].push_back(text.substr(0, 120));
+    chat_[me].push_back(opend2k::clipUtf8(text, 120));
     newData_ = true;
 }
 
-void NetSession::sendPing(int px, int py) { sendChat("\x01PING " + std::to_string(px) + " " + std::to_string(py)); }
+bool NetSession::sendPing(int px, int py) { return sendAwarePing(px, py, lastNow_); }
+
+// --- co-op awareness (presentation only) ---------------------------------------------------
+
+bool NetSession::alliedPlayer(int p) const {
+    if (p < 0 || p >= players() || p == cfg_.localPlayer || !cfg_.start.players[static_cast<std::size_t>(p)].human) return false;
+    if (cfg_.start.campaign()) return true;  // a co-op mission: every human fights on the same team
+    if (cfg_.start.sideOf(p) == cfg_.start.sideOf(cfg_.localPlayer)) return true;  // shared command
+    // Lobby teams: the team of the first player of each side (the side's team, game::skirmishSetupOf).
+    auto teamOf = [&](int q) {
+        const int side = cfg_.start.sideOf(q);
+        for (int k = 0; k < players(); ++k)
+            if (cfg_.start.players[static_cast<std::size_t>(k)].human && cfg_.start.sideOf(k) == side)
+                return cfg_.start.players[static_cast<std::size_t>(k)].team;
+        return 0;
+    };
+    const int a = teamOf(p), b = teamOf(cfg_.localPlayer);
+    return a != 0 && a == b;
+}
+
+void NetSession::setAwareness(int placeType, int placeX, int placeY, int camX, int camY, int camW, int camH) {
+    if (placeType != placeType_ || (placeType >= 0 && (placeX != placeX_ || placeY != placeY_))) awareDirty_ = true;
+    placeType_ = placeType;
+    placeX_ = placeX;
+    placeY_ = placeY;
+    // The camera only counts as changed by more than a few pixels (a smooth camera settles slowly).
+    if (std::abs(camX - camX_) > 8 || std::abs(camY - camY_) > 8 || std::abs(camW - camW_) > 8 || std::abs(camH - camH_) > 8) {
+        camX_ = camX;
+        camY_ = camY;
+        camW_ = camW;
+        camH_ = camH;
+        camDirty_ = true;
+    }
+}
+
+bool NetSession::sendAwarePing(int px, int py, std::uint64_t now) {
+    if (pinged_ && now - lastPingMs_ < 1000) return false;  // at most one ping per second
+    pinged_ = true;
+    lastPingMs_ = now;
+    myPings_.push_back({nextPingId_++, px, py, now});
+    if (nextPingId_ == 0) nextPingId_ = 1;
+    awareDirty_ = true;
+    return true;
+}
+
+const NetSession::PartnerView& NetSession::partnerView(int player) const {
+    static const PartnerView none;
+    return player >= 0 && static_cast<std::size_t>(player) < views_.size() ? views_[static_cast<std::size_t>(player)] : none;
+}
+
+void NetSession::sendAware(std::uint64_t now) {
+    std::erase_if(myPings_, [&](const MyPing& p) { return now > p.at + 1000; });
+    const bool alive = placeType_ >= 0 || camW_ > 0 || !myPings_.empty();
+    const bool due = (awareDirty_ && now - lastAwareSend_ >= 100) || (camDirty_ && now - lastCamSend_ >= 250) ||
+                     (alive && now - lastAwareSend_ >= 1000) || (!myPings_.empty() && now - lastAwareSend_ >= 250);
+    if (!due) return;
+    AwareMsg m;
+    m.player = static_cast<std::uint8_t>(cfg_.localPlayer);
+    m.seq = ++awareSeq_;
+    auto i16 = [](int v) { return static_cast<std::int16_t>(std::clamp(v, -32768, 32767)); };
+    m.placeType = i16(placeType_);
+    m.placeX = i16(placeX_);
+    m.placeY = i16(placeY_);
+    m.camX = i16(camX_);
+    m.camY = i16(camY_);
+    m.camW = i16(camW_);
+    m.camH = i16(camH_);
+    for (std::size_t k = myPings_.size() > kMaxAwarePings ? myPings_.size() - kMaxAwarePings : 0; k < myPings_.size(); ++k)
+        m.pings.push_back({myPings_[k].id, i16(myPings_[k].x), i16(myPings_[k].y)});
+    const auto pkt = encodeAware(m);
+    for (const LinkState& l : links_) {
+        const int p = l.link.player;
+        if (leftAt_[static_cast<std::size_t>(p)] != kNever || !alliedPlayer(p)) continue;
+        t_.send(l.link.peer, pkt);
+        ++awareSent_;
+    }
+    awareDirty_ = false;
+    camDirty_ = false;
+    lastAwareSend_ = now;
+    lastCamSend_ = now;
+}
+
+void NetSession::handleAware(LinkState& l, std::span<const std::uint8_t> d, std::uint64_t now) {
+    const AwareMsg m = decodeAware(d);
+    const int p = l.link.player;  // (the link says who it is, not the datagram)
+    if (!alliedPlayer(p)) return;
+    const auto sp = static_cast<std::size_t>(p);
+    if (views_.size() < static_cast<std::size_t>(players())) {
+        views_.resize(static_cast<std::size_t>(players()));
+        viewSeq_.resize(views_.size(), -1);
+        viewPingId_.resize(views_.size(), -1);
+        viewPingMs_.resize(views_.size(), 0);
+    }
+    if (viewSeq_[sp] >= 0 && static_cast<std::int16_t>(m.seq - static_cast<std::uint16_t>(viewSeq_[sp])) <= 0) return;  // late
+    viewSeq_[sp] = m.seq;
+    PartnerView& v = views_[sp];
+    v.known = true;
+    v.heardMs = now;
+    v.placeType = m.placeType;
+    v.placeX = m.placeX;
+    v.placeY = m.placeY;
+    v.camX = m.camX;
+    v.camY = m.camY;
+    v.camW = m.camW;
+    v.camH = m.camH;
+    for (const AwarePing& pg : m.pings) {
+        if (viewPingId_[sp] >= 0 && static_cast<std::int16_t>(pg.id - static_cast<std::uint16_t>(viewPingId_[sp])) <= 0) continue;
+        viewPingId_[sp] = pg.id;
+        if (viewPingMs_[sp] != 0 && now - viewPingMs_[sp] < 800) continue;  // (a sender over the rate limit)
+        viewPingMs_[sp] = now;
+        NetEvent e{NetEvent::Kind::Ping, p, {}};
+        e.x = pg.x;
+        e.y = pg.y;
+        events_.push_back(e);
+    }
+}
 
 int NetSession::pausesLeft(int player) const {
     if (player < 0 || player >= players()) return 0;

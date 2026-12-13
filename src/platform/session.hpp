@@ -11,8 +11,10 @@
 #include "platform/game_data.hpp"
 #include "platform/resolution3d.hpp"
 #include "platform/saves.hpp"
+#include "platform/key_bindings_page.hpp"
 #include "platform/keybindings.hpp"
 #include "platform/settings.hpp"
+#include "platform/touch_logic.hpp"
 #include "render/control_groups.hpp"
 #include "render/cursor.hpp"
 #include "render/lighting.hpp"
@@ -57,12 +59,16 @@ class Effects;
 class Bloom;
 class Hdr;
 struct ClassicAction;
+struct SidebarAction;
+struct BuildRingItem;
+enum class BuildRingPage;
 }  // namespace d2k::render
 
 namespace d2k::render3d {
 class Renderer3D;
 class ModelRenderer;
 class TerrainBaker;
+class InfantryAtlas;
 }
 
 namespace d2k::platform {
@@ -93,6 +99,7 @@ struct SessionConfig {
     bool selectAll = false; // select all own units
     bool asyncModels = false;  // Graphics previews: 3D models load on a worker thread (Session::setAsyncModels)
     bool reveal = false;    // no shroud (debug / screenshots)
+    int gameEnd = 0;        // --game-end won|lost (one-frame runs): myEndState() reports it (banner screenshots)
     int killX = -1, killY = -1;  // --kill-building: destroyed before the --ticks run (debug)
     int cursorMode = 0;     // initial click mode (debug: cursor screenshots of repair/sell/target)
     // Screenshot runs (--cursor-at): the mouse rests here (window output pixels), so hover
@@ -128,6 +135,8 @@ class Session {
 public:
     // Play Music event (community extended events): track to switch to, consumed by the app.
     std::string takeMusicRequest() { std::string m; m.swap(musicRequest_); return m; }
+    // "Next music track" (key / pause menu button; not original): true once per request, consumed by the app.
+    bool takeNextTrack() { return std::exchange(nextTrack_, false); }
     // `audio`/`sounds` may be null (muted or headless).
     Session(SDL_Renderer* r, std::unique_ptr<GameData> data, Settings& settings, Audio* audio, SoundBank* sounds,
             const SessionConfig& cfg);
@@ -188,7 +197,8 @@ public:
     // PlayMentatSound 0x46f900 from the UI (e.g. "GAMESAVED"): H_/O_/S_ + name by the
     // player's house through the speech queue (E_ for the Emperor: OpenD2K's own announcer).
     void mentatSpeech(const char* name, bool queue);
-    const char* mentatPrefix() const;  // S_ / H_ / O_ / E_ by the player's house, nullptr = silent
+    const char* mentatPrefix() const;
+    int mentatSample(const char* name) const;  // the advisor line's sample id (Emperor: E_, else H_ fallback)  // S_ / H_ / O_ / E_ by the player's house, nullptr = silent
     // FUN_004762f0: a UI sample by name on any channel (in-game menus: "BUTTON").
     void uiSound(const char* name);
     void runTicks(int n);  // simulate n model ticks now (command line: --load N --ticks M)
@@ -235,8 +245,16 @@ public:
     // Double tap / double-click on an own unit: every own unit of that type on screen (wholeMap: every one on the
     // map, added to the selection); false if no own unit.
     bool selectVisibleUnitsOfTypeAt(float x, float y, bool wholeMap = false);
-    enum class TouchCommand { Stop, Deploy, Guard, Menu, Deselect, TacticalPause };
+    // AttackMove / Rally toggle the armed mode (the next tap on the battlefield is the order; not original, ModDB
+    // foxtrot2novmbr 2026-12-08); ClearRally drops the selected factory's rally point.
+    enum class TouchCommand { Stop, Deploy, Guard, Menu, Deselect, TacticalPause, AttackMove, Rally, ClearRally };
     void touchCommand(TouchCommand c);
+    // The context buttons for the selection (platform/touch_logic.hpp): Attack-move, Rally point, Clear rally.
+    CommandButtons commandButtons() const;
+    // The factory rally point armed by the touch bar's Rally button / the gamepad ring: the next left click on the
+    // battlefield sets it (on the factory itself: clears it), like Alt+left click with the Original mouse scheme.
+    bool rallyArmed() const { return rallyArmed_; }
+    bool armRally();                      // false when no rally factory is selected (or rally points are off)
     void touchGroup(int grp, bool assign) { controlGroup(grp, assign); }
     bool touchGroupUsed(int grp) const;   // any own unit in control group grp
     bool infantrySprites3d() const;      // Settings::infantry3d = Sprites with the art pack's models (3D)
@@ -245,6 +263,59 @@ public:
     // position, so picking follows the drawn size; the units must be at their drawn positions.
     void snapToDrawnInfantry(float& wx, float& wy) const;
     int groupNumbersMode() const;        // Settings::groupNumbers as drawn (0 off in Graphics: Original)
+
+    // Gamepad (platform/gamepad.hpp, docs/gamepad.md). The layer sends synthetic mouse events (output pixels) through
+    // handleEvent plus these calls. While gamepad input is on, the left click follows the Original scheme (select /
+    // smart order, as the touch scheme) whatever Settings::controls says - only for the clicks (the keys keep the mouse
+    // scheme's table) - and the real pointer's fullscreen edge scrolling is off.
+    void setGamepadInput(bool on) { gamepadInput_ = on; }
+    bool gamepadInput() const { return gamepadInput_; }
+    // The sidebar while a gamepad is the active device: 0 = as for the mouse, 1 = translucent (the PS1's map focus;
+    // Enhanced panel and the classic sidebar alike), 2 = solid (panel focus). Presentation only.
+    void setGamepadSidebar(int mode) { padSidebar_ = mode; }
+    // TV mode (Settings::tvMode, docs/gamepad.md): the Enhanced panel and its text one step (1.25x) larger.
+    void setTvMode(bool on) { tvMode_ = on; }
+    void gamepadCancel();            // B: placement / attack-move / click mode first, else deselect
+    void gamepadCycleCursorMode();   // X: normal -> repair -> sell -> normal (PS1 Square)
+    void gamepadKeyAction(KeyAction a);  // a KeyAction bound to a button (as its key; AttackMove arms it)
+    bool gamepadArmAttackMove();     // the ring's Attack-move: as the A key (needs a selection)
+    bool attackMoveArmed() const { return attackMoveArmed_; }
+    void gamepadForceMove(float x, float y);  // the ring's Force move: the selected units move to that point
+    bool gamepadRepeatBuild();       // R3 / the ring: +1 of the last picked unit (or building) type
+    void gamepadScroll(float vx, float vy, double dt);  // right stick: -1..1 of the scroll speed for dt seconds
+    // The radar highlighted in the gamepad's panel: the left stick moves the view at the map's scale (full tilt crosses
+    // the whole map in about 2 s; at least 3x the normal scroll speed) - owner 2026-12-06: normal speed was too slow.
+    void gamepadRadarScroll(float vx, float vy, double dt);
+    void gamepadZoom(float factor);  // triggers: around the battlefield's centre (Enhanced / 3D)
+    bool gamepadOverObject(float x, float y);  // a unit or building drawn under the point (the cursor slows)
+    void gamepadCentreSelection() { centreOnSelection(); }
+    bool anyOwnUnitSelected() const { return anyUnitSelected(); }
+    // Panel mode: the sidebar's items in output pixels (icons, buttons, tabs, the radar) as laid out last frame.
+    struct PadItem {
+        enum Kind { Icon, Button, Tab, Radar, Strip } kind = Icon;
+        SDL_FRect r{};
+        int strip = 0;  // Original: 0 the building strip, 1 the unit strip
+    };
+    std::vector<PadItem> gamepadPanelItems();
+    int gamepadPanelTab() const;     // Enhanced: the open tab (0..3); Original: -1
+    void gamepadSwitchTab(int dir);  // Enhanced: the next (1) / previous (-1) tab with something in it
+    void gamepadScrollPanel(float x, float y, int dir);  // the list under (x, y) one row up (dir < 0) / down
+    bool gamepadPlacing() const { return touchPlacing() || cursorMode_ != 0; }
+    float gamepadUiScale() const;    // output pixels per UI point for the gamepad's overlays
+    bool gamepadClassic() const { return classicUi(); }
+    // The build ring (gamepad RB held; docs/gamepad.md "Build ring"): the sidebar's lists by page (render::Sidebar::
+    // ringItems), a click on one of them / the starport's PURCHASE through the same dispatch as the panel's mouse click
+    // (`mod` = the keyboard modifiers that click would carry: Ctrl = one fewer in the Extended queue), and one slot's
+    // icon drawn like the panel's (Graphics: Original: the original strip's icon at the classic scale).
+    std::vector<render::BuildRingItem> gamepadRingItems(render::BuildRingPage p);
+    void gamepadRingClick(const render::BuildRingItem& it, int button, SDL_Keymod mod);
+    bool gamepadRingPurchase();
+    // RB released over a ready building: its placement starts (the panel's left click on it); false otherwise.
+    bool gamepadRingBeginPlacement(const render::BuildRingItem& it);
+    SDL_FPoint gamepadRingIconSize() const;  // output pixels
+    void gamepadDrawRingIcon(const SDL_FRect& rc, const render::BuildRingItem& it, bool hot);
+    std::string gamepadRingName(const render::BuildRingItem& it) const;  // UTF-8
+    int gamepadCredits() const;
 
     // Phone layout (Settings::touchLayout; render/phone_hud.hpp, docs/ios.md "Phone layout"):
     // decided per frame in layout() (Enhanced / 3D only).
@@ -274,12 +345,25 @@ public:
     bool classicPeek() const;
 
 private:
-    bool originalControls() const { return touchInput_ || settings_.controls == Settings::Controls::Original; }
+    // "Drag scrolling: Push" (Settings::dragScroll; C&C style): the right-button drag scrolls toward the pointer's offset.
+    // "Health bars: Selected + hover" (Settings::HealthBars::Hover): the unit or building under the pointer on the
+    // battlefield (picked as a click picks it; not under the shroud, no cloaked enemy); -1 / -1 = none.
+    void hoveredObject(int& unitSide, int& unit, int& buildingSide, int& building) const;
+    bool pushDragScroll() const { return settings_.dragScroll == Settings::DragScroll::Push; }
+    // "Drag scrolling: Off": a right-button drag never moves the map and stays a click (deselect / order).
+    bool noDragScroll() const { return settings_.dragScroll == Settings::DragScroll::Off; }
+    bool originalControls() const { return touchInput_ || gamepadInput_ || settings_.controls == Settings::Controls::Original; }
     // Window point -> the battlefield coordinates handleEvent uses (Original: game pixels
     // below the options bar); false when (x, y) is not on the battlefield.
     bool toBattlefield(float& x, float& y) const;
     void zoomAround(float factor, float mx, float my);  // wheel / pinch zoom around a view point
     bool touchInput_ = false;
+    bool gamepadInput_ = false;
+    int padSidebar_ = 0;  // setGamepadSidebar
+    bool tvMode_ = false;
+    SDL_Texture* padSideTex_ = nullptr;  // Original: the map under the sidebar column (translucent sidebar)
+    int lastBuildType_ = -1;
+    bool lastBuildBuilding_ = false;
     // Phone layout state (render/phone_hud.hpp).
     bool phoneWanted(int ptW, int ptH) const;
     void layoutPhone(int ptW, int ptH);
@@ -294,6 +378,7 @@ private:
     SDL_FRect safe_{};
     Uint64 hudActiveNs_ = 0;
     bool hudIdleForced_ = false, hudAwakeForced_ = false;  // screenshots: --sidebar-page idle / awake
+    bool placeForced_ = false;  // screenshots: --sidebar-page place (a footprint without a finished building)
     bool quickResort_ = false;    // re-sort the quick-build strip now (a pin changed)
     std::vector<int> quickPins_;
     std::unordered_map<int, int> quickCounts_;
@@ -344,6 +429,7 @@ private:
     // A unit icon click from either sidebar: the original pick / cancel orders, or with
     // Settings::productionQueue Extended the counted queue (re/notes/economy.md §10).
     void unitIconClick(int type, bool cancel);
+    void sidebarAction(const render::SidebarAction& act);  // the Enhanced panel's click result (mouse, build ring)
     void classicMapClick(float mx, float my);  // repair / sell / weapon-target cursor modes
     void drawPlacement(const game::World& world);
     void unitResponse(bool order);
@@ -358,11 +444,14 @@ private:
     void selectInRect(float x0, float y0, float x1, float y1, bool additive);
     // Original mouse scheme (HandleBattlefieldClick 0x4433a0, left button released).
     void originalLeftClick(float sx, float sy);
-    bool originalBoxSelect(float x0, float y0, float x1, float y1, bool additive);  // SelectAllUnitsInArea 0x4a5ae0
+    // skipEconomy: "Box select harvesters: No" (render/selection.hpp skipEconomyUnits; the touch / gamepad box only).
+    bool originalBoxSelect(float x0, float y0, float x1, float y1, bool additive, bool skipEconomy = false);  // SelectAllUnitsInArea 0x4a5ae0
     void deselectAll();
     bool anyUnitSelected() const;
     // The battlefield hotkeys (keybindings.hpp, the one key table): the key's action; false = not handled here.
     KeyContext keyContext() const;
+    // The in-game Key bindings page is waiting for a key / asking about a conflict: the battlefield keys stay quiet.
+    bool keyCaptureActive() const { return pauseOptions_ && pauseKeysOpen_ && pauseKeyEditor_.busy(); }
     bool doHotkey(KeyAction a);
     void centreOnSelection();  // Home: the selected units (else buildings), CenterViewportOnSelectedUnits 0x4a5c00
     void centreOnBase();       // H: the primary construction yard, CSide_46CF10_HKEY_BattleFieldPos 0x46cf10
@@ -487,6 +576,8 @@ private:
     std::string notice_;
     // Enhanced "Terrain: Designed" (render3d/terrain_bake.*): the baked terrain chunks.
     std::unique_ptr<render3d::TerrainBaker> baker_;
+    std::unique_ptr<render3d::InfantryAtlas> infantryAtlas_;
+    int infantryAtlasSamples_ = 0;  // 0 until we try the current pack and quality
     bool bakerFailed_ = false;
     // Time of day / Modern lighting (render/lighting.hpp; Enhanced / 3D only): this frame's light,
     // the lamps on units and buildings, bloom. prepareLighting sets them up for the frame (view =
@@ -502,6 +593,14 @@ private:
     bool tiltAbsolute_ = false;  // a scripted / explicit tilt: Tilt with zoom does not apply
     float tiltZoomDelta() const;
     float clampManualTilt(float t) const;
+    // Zoom-out limit (Settings::zoomLimit; render/zoom_limit.hpp): the 3D tilt cap, the shown 3D tilt at a zoom, the
+    // smallest zoom the limit allows (view px per world px; 0 = no limit), the player's zoom floor (the view's own
+    // minimum and the limit) and the per-frame clamp (keeps the view centre).
+    float maxShownTilt() const;
+    float shownTiltAt(float zoom) const;
+    float zoomLimitMin() const;
+    float minZoom() const;
+    void enforceZoomLimit();
     // Classic view: the original-graphics battlefield, built on first use and kept while the
     // session lives (instant afterwards): the original tile atlas, a 1x sprite cache (no art pack)
     // and a MapRenderer set up like Graphics: Original; drawn at 1 world pixel per texel into
@@ -538,6 +637,7 @@ private:
     // (wx, wy) - an enemy under the cursor is attacked as usual, anything else is an attack-move to
     // the cell. attackMoveHeld: the A key is down now (the keyboard state, so focus loss clears it).
     bool attackMoveArmed_ = false;
+    bool rallyArmed_ = false;  // (rallyArmed())
     bool attackMoveHeld() const;
     bool attackMoveActive() const;
     bool attackMoveClick(float wx, float wy);
@@ -553,6 +653,7 @@ private:
 public:
     std::uint32_t gameTicks() const { return world_ ? world_->gameTicks() : 0; }
     bool isNetGame() const { return net_ != nullptr; }
+    std::shared_ptr<NetGame> netConnection() const { return net_; }  // (App: kept after the match for "Back to lobby")
     bool isReplay() const { return replay_ != nullptr; }
 private:
     void stepSimulation(double dt);
@@ -602,6 +703,41 @@ private:
         Uint64 until = 0;  // SDL_GetTicks ms
     };
     std::vector<NetNotice> netNotices_;
+    // Co-op (session_coop.cpp; strategyfun and MrChaser, YouTube co-op stream; the owner): "Transfers to allies" - the
+    // receiving side (transferSide_; the first allowed one when it is not), the cycling Give key's pending gift, the
+    // notices (netNotices_, drawn by drawCoopNotices without a network game).
+    int transferSide_ = -1;
+    Uint64 giveDue_ = 0;
+    std::string sideOwnerName(int side) const;
+    std::vector<int> transferTargets(bool credits) const;
+    int transferTarget(bool credits) const;
+    std::vector<int> selectedTransferable() const;
+    void coopNotice(const std::string& text, Uint64 ms);
+    bool giveSelectedTo(int side);
+    bool sendCreditsTo(int side, int amount);
+    void giveKey();
+    bool coopDropGive(float x0, float y0, float x1, float y1);
+    void coopFrame();
+    void coopAfterTick(const game::World& world);
+    void drawCoopNotices(Ui& ui);
+    // Co-op awareness (session_coop.cpp; presentation only): the allies' views this frame.
+    struct Partner {
+        int player = 0, side = 0;
+        std::string name;
+        int placeType = -1, placeX = 0, placeY = 0;
+        float camX = 0, camY = 0, camW = 0, camH = 0;
+    };
+    std::vector<Partner> partners_;
+    bool demoPinged_ = false;
+    SDL_Color sideRgb(int side) const;
+    SDL_Color pingColour(int player) const;
+    std::string pingName(int player) const;
+    void updatePartners();
+    void coopPing(float wx, float wy);
+    bool coopRadarPoint(float sx, float sy, float& wx, float& wy) const;  // the minimap / the original radar under a screen point
+    void drawPartnerPlacements(Ui& ui, const game::World& world);
+    void drawPartnerPings(Ui& ui, const std::function<bool(float, float, float&, float&)>& toScreen, float zoom);
+    void drawPartnerMinimap(const std::function<bool(float, float, float&, float&)>& toMinimap, float scale);
     std::string netBanner_;  // persistent: desync / game over
     // Mesh / delay / pause rules / saves (session_net.cpp): Tab shows the players with their ping; a stamped save
     // is written by every peer after the same tick; the replay of the game is written when it ends.
@@ -623,6 +759,12 @@ private:
     std::string chatText_;
     bool ruleExtendedQueue() const;
     bool ruleAttackMove() const;
+    // The touch bar's Attack-move (coordinator 2026-12-10): always available in single player (Options -> Attack-move only
+    // exists because the desktop A key collides with the original's alliance key); a multiplayer game keeps its lobby
+    // rule (the World refuses the order otherwise).
+    bool touchAttackMoveRule() const { return mpGame() ? ruleAttackMove() : true; }
+    // Attack-move usable now: the rule, or an armed touch Attack-move under touchAttackMoveRule.
+    bool attackMoveAllowed() const { return ruleAttackMove() || (touchInput_ && touchAttackMoveRule()); }
     bool ruleCheats() const;
     bool ruleTacticalPause() const;
     int ruleTicksPerSecond() const;
@@ -683,6 +825,10 @@ private:
     // Layout of the current frame.
     int outW_ = 0, outH_ = 0, viewW_ = 0, viewH_ = 0;
     float ppp_ = 1;  // output pixels per window point (layout(); >1 at Render resolution: Full on Retina)
+    // Sets drawW_. In 3D the camera looks at the drawn area's centre and glides to a new look-at, so a width change (the
+    // gamepad panel turning the sidebar solid / translucent) made the picture jump and slide back (owner, Apple TV):
+    // a changed width snaps the 3D camera instead.
+    void setDrawW(int w);
     int drawW_ = 0;  // drawn battlefield width: viewW_, or the whole window under a translucent panel  // outW_/outH_: the window's output pixels
     // Original graphics: the frame (battlefield + original UI) is drawn into classicTarget_ at
     // the game resolution (Settings::resolution) and scaled into present_ (window pixels).
@@ -705,13 +851,28 @@ private:
     bool restartPending_ = false;  // requestRestart()
     bool tacticalPaused_ = false;  // Settings::tacticalPause: the battle stopped, input live (tacticallyPaused)
     void drawTacticalPauseMark(float cx, float y, float scale);  // the "PAUSED" mark centred on cx
+    // "Show last enemies" (not original; Settings::showLastEnemies, World::lastEnemyUnits; presentation only): the last
+    // few units of computer sides without buildings, refreshed once per frame (empty when off / in a menu / game over).
+    std::vector<game::World::LastEnemyUnit> lastEnemies_;
+    bool lastEnemiesDemo_ = false;  // D2K_LAST_ENEMIES_DEMO (check shots): shown whatever the setting
+    float lastEnemyPulse() const;   // 0..1 (D2K_LAST_ENEMIES_PHASE fixes it for shots)
+    // Over the battlefield (map viewport coordinates, `area` = the visible part): a pulsing ring on each visible one and,
+    // for the ones off screen, a marker at the edge of `area` pointing toward each group (toward its nearest unit).
+    void drawLastEnemyMarkers(const std::function<bool(float, float, float&, float&)>& toScreen, const SDL_FRect& area,
+                              float scale);
+    // Pulsing rings on a minimap / radar: `toMinimap` maps world pixels to screen pixels (false: not on it).
+    void drawLastEnemyBlips(const std::function<bool(float, float, float&, float&)>& toMinimap, float scale);
     bool pauseOpened_ = false;  // reset the menu focus on the next pause frame
     bool pauseOptions_ = false; // pause menu shows the in-game options page
+    bool pauseKeysOpen_ = false;  // ... its Controls -> Key bindings page (platform/key_bindings_page.hpp)
+    KeyEditorState pauseKeyEditor_;
     int pauseOptionsTab_ = 0;       // the in-game options tab: 0 General, 1 Controls, 2 Game rules, 3 Graphics
     float pauseOptionsScroll_ = 0;  // its rows scroll when the window is too small
+    int pauseGraphicsRows_ = -1;  // the Graphics tab's rows as last drawn (its scroll range; -1: not drawn yet)
     bool liveAdjust_ = false;   // the options page is in its live adjust mode (drawLiveAdjust)
     struct LiveAdjustValues {
         int brightness = 0, contrast = 0, gamma = 100, saturation = 0;
+        int stereoSeparation = 50, stereoConvergence = 100;
         bool naturalGrade = false;
         Settings::EffectsIntensity effectsIntensity = Settings::EffectsIntensity::Clean;
     } liveAdjustStart_;         // the values when the mode opened (its Reset)
@@ -736,6 +897,7 @@ private:
     bool replayShown_ = false;  // REPLAY_MISSION prompt opened for this game end
     SessionResult result_ = SessionResult::None;
     std::string musicRequest_;
+    bool nextTrack_ = false;
 };
 
 // UI_ENG.R16 banner frames ("MISSION ACCOMPLISHED" 133x31, "MISSION FAILED" 67x31).

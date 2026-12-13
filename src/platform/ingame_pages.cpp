@@ -1,7 +1,9 @@
 #include "platform/ingame_pages.hpp"
 
+#include "formats/language.hpp"
 #include "platform/settings.hpp"
 #include "platform/ui.hpp"
+#include "render/ui_text.hpp"
 
 #include <algorithm>
 
@@ -75,6 +77,10 @@ const formats::UilPage* InGamePages::page(const std::string& menu) const {
 }
 
 bool InGamePages::special(const std::string& menu) {
+    if (menu == "SOUNDOPTIONS") {  // the OPTIONS page's Music button, relabelled "Next track" in a battle
+        nextTrack_ = true;
+        return true;
+    }
     if (menu == "ABORT_MP_GAME" || menu == "LOADMISSION") {  // leave the game (FUN_004738b0 remaps)
         action_.kind = InGameAction::Abort;
         return true;
@@ -100,7 +106,8 @@ void InGamePages::listSaves(UilList& l, bool all, bool withAutoSaves) {
             l.sel = int(slots_.size());
         }
         slots_.push_back(sl);
-        l.rows.push_back(sl.used ? slotTitle(sl) + "  " + slotDetail(sl) : slotTitle(sl));
+        const std::string title = slotTitle(sl, formats::lang::activeCodepage() == formats::lang::kUtf8);
+        l.rows.push_back(sl.used ? title + "  " + slotDetail(sl) : title);
         l.dim.push_back(sl.used && !sl.valid);
         l.white.push_back(sl.valid && !isCampaignMapSave(sl));  // FUN_00475a00: battle saves in White
     }
@@ -148,17 +155,19 @@ void InGamePages::overrides(const std::string& menu, UilOverrides& ov) {
     if (menu == "INGAME" || menu == "INGAME_SKIRMISH") {
         if (!canSave) ov.disabled.insert("saveMission");
         if (recapFile_.empty() || !res_.page(recapFile_)) ov.disabled.insert("briefing");
-        ov.text["cheats"] = "Cheats";
+        ov.text["cheats"] = formats::lang::activeCodepage() == formats::lang::kUtf8 ? render::tr("Cheats") : "Cheats";
         if (!gameRunning) ov.disabled.insert("cheats");
     } else if (menu == "OPTIONS") {
         ov.hidden.insert("Debug");
         optionsOverrides(ov);
-        ov.disabled.insert("music");  // the music selection is a front-end page here
+        // The music selection is a front-end page, so the Music button is "Next track" here (not original; special()).
+        ov.text["music"] = formats::lang::activeCodepage() == formats::lang::kUtf8 ? render::tr("Next track") : "Next track";
     } else if (menu == "LOAD") {
         const UilList& l = state(menu).lists["loadListBox"];
         if (l.sel < 0 || l.sel >= int(slots_.size()) || !slots_[std::size_t(l.sel)].valid) ov.disabled.insert("loadGame");
     } else if (menu == "SAVE") {
         if (!canSave) ov.disabled.insert("saveGame");
+        if (formats::lang::activeCodepage() == formats::lang::kUtf8) ov.utf8Edits.insert("saveEdit");
     }
 }
 
@@ -224,7 +233,7 @@ void InGamePages::widgetEvent(const std::string& menu, const UilEvents& ev, UilS
         // CopyToEditBox saveEdit
         const UilList& l = s.lists["saveListBox"];
         if (l.sel >= 0 && l.sel < int(slots_.size()) && slots_[std::size_t(l.sel)].valid)
-            s.edits["saveEdit"] = slots_[std::size_t(l.sel)].meta.name;
+            s.setEdit("saveEdit", slots_[std::size_t(l.sel)].meta.name);
     }
 }
 

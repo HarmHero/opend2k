@@ -36,8 +36,13 @@ enum class MsgType : std::uint8_t {
     XferAck = 14,      // join -> host: every piece below N + a bitmap of the next 256
     XferCancel = 15,   // either way: stop (why)
     XferDone = 16,     // join -> host: every file arrived and passed its checks
+    // "Back to lobby" after a match (kMpProtocol 28):
+    Rejoin = 17,  // join -> host: back from the match to the same room (HELLO's fields + the lobby round it played)
+    // Co-op awareness (kMpProtocol 30): presentation only, OUTSIDE the lockstep order stream - never read by the
+    // simulation, never acknowledged; a lost one is simply replaced by the next.
+    Aware = 18,  // player -> every other player: its building placement, its camera rectangle, its latest pings
 };
-inline constexpr std::uint8_t kLastMsgType = 16;
+inline constexpr std::uint8_t kLastMsgType = 18;
 inline bool isTransferMessage(MsgType t) { return t >= MsgType::XferRequest && t <= MsgType::XferDone; }
 
 std::optional<MsgType> messageType(std::span<const std::uint8_t> d);  // nullopt: not ours
@@ -46,6 +51,12 @@ struct HelloMsg {
     std::uint32_t protocol = kNetProtocol;
     std::uint64_t rulesHash = 0;
     std::string name;
+};
+// REJOIN: a player of the last match returns to the room's lobby. Its own type, so a host still in the match (its
+// NetSession) ignores it instead of answering with that match's START, as it does for a HELLO.
+struct RejoinMsg {
+    HelloMsg hello;
+    std::uint32_t round = 0;  // LobbyState::round of the lobby the match was started from
 };
 struct WelcomeMsg {
     int player = 0, joined = 0, needed = 0;
@@ -59,13 +70,35 @@ struct StartMsg {
 };
 inline constexpr const char* kMeshHost = "@host";
 
+// AWARE (docs/multiplayer.md "Co-op awareness"): one player's view for its allies. `seq` grows with every datagram (a
+// late, reordered one is dropped). The placement is the building type in placement mode and the tile under the
+// cursor (type -1: not placing); the camera the world-pixel rectangle the player sees (w = 0: unknown); the pings
+// the player's last few map pings (each with its own id, sent again in the next datagrams for about a second, so a
+// lost datagram loses none; the receiver shows each id once).
+struct AwarePing {
+    std::uint16_t id = 0;
+    std::int16_t x = 0, y = 0;  // map pixels
+};
+struct AwareMsg {
+    std::uint8_t player = 0;
+    std::uint16_t seq = 0;
+    std::int16_t placeType = -1, placeX = 0, placeY = 0;
+    std::int16_t camX = 0, camY = 0, camW = 0, camH = 0;
+    std::vector<AwarePing> pings;  // at most kMaxAwarePings
+};
+inline constexpr std::size_t kMaxAwarePings = 4;
+std::vector<std::uint8_t> encodeAware(const AwareMsg& m);
+AwareMsg decodeAware(std::span<const std::uint8_t> d);  // throws game::SaveError
+
 std::vector<std::uint8_t> encodeHello(const HelloMsg& m);
+std::vector<std::uint8_t> encodeRejoin(const RejoinMsg& m);
 std::vector<std::uint8_t> encodeWelcome(const WelcomeMsg& m);
 std::vector<std::uint8_t> encodeReject(const std::string& reason);
 std::vector<std::uint8_t> encodeStartMsg(int player, const game::MpStart& s, const std::vector<std::string>& mesh = {});
 std::vector<std::uint8_t> encodeAbort(int player, const std::string& reason);
 // Decoders throw game::SaveError on malformed data.
 HelloMsg decodeHello(std::span<const std::uint8_t> d);
+RejoinMsg decodeRejoin(std::span<const std::uint8_t> d);
 WelcomeMsg decodeWelcome(std::span<const std::uint8_t> d);
 std::string decodeReject(std::span<const std::uint8_t> d);
 StartMsg decodeStartMsg(std::span<const std::uint8_t> d);

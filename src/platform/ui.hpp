@@ -49,6 +49,14 @@ struct ListRow {
     bool enabled = true;
 };
 
+// Width of the part of a row (from its left edge) where hovering shows the row's description: the label half (55 %),
+// cut short where the value widget starts (`valueLeftOffset` from the row's left edge), so the tip never covers a
+// choice's arrows / value or a slider's track.
+inline float describeZoneWidth(float rowW, float valueLeftOffset) {
+    const float w = rowW * 0.55f;
+    return valueLeftOffset < w ? (valueLeftOffset > 0 ? valueLeftOffset : 0.f) : w;
+}
+
 class Ui {
 public:
     explicit Ui(SDL_Renderer* r);
@@ -107,8 +115,16 @@ public:
     void addClickSound() { ++clicks_; }
     // Typed text since the last call (SDL text input events) and Backspace presses; only
     // delivered while SDL text input is started (SDL_StartTextInput) by the page.
-    std::string takeTextInput() { std::string t; t.swap(typed_); return t; }
+    std::string takeTextInput(bool utf8 = false);
     int takeBackspaces() { int n = backspaces_; backspaces_ = 0; return n; }
+    // The physical key pressed this frame (not repeats) with its modifiers, consumed (the key rebinding page).
+    bool takeKeyPress(SDL_Scancode& sc, SDL_Keymod& mod) {
+        if (keySc_ == SDL_SCANCODE_UNKNOWN) return false;
+        sc = keySc_;
+        mod = keyMod_;
+        keySc_ = SDL_SCANCODE_UNKNOWN;
+        return true;
+    }
     // Mouse wheel steps this frame (consumed) and Up/Down presses (not consumed), for the
     // original pages' list boxes.
     float takeWheel() { float w = wheel_; wheel_ = 0; return w; }
@@ -141,6 +157,7 @@ public:
     // Text (scale multiplies the font's native size).
     float textWidth(const std::string& s, float scale = 1) const;
     float textHeight(float scale = 1) const;
+    std::vector<std::string> textLines(const std::string& s, float width, float scale = 1) const;
     float text(const std::string& s, float x, float y, Colour c = theme::kText, float scale = 1, Align a = Align::Left,
                bool shadow = true);
     // Word-wrapped text inside r (clipped); returns the total text height (for scrolling).
@@ -165,6 +182,15 @@ public:
     void setNextToggleNote(const std::string& note) { nextToggleNote_ = note; }
     // One more sentence for the hover description of row `r` (when that row is the one described this frame).
     void extendDescription(const SDL_FRect& r, const std::string& extra);
+    // Gamepad / TV remote (owner 2026-12-06: the hover panel covered the page on a TV): while a gamepad is the active
+    // device the descriptions follow the FOCUSED row instead of the (hidden) pointer and show only while `held` (the
+    // gamepad's top face button: Y / Triangle); otherwise a small hint at the bottom ("Hold [Y]: description") says
+    // one is there. Set by Gamepad::updateMenu every frame before the page is drawn; off = the mouse behaviour.
+    // A controller without that button (the Siri Remote: `holdButton` false) gets the focused row's description as a
+    // short text line at the bottom instead (no panel, no clip).
+    void setPadDescriptions(bool on, bool held, SDL_GamepadType type, bool holdButton = true) {
+        padDesc_ = on, padHeld_ = held, padType_ = type, padHoldButton_ = holdButton;
+    }
 
     // Shapes.
     void fill(const SDL_FRect& r, Colour c);
@@ -203,6 +229,7 @@ public:
     static float labelScaleFor(int w, int h);
     static float bodyScaleFor(int w, int h);
 
+    SDL_FRect infoRect(const SDL_FRect& r, const std::string& label) const;  // the (i) mark after the label
 private:
     int nextId() { return count_++; }
     bool modernOn() const;
@@ -232,11 +259,15 @@ private:
     int hoverId_ = -1, hoverDir_ = 1;
     std::string tip_;  // describe(): this frame's hovered row description
     std::string tipClip_;  // its clip key ("" = none)
-    void autoDescribe(const SDL_FRect& r, const std::string& label);  // the help table's description for a widget label
-    SDL_FRect infoRect(const SDL_FRect& r, const std::string& label) const;  // the (i) mark after the label
-    bool overDescribed(const SDL_FRect& r, const std::string& label) const;  // pointer over the label half or the mark
+    void autoDescribe(const SDL_FRect& r, const std::string& label, float valueLeft = 1e9f);  // the help table's description for a widget label
+    bool overDescribed(const SDL_FRect& r, const std::string& label, float valueLeft = 1e9f) const;  // pointer over the label half or the mark
     void infoMark(const SDL_FRect& r, const std::string& label, float maxX);  // draws the (i) mark (rows with a description)
     void setTip(const SDL_FRect& r, const std::string& description, const char* clip);
+    // Gamepad descriptions (setPadDescriptions): whether widget `id` (just drawn) gets its description now.
+    bool padDescribes(int id, const SDL_FRect& r);
+    bool padDesc_ = false, padHeld_ = false, padTipAvailable_ = false, padHoldButton_ = true, tipFooter_ = false;
+    SDL_GamepadType padType_ = SDL_GAMEPAD_TYPE_UNKNOWN;
+    float tipRowX_ = -1;  // gamepad: the described row's left edge (the panel goes there, not to the pointer)
     float tipScale_ = 1;
     bool tipModern_ = false;
     float tipRowTop_ = 0, tipRowBottom_ = 0;  // the described row: the tip goes below it, or above when it does not fit
@@ -252,6 +283,8 @@ private:
     bool scrollHadClip_ = false;
     std::string typed_;
     int backspaces_ = 0;
+    SDL_Scancode keySc_ = SDL_SCANCODE_UNKNOWN;
+    SDL_Keymod keyMod_ = 0;
     // Touch (see the top): the press came from a finger; Pending until it moves a few points,
     // then Scroll (vertical) or Horizontal.
     enum class TouchMode { Pending, Scroll, Horizontal };

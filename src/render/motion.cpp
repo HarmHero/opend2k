@@ -1,5 +1,7 @@
 #include "render/motion.hpp"
 
+#include "game/geometry.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -22,6 +24,59 @@ bool near(std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by, st
 }
 
 }  // namespace
+
+// A foot unit walks one speed increment on each moving axis (including both
+// on a diagonal). Round a bend over the last and first few pixels of its legs.
+// For incoming and outgoing steps A and B the difference between the straight
+// path and its tangent quadratic Bezier is (B-A) * (r-distance)^2 / (4*r).
+// Keep just that offset. A route change can shorten the arc without a snap.
+void MotionInterpolator::Bend::apply(const game::Unit& u, std::int32_t& x, std::int32_t& y, bool fresh,
+                                      float elapsedTicks) {
+    const float px = float(x) / 65536, py = float(y) / 65536;
+    const float step = std::max(std::abs(px - lastX), std::abs(py - lastY));
+    lastX = px;
+    lastY = py;
+    if (fresh || born != u.bornTick || step > 14) {
+        born = u.bornTick;
+        span = 0;
+        return;
+    }
+    if (step == 0 && span == 0) return;
+    float width = 0;
+    const bool walking = u.animType == 1 || u.animType == 5;
+    if (walking && !(u.facing & 3) && u.routeSteps > 0 && u.routeSteps <= int(u.routeX.size()) &&
+        !(u.flags & game::unit_flags::kRecheckRoute)) {
+        const float distance = std::max(std::abs(px - float(u.stepTargetX) / 65536),
+                                        std::abs(py - float(u.stepTargetY) / 65536));
+        if (distance < 14) {
+            const auto next = std::size_t(u.routeSteps - 1);
+            const int ox = u.routeX[next] - u.blockToX, oy = u.routeY[next] - u.blockToY;
+            int ix = 0, iy = 0;
+            game::stepInDirection(ix, iy, u.facing);
+            if (std::max(std::abs(ox), std::abs(oy)) == 1 && ix * oy != iy * ox) {
+                const float dx = float(ox - ix), dy = float(oy - iy);
+                const float r = std::min(14.0f, 16 / std::hypot(dx, dy));  // stay within four world pixels
+                if (span == 0 || (ax == dx && ay == dy)) {
+                    ax = dx;
+                    ay = dy;
+                    factor = 0.25f / r;
+                    width = std::max(0.0f, r - distance);
+                }
+            }
+        }
+    }
+    // Measure both halves by distance travelled. If a stop or blocked route
+    // interrupts the arc, settle at the actual position over the next few ticks.
+    // A redraw at the same instant (paused) must leave the offset alone.
+    const bool stopped = !walking || (u.posSteps == 0 && step == 0 && width == 0);
+    const float unwind = stopped ? std::max(step, elapsedTicks * 1.6f) : step;
+    span += std::clamp(width - span, -unwind, step);
+    if (span > 0) {
+        const float push = factor * span * span * 65536;
+        x += std::int32_t(std::lround(ax * push));
+        y += std::int32_t(std::lround(ay * push));
+    }
+}
 
 void MotionInterpolator::reset() {
     havePrev_ = false;
@@ -55,11 +110,15 @@ void MotionInterpolator::beforeTick(const game::World& w) {
     havePrev_ = true;
 }
 
-void MotionInterpolator::apply(game::World& w, float alpha, float easeDt, SmoothDrive* drive) {
+void MotionInterpolator::apply(game::World& w, float alpha, float easeDt, SmoothDrive* drive, bool roundInfantry) {
+    roundInfantry = roundInfantry && w.infantryTurns();
     saved_.clear();
     applied_ = true;
     ++frame_;
     alpha = std::clamp(alpha, 0.0f, 1.0f);
+    const double now = double(w.gameTicks()) + alpha;
+    const float elapsedTicks = float(std::max(0.0, now - lastDrawTick_));
+    lastDrawTick_ = now;
     const bool interp = havePrev_ && alpha < 1.0f;
     const bool ease = easeDt >= 0;
     const double k = easeDt > 0 ? 1.0 - std::exp(-double(easeDt) / kEaseTau) : 0.0;
@@ -99,6 +158,10 @@ void MotionInterpolator::apply(game::World& w, float alpha, float easeDt, Smooth
             Drawn& d = dr[std::size_t(i)];
             // A unit that just appeared in this slot (or one not drawn last frame) starts where it is.
             const bool fresh = (havePrev_ && (i >= int(pu.size()) || pu[i].key != u.type)) || d.frame + 1 != frame_;
+            if (roundInfantry && u.alive && !(u.flags & 0x200140) && w.unitTemplate(u).isInfantry)
+                d.bend.apply(u, x, y, fresh || d.key != u.type, elapsedTicks);
+            else
+                d.bend.span = 0;
             d.frame = frame_;
             // Smooth camera: ground units (not aircraft / carried units / worms) ease their drawn
             // position towards the interpolated one.

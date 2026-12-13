@@ -59,6 +59,42 @@ bool mat4Inverse(const float m[16], float out[16]) {
     return true;
 }
 
+void mat4ToTrs(const float m[16], float t[3], float r[4], float sc[3]) {
+    t[0] = m[12], t[1] = m[13], t[2] = m[14];
+    float c[3][3];
+    for (int k = 0; k < 3; ++k) {
+        sc[k] = std::sqrt(m[k * 4] * m[k * 4] + m[k * 4 + 1] * m[k * 4 + 1] + m[k * 4 + 2] * m[k * 4 + 2]);
+        for (int j = 0; j < 3; ++j) c[k][j] = sc[k] > 1e-12f ? m[k * 4 + j] / sc[k] : (j == k ? 1.0f : 0.0f);
+    }
+    // rotation matrix (columns c[k]) -> quaternion; R(row j, col k) = c[k][j]
+    const float tr = c[0][0] + c[1][1] + c[2][2];
+    if (tr > 0) {
+        const float q = std::sqrt(tr + 1) * 2;
+        r[3] = 0.25f * q;
+        r[0] = (c[1][2] - c[2][1]) / q;
+        r[1] = (c[2][0] - c[0][2]) / q;
+        r[2] = (c[0][1] - c[1][0]) / q;
+    } else if (c[0][0] > c[1][1] && c[0][0] > c[2][2]) {
+        const float q = std::sqrt(1 + c[0][0] - c[1][1] - c[2][2]) * 2;
+        r[3] = (c[1][2] - c[2][1]) / q;
+        r[0] = 0.25f * q;
+        r[1] = (c[1][0] + c[0][1]) / q;
+        r[2] = (c[2][0] + c[0][2]) / q;
+    } else if (c[1][1] > c[2][2]) {
+        const float q = std::sqrt(1 + c[1][1] - c[0][0] - c[2][2]) * 2;
+        r[3] = (c[2][0] - c[0][2]) / q;
+        r[0] = (c[1][0] + c[0][1]) / q;
+        r[1] = 0.25f * q;
+        r[2] = (c[2][1] + c[1][2]) / q;
+    } else {
+        const float q = std::sqrt(1 + c[2][2] - c[0][0] - c[1][1]) * 2;
+        r[3] = (c[0][1] - c[1][0]) / q;
+        r[0] = (c[2][0] + c[0][2]) / q;
+        r[1] = (c[2][1] + c[1][2]) / q;
+        r[2] = 0.25f * q;
+    }
+}
+
 void mat4FromTrs(const float t[3], const float r[4], const float s[3], float out[16]) {
     const float x = r[0], y = r[1], z = r[2], w = r[3];
     const float xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;

@@ -8,8 +8,10 @@
 #include "platform/mp_files.hpp"
 #include "platform/movies.hpp"
 #include "platform/campaign_screens.hpp"
+#include "platform/community_menu.hpp"
 #include "platform/saves.hpp"
 #include "platform/session.hpp"
+#include "platform/text_input.hpp"
 #include "platform/ui.hpp"
 #include "render/ui_text.hpp"
 
@@ -100,11 +102,14 @@ void Session::netEvents() {
     const Uint64 now = SDL_GetTicks();
     for (const net::NetEvent& e : ns.takeEvents()) {
         switch (e.kind) {
-        case net::NetEvent::Kind::Chat: netNotices_.push_back({ns.playerName(e.player) + ": " + e.text, now + 12000}); break;
+        case net::NetEvent::Kind::Chat:
+            netNotices_.push_back({uiUtf8(ns.playerName(e.player)) + ": " + uiUtf8(e.text), now + 12000});
+            break;
         case net::NetEvent::Kind::PlayerLeft:
         case net::NetEvent::Kind::PlayerDropped: {
-            std::string t = trf(e.kind == net::NetEvent::Kind::PlayerLeft ? "%s left the game" : "%s was disconnected", ns.playerName(e.player).c_str());
-            if (!e.text.empty()) t += " (" + e.text + ")";
+            std::string t = trf(e.kind == net::NetEvent::Kind::PlayerLeft ? "%s left the game" : "%s was disconnected",
+                                uiUtf8(ns.playerName(e.player)).c_str());
+            if (!e.text.empty()) t += " (" + uiUtf8(trNet(e.text)) + ")";
             // What happens to the side: a partner plays on, the computer takes over (a stamped record follows), or it idles.
             const int side = ns.start().sideOf(e.player);
             bool partner = false;
@@ -118,28 +123,37 @@ void Session::netEvents() {
             break;
         }
         case net::NetEvent::Kind::Desync: {
+            std::string detail = uiUtf8(e.text);
             std::string where;
             if (const net::DesyncReport* r = ns.desync()) {
+                const std::string peer = uiUtf8(ns.playerName(r->peerPlayer));
+                if (r->peerHash) {
+                    const std::string local = uiUtf8(ns.playerName(ns.localPlayer()));
+                    detail = trf("tick %u: %s has %016llx, %s has %016llx", r->tick, local.c_str(),
+                                static_cast<unsigned long long>(r->localHash), peer.c_str(), static_cast<unsigned long long>(*r->peerHash));
+                } else {
+                    detail = trf("%s reports a desync at tick %u", peer.c_str(), r->tick);
+                }
                 const std::string dir = net::writeDesyncReport(*r, net_->reportDir);
-                where = dir.empty() ? std::string(" ") + tr("(the report could not be written)") : std::string(" ") + trf("Report: %s", dir.c_str());
+                where = dir.empty() ? std::string(" ") + tr("(the report could not be written)") : std::string(" ") + trf("Report: %s", uiUtf8(dir).c_str());
                 SDL_Log("Multiplayer: DESYNC %s%s", e.text.c_str(), where.c_str());
             }
-            netBanner_ = std::string(tr("The game stopped: the simulations differ.")) + " (" + e.text + ")" + where;
+            netBanner_ = std::string(tr("The game stopped: the simulations differ.")) + " (" + detail + ")" + where;
             break;
         }
         case net::NetEvent::Kind::MovieDone:
             SDL_Log("Multiplayer: %s finished the end movie (tick %d)", ns.playerName(e.player).c_str(), e.x);
             break;
         case net::NetEvent::Kind::Ended:
-            netBanner_ = trf("Game over: %s", e.text.c_str());
+            netBanner_ = trf("Game over: %s", uiUtf8(trNet(e.text)).c_str());
             SDL_Log("Multiplayer: %s", e.text.c_str());
             break;
         case net::NetEvent::Kind::Paused:
-            netNotices_.push_back({trf("%s paused the game", ns.playerName(e.player).c_str()), now + 6000});
+            netNotices_.push_back({trf("%s paused the game", uiUtf8(ns.playerName(e.player)).c_str()), now + 6000});
             SDL_Log("Multiplayer: paused by %s after tick %d", ns.playerName(e.player).c_str(), e.x);
             break;
         case net::NetEvent::Kind::Resumed:
-            netNotices_.push_back({e.text == "time" ? std::string(tr("The pause reached its time limit")) : trf("%s resumed the game", ns.playerName(e.player).c_str()),
+            netNotices_.push_back({e.text == "time" ? std::string(tr("The pause reached its time limit")) : trf("%s resumed the game", uiUtf8(ns.playerName(e.player)).c_str()),
                                    now + 6000});
             SDL_Log("Multiplayer: resumed by %s at tick %u%s", ns.playerName(e.player).c_str(), world_->gameTicks(), e.text == "time" ? " (time limit)" : "");
             break;
@@ -149,27 +163,29 @@ void Session::netEvents() {
             break;
         case net::NetEvent::Kind::PauseRequested:
             netNotices_.push_back({e.player == ns.localPlayer() ? std::string(tr("Pause requested - the other players must accept"))
-                                                                 : trf("%s asks for a pause", ns.playerName(e.player).c_str()),
+                                                                 : trf("%s asks for a pause", uiUtf8(ns.playerName(e.player)).c_str()),
                                    now + 6000});
             SDL_Log("Multiplayer: %s asks for a pause (tick %d)", ns.playerName(e.player).c_str(), e.x);
             break;
         case net::NetEvent::Kind::PauseDeclined:
             netNotices_.push_back({e.player < 0 ? std::string(tr("Nobody answered the pause request in time"))
-                                                : trf("%s declined the pause", ns.playerName(e.player).c_str()),
+                                                : trf("%s declined the pause", uiUtf8(ns.playerName(e.player)).c_str()),
                                    now + 6000});
             SDL_Log("Multiplayer: the pause request of %s was declined (tick %d)", ns.playerName(e.side).c_str(), e.x);
             break;
         case net::NetEvent::Kind::SaveGame: writeNetSave(e.player); break;
         case net::NetEvent::Kind::Surrendered:
-            netNotices_.push_back({trf("%s surrendered", ns.playerName(e.player).c_str()), now + 12000});
+            netNotices_.push_back({trf("%s surrendered", uiUtf8(ns.playerName(e.player)).c_str()), now + 12000});
             break;
         case net::NetEvent::Kind::AiTakeover:
             netNotices_.push_back({tr("The computer player takes over the leaver's side"), now + 10000});
             SDL_Log("Multiplayer: AI takeover of side %d at tick %u", e.side, world_->gameTicks());
             break;
-        case net::NetEvent::Kind::Ping:
+        case net::NetEvent::Kind::Ping:  // an ally's ping (co-op awareness; Settings::showPartnerAwareness)
+            if (!settings_.showPartnerAwareness) break;
             netPings_.push_back({float(e.x), float(e.y), e.player, now});
-            netNotices_.push_back({trf("%s pinged the map", ns.playerName(e.player).c_str()), now + 5000});
+            netNotices_.push_back({trf("%s pinged the map", uiUtf8(ns.playerName(e.player)).c_str()), now + 5000});
+            uiSound("S_CHATMSG");
             break;
         }
     }
@@ -218,7 +234,7 @@ void Session::netRecordOrders() {
 }
 
 void Session::drawNetMarkers(Ui& ui, const std::function<bool(float, float, float&, float&)>& toScreen, float zoom) {
-    if (!net_ || !net_->session || (netMarkers_.empty() && netPings_.empty())) return;
+    if (!net_ || !net_->session || netMarkers_.empty()) return;  // (the pings: drawPartnerPings, session_coop.cpp)
     const net::NetSession& ns = *net_->session;
     Ui::ModernScope modern(ui, true);
     const Uint64 now = SDL_GetTicks();
@@ -256,30 +272,6 @@ void Session::drawNetMarkers(Ui& ui, const std::function<bool(float, float, floa
             ui.text(ns.playerName(m.player), sx, sy - r - ui.textHeight(s) - 2 * s, c, s, Align::Centre);
         }
     }
-    // Pings: rings growing out of the point, the pinger's name.
-    for (const NetPing& p : netPings_) {
-        float sx = 0, sy = 0;
-        if (!toScreen(p.x, p.y, sx, sy)) continue;
-        const float t = float(now - p.since) / 1000.0f;
-        Colour c = playerColour(p.player);
-        for (int ring = 0; ring < 3; ++ring) {
-            const float phase = std::fmod(t + ring * 0.33f, 1.0f);
-            const float rad = (6 + 34 * phase) * std::max(0.6f, zoom);
-            c.a = static_cast<Uint8>(220 * (1 - phase) * std::clamp((float(kPingMs) / 1000.0f - t) / 1.0f, 0.0f, 1.0f));
-            SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, c.a);
-            constexpr int kSeg = 40;
-            for (float rr : {rad, rad + 1.0f})
-                for (int i = 0; i < kSeg; ++i) {
-                    const float a0 = 6.2831853f * i / kSeg, a1 = 6.2831853f * (i + 1) / kSeg;
-                    SDL_RenderLine(r_, sx + rr * std::cos(a0), sy + rr * std::sin(a0), sx + rr * std::cos(a1), sy + rr * std::sin(a1));
-                }
-        }
-        c.a = static_cast<Uint8>(255 * std::clamp(float(kPingMs) / 1000.0f - t, 0.0f, 1.0f));
-        const SDL_FRect dot{sx - 3 * s, sy - 3 * s, 6 * s, 6 * s};
-        SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, c.a);
-        SDL_RenderFillRect(r_, &dot);
-        ui.text(ns.playerName(p.player), sx, sy - 44 * std::max(0.6f, zoom) - ui.textHeight(s), c, s, Align::Centre);
-    }
 }
 
 bool Session::netPausedHard() const {
@@ -312,8 +304,17 @@ bool Session::handleNetClick(const SDL_Event& e) {
         else if (b.action == 4 || b.action == 5) ns.votePause(b.action == 4);
         return true;
     }
-    // Alt+click on the battlefield with nothing of ours selected (no unit, no building): a map ping for everybody.
-    if (paused_ || classicUi() || !(SDL_GetModState() & SDL_KMOD_ALT) || x >= viewW_ || y < 0 || y >= viewH_) return false;
+    if (paused_ || !(SDL_GetModState() & SDL_KMOD_ALT)) return false;
+    // Alt+click on the minimap / radar: a ping there for the allies (co-op awareness).
+    {
+        float wx = 0, wy = 0;
+        if (coopRadarPoint(x, y, wx, wy)) {
+            coopPing(wx, wy);
+            return true;
+        }
+    }
+    // Alt+click on the battlefield with nothing of ours selected (no unit, no building): a map ping for the allies.
+    if (x >= viewW_ || y < 0 || y >= viewH_) return false;
     const game::Side& me = world_->sides()[static_cast<std::size_t>(playerSide_)];
     for (int i = me.firstUnit; i != -1; i = me.nextObject(i))
         if (me.units[static_cast<std::size_t>(i)].selected) return false;  // (Alt+click with units: the original's force move)
@@ -321,8 +322,7 @@ bool Session::handleNetClick(const SDL_Event& e) {
         if (me.buildings[static_cast<std::size_t>(i)].selected) return false;  // (Alt+click with a factory selected: its rally point)
     float wx = 0, wy = 0;
     screenToWorld(x, y, wx, wy, false);
-    ns.sendPing(static_cast<int>(wx), static_cast<int>(wy));
-    netPings_.push_back({wx, wy, ns.localPlayer(), SDL_GetTicks()});
+    coopPing(wx, wy);
     return true;
 }
 
@@ -330,14 +330,15 @@ bool Session::handleChatEvent(const SDL_Event& e) {
     SDL_Window* win = SDL_GetRenderWindow(r_);
     if (chatOpen_) {
         if (e.type == SDL_EVENT_TEXT_INPUT) {
-            if (chatText_.size() < 100) chatText_ += e.text.text;
+            if (e.text.text)
+                appendInput(chatText_, e.text.text, 100, [](const auto&) { return true; }, false, formats::lang::kUtf8);
             return true;
         }
         if (e.type == SDL_EVENT_KEY_DOWN) {
             if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) {
                 if (!chatText_.empty() && net_->session) {
                     net_->session->sendChat(chatText_);
-                    netNotices_.push_back({net_->session->playerName(net_->session->localPlayer()) + ": " + chatText_, SDL_GetTicks() + 12000});
+                    netNotices_.push_back({uiUtf8(net_->session->playerName(net_->session->localPlayer())) + ": " + chatText_, SDL_GetTicks() + 12000});
                 }
                 chatText_.clear();
                 chatOpen_ = false;
@@ -346,12 +347,7 @@ bool Session::handleChatEvent(const SDL_Event& e) {
                 chatText_.clear();
                 chatOpen_ = false;
                 if (win) SDL_StopTextInput(win);
-            } else if (e.key.key == SDLK_BACKSPACE && !chatText_.empty()) {
-                // (UTF-8: drop the whole last character)
-                std::size_t n = chatText_.size() - 1;
-                while (n > 0 && (static_cast<unsigned char>(chatText_[n]) & 0xC0) == 0x80) --n;
-                chatText_.resize(n);
-            }
+            } else if (e.key.key == SDLK_BACKSPACE) eraseInputCharacter(chatText_);
             return true;
         }
         return e.type == SDL_EVENT_KEY_UP;
@@ -403,7 +399,7 @@ void Session::drawNetOverlay(Ui& ui) {
         head = ns.state() == net::NetSession::State::Desync ? tr("DESYNC") : tr("GAME OVER");
         body = netBanner_ + "  " + tr("Esc: menu");
     } else if (ns.paused()) {
-        head = trf("Paused by %s", ns.playerName(ns.pausedBy()).c_str());
+        head = trf("Paused by %s", uiUtf8(ns.playerName(ns.pausedBy())).c_str());
         const int left = ns.pausesLeft(ns.localPlayer());
         body = left >= net::NetSession::kUnlimited ? std::string(tr("Pauses left: unlimited.")) : trf("Pauses left: %d.", left);
         if (const std::int64_t ms = ns.pauseTimeLeftMs(now); ms >= 0)
@@ -411,13 +407,13 @@ void Session::drawNetOverlay(Ui& ui) {
         body += std::string(" ") + tr("Space or Resume continues for everybody.");
         if (ns.start().ordersWhilePaused()) body += std::string(" ") + tr("Tactical pause: you can give orders; they run when the game goes on.");
     } else if (ns.pauseRequester() >= 0 && ns.state() == net::NetSession::State::Running) {
-        head = trf("%s asks for a pause", ns.playerName(ns.pauseRequester()).c_str());
+        head = trf("%s asks for a pause", uiUtf8(ns.playerName(ns.pauseRequester())).c_str());
         body = ns.pauseRequester() == ns.localPlayer() ? std::string(tr("Waiting for the other players to accept..."))
                : ns.pauseVoted()                       ? std::string(tr("You answered. Waiting for the others..."))
                                                        : std::string(tr("Every player must accept. No answer in 20 s declines it."));
     } else if (!(waiting = ns.waitingPlayers()).empty() && ns.waitingMs(now) >= 1000) {
         std::string names;
-        for (int p : waiting) names += (names.empty() ? "" : ", ") + ns.playerName(p);
+        for (int p : waiting) names += (names.empty() ? "" : ", ") + uiUtf8(ns.playerName(p));
         head = trf("Waiting for %s...", names.c_str());
         const Uint64 ms = ns.waitingMs(now);
         body = trf("%u s", unsigned(ms / 1000));
@@ -451,7 +447,7 @@ void Session::drawNetOverlay(Ui& ui) {
                 button(tr("Accept"), 4, -1, ButtonStyle::Primary);
                 button(tr("Decline"), 5, -1, ButtonStyle::Normal);
             } else
-                for (int p : waiting) button(trf("Drop %s", ns.playerName(p).c_str()), 1, p, ButtonStyle::Normal);
+                for (int p : waiting) button(trf("Drop %s", uiUtf8(ns.playerName(p)).c_str()), 1, p, ButtonStyle::Normal);
         }
     }
     // --- notices + chat, bottom left ---
@@ -495,7 +491,7 @@ void Session::drawNetPauseMenu(Ui& ui) {
     ui.panel(box);
     const float ts = ui.textScale + 1;
     ui.text(tr("MENU"), box.x + w / 2, box.y + 16 * s, theme::kTitle, ts, Align::Centre);
-    const std::string sub = ns.paused() ? trf("Paused by %s", ns.playerName(ns.pausedBy()).c_str()) : std::string(tr("The game goes on for everybody"));
+    const std::string sub = ns.paused() ? trf("Paused by %s", uiUtf8(ns.playerName(ns.pausedBy())).c_str()) : std::string(tr("The game goes on for everybody"));
     ui.text(ui.ellipsize(sub, w - 30 * s, s), box.x + w / 2, box.y + 20 * s + ui.textHeight(ts) + 6 * s, theme::kDim, s, Align::Centre);
     auto row = [&](int i) { return SDL_FRect{box.x + 24 * s, box.y + top + i * (bh + gap), w - 48 * s, bh}; };
     const bool running = ns.state() == net::NetSession::State::Running;
@@ -554,7 +550,8 @@ void Session::writeNetSave(int asker) {
         SDL_Log("Multiplayer: save failed: %s", err.c_str());
         return;
     }
-    netNotices_.push_back({trf("Game saved (asked by %s): %s", ns.playerName(asker).c_str(), std::filesystem::path(path).filename().string().c_str()),
+    netNotices_.push_back({trf("Game saved (asked by %s): %s", uiUtf8(ns.playerName(asker)).c_str(),
+                              uiUtf8(std::filesystem::path(path).filename().string()).c_str()),
                            now + 8000});
     mentatSpeech("GAMESAVED", true);
     SDL_Log("Multiplayer: saved after tick %u (asked by %s): %s", world_->gameTicks(), ns.playerName(asker).c_str(), path.c_str());

@@ -16,11 +16,19 @@
 //   Russian (PS1) — speech and cutscenes from the Russian PS1 disc image (formats/ps1_sound.hpp,
 //     formats/ps1_str.hpp); text from the translation folder (the PS1 disc has only 192 strings).
 //   Russian text "OpenD2K" — OpenD2K's own Russian text (assets/lang/ru/text_ru.tsv, UTF-8 key -> value, shipped
-//     with the ru-ai voices download): overlaid by key on the English Text.UIB. Used with no translation folder
-//     (and when chosen); it has no fonts, so Graphics: Original without the Fargus bitmap fonts shows English.
-//   Russian (AI) — the Russian text as Russian (translation), the speech from OpenD2K's generated AI
-//     voice set (the optional ru-ai-voices download, or tools/voice/gen_ru_ai.py: <pref path>/Voices/ru-ai/GAMESFX/*.AUD, PC
-//     names; docs/ai-voices.md), lines it lacks in English; the translation's Russian-dubbed movies.
+//     with the game since 0.0.6; the ru-ai voices download carries a copy for older builds): overlaid by key on the
+//     English Text.UIB. Used with no translation folder (and when chosen); Graphics: Original draws it with OpenD2K's
+//     own Cyrillic bitmap glyphs (formats/cyrillic_font.hpp) when the Fargus fonts are absent.
+//   Ukrainian — text only: OpenD2K's own Ukrainian text (assets/lang/uk/text_uk.tsv, the same format as text_ru.tsv,
+//     CP1251 covers і ї є ґ) over the English Text.UIB; English voices and cutscenes. No bitmap font has its letters, so
+//     Graphics: Original shows English.
+//   Russian ("ru"; "ru-ai" = Russian (AI voices) before 0.0.6) — always offered: the Russian text (OpenD2K's own, or the
+//     translation's per the Russian text option), the speech from OpenD2K's generated AI voice set when present (the
+//     optional ru-ai-voices download, or tools/voice/gen_ru_ai.py: <pref path>/Voices/ru-ai/GAMESFX/*.AUD, PC names;
+//     docs/ai-voices.md), else / for lines it lacks English; the translation's Russian-dubbed movies, else English.
+//   Dutch (Nederlands) — OpenD2K's own Dutch text (assets/lang/nl/text_nl.tsv) over the English Text.UIB in CP1252.
+//     The English bitmap fonts include its accents (ë é ï). Speech uses the Emperor's Dutch lines and the optional
+//     nl-ai-voices pack for stock lines, with English fallback. Cutscenes use English.
 //
 // Text is kept as the bytes of the files: Latin text in CP1252 (Latin-1), Russian in CP1251. The
 // bitmap fonts draw bytes through their FONT.BIN character map (formats/font.hpp), so a CP1251
@@ -39,27 +47,28 @@
 
 namespace d2k::formats::lang {
 
-enum class Id { English, French, German, Spanish, RussianPs1, RussianPc, RussianAi };
-constexpr int kCount = 7;
-constexpr std::array<Id, kCount> kAll = {Id::English, Id::French, Id::German, Id::Spanish, Id::RussianPs1, Id::RussianPc, Id::RussianAi};
+enum class Id { English, French, German, Spanish, RussianPs1, RussianPc, Russian, Ukrainian, ChineseSimplified, Dutch };
+constexpr int kCount = 10;
+// The order of the language lists: the plain Русский (always offered) before the entries that need the player's files.
+constexpr std::array<Id, kCount> kAll = {Id::English, Id::French, Id::German, Id::Spanish, Id::Russian, Id::RussianPs1, Id::RussianPc,
+                                        Id::Ukrainian, Id::ChineseSimplified, Id::Dutch};
 
-const char* code(Id id);                       // settings value: "en", "fr", "de", "es", "ru-ps1", "ru-pc", "ru-ai"
-std::optional<Id> fromCode(const std::string& code);
+const char* code(Id id);                       // settings value: "en", "fr", "de", "es", "ru-ps1", "ru-pc", "ru", "uk", "zh-CN", "nl"
+std::optional<Id> fromCode(const std::string& code);  // also "ua" = Ukrainian, "ru-ai" (before 0.0.6) = Russian
 const char* nativeName(Id id);                 // UTF-8: "Français", "Русский (PS1)", ...
 const char* englishName(Id id);                // ASCII: "French", "Russian (PS1)", ...
-int codepageOf(Id textLanguage);               // 1252 or 1251
+int codepageOf(Id textLanguage);               // 1252 (also Dutch), 1251 (Russian, Ukrainian) or UTF-8 (Simplified Chinese)
 // The Russian languages: their text is the translation's (Fargus, + the fixes overlay).
 bool isRussian(Id id);
 // The file-name suffix of OpenD2K's own localized texts (campaigns/<name>/E1V1.<suffix>.ini): "" for English, "fr", "de", "es",
-// "ru" (all the Russian languages). docs/campaign-localization.md.
+// "ru" (all the Russian languages), "uk", "zh-CN", "nl". docs/campaign-localization.md.
 const char* campaignSuffix(Id id);
 // The name as bytes for a font of `codepage`: the native name when it can be written in it,
 // else the English one ("Русский (PS1)" in CP1251; "Russian (PS1)" for a Latin font).
-// `brief`: a shorter native name for narrow rows ("Русский (AI)" for "Русский (AI, оригинальные голоса)").
-std::string displayName(Id id, int codepage, bool brief = false);
+std::string displayName(Id id, int codepage);
 
 // ---- encodings ---------------------------------------------------------------------------
-// UTF-8 -> CP1251 / CP1252 bytes. Characters the code page lacks are transliterated (é -> e in
+// UTF-8 -> CP1251 / CP1252 bytes (or UTF-8 unchanged). Unsupported characters are transliterated (é -> e in
 // CP1251, Ж -> Zh in CP1252) or become '?'.
 std::string toCodepage(const std::string& utf8, int codepage);
 std::string toUtf8(const std::string& bytes, int codepage);
@@ -84,6 +93,8 @@ bool isUtf8(const std::string& s);
 int detectCodepage(const std::string& bytes);
 // `bytes` in code page `cp` (kUtf8 = already UTF-8) as UTF-8.
 std::string sourceToUtf8(const std::string& bytes, int cp);
+// Decode the Text.UIB hard break (U+00AC) in the source encoding.
+std::string expandUibBreaks(const std::string& text, int cp);
 // `bytes` from code page `from` to code page `to` (either may be kUtf8); characters `to` lacks
 // are transliterated (â -> a for CP1251).
 std::string recode(const std::string& bytes, int from, int to);
@@ -94,6 +105,18 @@ std::string forBitmapFont(const std::string& s, int cp);
 // A string table's code page (detectCodepage over its values) / its values recoded in place.
 int detectCodepage(const StringTable& t);
 void recodeValues(StringTable& t, int from, int to);
+
+// ---- Russian repacks (docs/languages.md "Russian repacks") ------------------------------
+// Some Russian repacks replace the data folder's English UI_DATA/Text.UIB with a Russian one in CP1251 (and often
+// FONT.FNT / bin/FONT.BIN with Cyrillic fonts). Such stock text is decoded as CP1251 whatever language is chosen.
+// The stock Text.UIB is Russian: its values are mostly CP1251 Cyrillic (detectCodepage == 1251).
+bool isStockTextRussian(const StringTable& stockText);
+// A FONT.BIN character map draws CP1251 Cyrillic: each of А..я (0xC0..0xFF) has a glyph of its own (the Fargus map
+// 0xC0..0xFF -> 128..191). The game's Latin map leaves several of these codes blank (0x20), so it does not.
+bool fontMapCyrillic(const std::array<std::uint8_t, 256>& charMap);
+// OpenD2K's own UI text language with the stock text: with a Russian stock text and no language chosen by the player
+// (the settings default, never saved by a pick) Russian, so the screen is not half English; otherwise `chosen`.
+Id uiLanguageFor(Id chosen, bool explicitChoice, bool stockRussian);
 
 // ---- OpenD2K's own Russian text ----------------------------------------------------------
 // Which Russian text the Russian entries use: the translation's (Fargus) text alone, with OpenD2K's fixes overlay,
@@ -118,10 +141,14 @@ OwnText parseOwnText(const std::string& utf8);
 // as they are (nothing is appended).
 StringTable applyOwnText(const StringTable& english, const OwnText& own, int codepage);
 
-// Whether the bitmap fonts in use can draw Cyrillic (the Fargus fonts). Without them, CP1251 text drawn with a bitmap
-// font is transliterated to Latin letters (render/text.cpp), never shown as Latin-1 accents. Set with the language.
+// Whether the bitmap fonts in use can draw Cyrillic: with CP1251 text always (the Fargus fonts, else OpenD2K's own
+// glyphs added to the game's fonts, formats/cyrillic_font.hpp). Without it, CP1251 text drawn with a bitmap font is
+// transliterated to Latin letters (render/text.cpp), never shown as Latin-1 accents. Set with the language.
 bool bitmapFontsCyrillic();
 void setBitmapFontsCyrillic(bool on);
+// Ukrainian text: Cyrillic a code page lacks is transliterated by the Ukrainian national rules (г -> h, и -> y,
+// і ї є ґ, word-start forms) instead of the Russian table. Set with the language.
+void setTranslitUkrainian(bool on);
 
 // ---- sources -----------------------------------------------------------------------------
 // The parts found in a Russian translation folder (formats/language.cpp scanTranslation):
@@ -145,12 +172,23 @@ struct Sources {
     Translation translation;       // Russian PC translation (may be empty)
     std::string ruFixesDir;        // OpenD2K's Russian text fixes (a folder with Text.uib, CP1251) applied
                                    // over the translation's text ("" = none; findRuFixes)
-    std::string ruOwnText;         // OpenD2K's own Russian text (text_ru.tsv, "" = none; platform findOwnRuText)
+    std::string ruOwnText;         // OpenD2K's own Russian text (text_ru.tsv shipped in assets/lang/ru, else the ru-ai
+                                   // download's copy; "" = none; platform findOwnText)
+    std::string ukOwnText;         // OpenD2K's own Ukrainian text (text_uk.tsv, "" = none)
+    std::string ukVoicesDir;       // the Ukrainian AI voice set's GAMESFX folder (<pref>/Voices/uk-ai; "" = none)
+    std::string zhVoicesDir;       // the Simplified Chinese AI voice set's GAMESFX folder (<pref>/Voices/zh-ai; "" = none)
+    std::string zhOwnText;         // OpenD2K's bundled Simplified Chinese text (text_zh-CN.tsv, "" = none or no font)
+    std::string nlOwnText;         // OpenD2K's own Dutch text (text_nl.tsv, "" = none)
+    std::string nlVoicesDir;       // the Dutch AI voice set's GAMESFX folder (<pref>/Voices/nl-ai; "" = none)
     std::string ps1Image;          // PS1 disc image (.cue/.bin; "" = none)
     bool ps1Russian = false;       // the image is the Russian PS1 disc with speech banks
     std::string aiVoicesRoot;      // where the Russian AI voices are looked for (shown in hints; may not exist)
     std::string aiVoicesDir;       // their GAMESFX folder with AUDs ("" = none; findAiVoices)
     std::vector<std::string> movieDirs;  // folders searched for PC cutscenes (data/../movies, app Movies)
+    // The data folder's own text and fonts (a Russian repack: isStockTextRussian / fontMapCyrillic).
+    int stockTextCodepage = 1252;  // the code page of data/UI_DATA/Text.UIB: 1252, or 1251 for a Russian repack
+    bool stockFontsCyrillic = false;  // data/bin/FONT.BIN maps CP1251 Cyrillic (a repack's Fargus-style fonts)
+    bool stockTextRussian() const { return stockTextCodepage == 1251; }
 };
 
 // What a language can offer with the given sources. Missing parts fall back to English.
@@ -165,9 +203,6 @@ Availability availability(Id id, const Sources& s);
 struct Selection {
     Id text = Id::English, voices = Id::English, movies = Id::English;
     RuText ruText = RuText::Fixes;  // Russian text: Fargus / Fargus + the fixes overlay (Sources::ruFixesDir) / OpenD2K's
-    // Graphics: Original (only bitmap fonts draw text): OpenD2K's Russian text without a Cyrillic bitmap font (no
-    // Fargus fonts) falls back to English there.
-    bool bitmapFontsOnly = false;
 };
 
 struct Resolved {
@@ -177,7 +212,7 @@ struct Resolved {
     std::string textUib;     // "" = the base Text.UIB only
     std::string textOverlayUib;  // applied over textUib by key before the merge ("" = none): the
                                  // Russian text fixes (docs/russian-translation-review.md)
-    std::string ownTextTsv;  // OpenD2K's own Russian text (text_ru.tsv) instead of textUib ("" = none)
+    std::string ownTextTsv;  // OpenD2K's own text (text_ru.tsv / text_uk.tsv / text_zh-CN.tsv / text_nl.tsv) instead of textUib ("" = none)
     RuText ruText = RuText::Fixes;  // the Russian text actually used (when sel.text is Russian)
     bool bitmapCyrillic = false;    // the bitmap fonts have Cyrillic glyphs (the Fargus fonts)
     std::string fontFnt, fontColFnt, fontBin;  // "" = the data folder's FONT.FNT / FONTCOL.FNT / bin/FONT.BIN

@@ -4,6 +4,9 @@
 #include "render/side_colour.hpp"
 #include "platform/pointer.hpp"
 #include "render/map_renderer.hpp"
+#include "render/infantry_sheet.hpp"
+#include "render/terrain_composite.hpp"
+#include "render/selection.hpp"
 #include "render/tex_upload.hpp"
 #include "render/target_log.hpp"
 
@@ -13,6 +16,7 @@
 #include "render/frame_probe.hpp"
 
 #include "game/random.hpp"
+#include "game/tables.hpp"
 #include "render/bloom.hpp"
 #include "render/buildup_fx.hpp"
 #include "render/hdr.hpp"
@@ -36,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace d2k::render {
@@ -583,12 +588,23 @@ void MapRenderer::enableArtPrefetch() {
         for (int f : *v)
             if (f >= 0) starts.push_back(f);
     if (const char* e = std::getenv("D2K_SPRITE_ASYNC"); e && e[0] == '0') return;  // A/B: the old on-demand builds
-    sprites_.setPrefetchGroups(std::move(starts));
+    std::unordered_map<int, int> infantryStrides;
+    for (int type = 0; type < templates_.bin.unitCount; ++type) {
+        const auto& unit = templates_.bin.units[type];
+        const int art = unit.unitArt;
+        if (unit.isInfantry && art >= 0 && art < templates_.bin.unitArtCount &&
+            std::size_t(art) < templates_.unitArtFirstFrame.size())
+            infantryStrides[templates_.unitArtFirstFrame[art]] = templates_.bin.unitArtDirectionFrames[art];
+    }
+    std::unordered_map<int, int> buildingDirections;
+    for (int art = 0; art < templates_.bin.buildingArtCount && std::size_t(art) < templates_.buildingArtFirstFrame.size(); ++art)
+        buildingDirections[templates_.buildingArtFirstFrame[art]] = templates_.bin.buildingArtDirections[art];
+    sprites_.setPrefetchGroups(std::move(starts), std::move(infantryStrides), std::move(buildingDirections));
 }
 
 // The frames every unit / building shows now (and their neighbours), also off screen: ready before
 // they scroll into view or turn (SpriteCache::prefetch; cached frames cost a lookup).
-void MapRenderer::prefetchArt(const game::World& w, const float* view) {
+void MapRenderer::prefetchArt(const game::World& w, const float* view, const InfantrySheet* poses) {
     constexpr int kRadius = 1;
     auto inView = [&](std::int32_t fx, std::int32_t fy) {  // 16.16 world px, a 96 px margin
         if (!view) return true;
@@ -601,12 +617,24 @@ void MapRenderer::prefetchArt(const game::World& w, const float* view) {
             const auto& unit = side.units[i];
             if (!unit.alive || unit.type < 0 || unit.type >= formats::kMaxUnitTypes || !inView(unit.posX, unit.posY)) continue;
             const auto& u = templates_.bin.units[unit.type];
+            // Avoid streaming a whole second set of walk cycles for the animated figures.
+            // drawUnit can still request an individual frame on demand if the sheet is full.
+            if (u.isInfantry && poses && poses->supports(unit.type, unit.animType) && !(unit.flags & 0x1000140)) continue;
             if (u.unitArt >= 0 && u.unitArt < formats::kMaxUnitArt && std::size_t(u.unitArt) < templates_.unitArtFirstFrame.size()) {
                 // This facing's frame (and the next facings), and its other animation frames (infantry walking).
                 const int dirs = templates_.bin.unitArtDirectionFrames[u.unitArt];
                 const int base = templates_.unitArtFirstFrame[std::size_t(u.unitArt)] + u.directionFrames[unit.facing & 31];
                 const int anims = std::clamp(int(templates_.bin.unitArtAnimationFrames[u.unitArt]), 1, 8);
                 for (int k = 0; k < anims; ++k) sprites_.prefetch(base + k * dirs, house, k == unit.animFrame ? kRadius : 0);
+                // Beyond the walk cycle, queue the active clip down its own column. The
+                // last rows contain a mix of idle gestures and deaths, independent of facing.
+                if (u.isInfantry && unit.animType >= 0 && unit.animType < 16 && unit.animFrame >= anims - 1) {
+                    const int col = unit.animType > 8 ? unit.animType - 9 : u.directionFrames[unit.facing & 31];
+                    const int rows = templates_.bin.unitArtAnimationFrames[u.unitArt];
+                    const int last = game::kInfAnim[unit.animType][1];
+                    for (int k = unit.animFrame; k < rows && k <= last && k <= unit.animFrame + 1; ++k)
+                        sprites_.prefetch(templates_.unitArtFirstFrame[u.unitArt] + k * dirs + col, house, 0);
+                }
             }
             if (u.barrelArt >= 0 && std::size_t(u.barrelArt) < templates_.unitArtFirstFrame.size())
                 sprites_.prefetch(templates_.unitArtFirstFrame[std::size_t(u.barrelArt)] + u.directionFrames[unit.facingTurret & 31],
@@ -640,6 +668,7 @@ MapRenderer::~MapRenderer() {
     if (puffTex_) SDL_DestroyTexture(puffTex_);
     if (hazeTex_) SDL_DestroyTexture(hazeTex_);
     if (sceneTex_) SDL_DestroyTexture(sceneTex_);
+    if (compTex_) SDL_DestroyTexture(compTex_);
     if (silMask_) SDL_DestroyTexture(silMask_);
     if (silBlur_) SDL_DestroyTexture(silBlur_);
     for (auto* t : shroudTex_)
@@ -964,6 +993,11 @@ void MapRenderer::drawTerrain(const game::World& s, const Camera& cam, int viewW
         else drawDecals(s, cam, x0, y0, x1, y1);
         return;
     }
+    if (x1 > x0 && y1 > y0 && useTerrainComposite(cam.zoom, atlas_->scale(), atlas_->packTiles()) &&
+        drawTerrainComposite(s, x0, y0, x1, y1, edge(x0, originX), edge(y0, originY), edge(x1, originX), edge(y1, originY))) {
+        drawDecals(s, cam, x0, y0, x1, y1);
+        return;
+    }
     for (int ty = y0; ty < y1; ++ty) {
         const float top = edge(ty, originY), bottom = edge(ty + 1, originY);
         for (int tx = x0; tx < x1; ++tx) {
@@ -976,6 +1010,62 @@ void MapRenderer::drawTerrain(const game::World& s, const Camera& cam, int viewW
         }
     }
     drawDecals(s, cam, x0, y0, x1, y1);
+}
+
+// Smooth zoomed-in tiles (render/terrain_composite.hpp): cells [x0, x1) x [y0, y1) at 1x into compTex_
+// (each next to its real neighbours), then that block onto the screen rectangle the per-tile draw
+// would cover, linearly filtered. False (nothing drawn) when the target is unavailable.
+bool MapRenderer::drawTerrainComposite(const game::World& s, int x0, int y0, int x1, int y1, float left, float top,
+                                       float right, float bottom) {
+    SDL_Texture* base = atlas_->baseTexture();
+    if (!base || compFailed_) return false;
+    const int ts = TileAtlas::kTileSize;
+    const int maxTex = int(SDL_GetNumberProperty(SDL_GetRendererProperties(r_), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0));
+    const CompositeSize cs = terrainCompositeSize(x0, y0, x1, y1, ts, maxTex, compW_, compH_);
+    if (cs.w <= 0) return false;
+    if (!compTex_ || cs.w != compW_ || cs.h != compH_) {
+        if (compTex_) SDL_DestroyTexture(compTex_);
+        compTex_ = createTargetTexture(r_, cs.w, cs.h, "terrainComposite");
+        compW_ = compTex_ ? cs.w : 0;
+        compH_ = compTex_ ? cs.h : 0;
+        if (!compTex_) {
+            compFailed_ = true;  // logged; the per-tile draw stays
+            return false;
+        }
+        SDL_SetTextureBlendMode(compTex_, SDL_BLENDMODE_NONE);
+        SDL_SetTextureScaleMode(compTex_, SDL_SCALEMODE_LINEAR);
+    }
+    // The caller's target, viewport, clip and scale come back afterwards (as the other offscreen passes here).
+    SDL_Texture* prev = SDL_GetRenderTarget(r_);
+    const bool vpSet = SDL_RenderViewportSet(r_), clipOn = SDL_RenderClipEnabled(r_);
+    SDL_Rect vp{}, clip{};
+    SDL_GetRenderViewport(r_, &vp);
+    if (clipOn) SDL_GetRenderClipRect(r_, &clip);
+    float scX = 1, scY = 1;
+    SDL_GetRenderScale(r_, &scX, &scY);
+    if (!SDL_SetRenderTarget(r_, compTex_)) return false;
+    SDL_SetRenderViewport(r_, nullptr);
+    SDL_SetRenderClipRect(r_, nullptr);
+    SDL_SetRenderScale(r_, 1.0f, 1.0f);
+    // Black past the map's edge (and under any tile out of range), as the screen there.
+    SDL_SetRenderDrawColor(r_, 0, 0, 0, 255);
+    SDL_RenderClear(r_);
+    for (int ty = y0; ty < y1; ++ty)
+        for (int tx = x0; tx < x1; ++tx) {
+            const int tile = s.cell(tx, ty).tile;
+            if (tile >= atlas_->tileCount()) continue;
+            const SDL_FRect src = atlas_->baseRect(tile);
+            const SDL_FRect dst{float((tx - x0) * ts), float((ty - y0) * ts), float(ts), float(ts)};
+            SDL_RenderTexture(r_, base, &src, &dst);
+        }
+    SDL_SetRenderTarget(r_, prev);
+    SDL_SetRenderViewport(r_, vpSet ? &vp : nullptr);
+    SDL_SetRenderClipRect(r_, clipOn ? &clip : nullptr);
+    SDL_SetRenderScale(r_, scX, scY);
+    const SDL_FRect src{0, 0, float((x1 - x0) * ts), float((y1 - y0) * ts)};
+    const SDL_FRect dst{left, top, right - left, bottom - top};
+    SDL_RenderTexture(r_, compTex_, &src, &dst);
+    return true;
 }
 
 // Terrain damage decals (Display__DrawTerrain 0x423d20, right after each cell's tile): when
@@ -2086,12 +2176,16 @@ const Sprite* MapRenderer::drawBuilding(const game::World& w, const game::Buildi
         const int n = sprites_.artPack()->lifeFrames(mainFrame, hv);
         const auto& sd = w.sides()[bld.side];
         const bool powered = b.powerConsumption < 0 || sd.powerDemand <= 0 || sd.powerPercent >= 100;
+        // Life frame 0 (optional): the moving parts at rest, left out of the main frame (the Emperor lion's flags:
+        // an overlay cannot erase a flag baked into the main frame, so a waving flag over open ground showed twice).
+        // It is drawn whenever no other life frame is, also without power.
+        int k = 0;
         if (n > 1 && powered) {
             const double clock = effectClock_ >= 0 ? effectClock_ : double(w.gameTicks());
-            const int k = int((static_cast<long long>(clock / 2.0) + bld.index * 3) % n);
-            if (const Sprite* lsp = k > 0 ? sprites_.get(hv + ArtPack::lifeFrame(mainFrame, k), house, greyFlash) : nullptr)
-                blit(*lsp, float(anchorX + shiftX - lsp->frame->x), float(anchorY + shiftY - lsp->frame->y), cam, flash);
+            k = int((static_cast<long long>(clock / 2.0) + bld.index * 3) % n);
         }
+        if (const Sprite* lsp = sprites_.get(hv + ArtPack::lifeFrame(mainFrame, k), house, greyFlash))
+            blit(*lsp, float(anchorX + shiftX - lsp->frame->x), float(anchorY + shiftY - lsp->frame->y), cam, flash);
     }
     // A redesigned building with fx_weld anchors (rendered pack): weld flashes in its new works
     // instead of the original overlay, which was painted for the original art.
@@ -2233,6 +2327,48 @@ void MapRenderer::drawCollapsed(const Sprite& sp, float worldX, float worldY, co
     }
 }
 
+void MapRenderer::drawInfantryTile(int tile, float x, float y, const Camera& cam, float opacity,
+                                   bool translucent, float light) {
+    const auto& sheet = *infantrySheet;
+    const float z = cam.zoom * infantryScale;
+    const float sx = x * cam.zoom - std::round(cam.x * cam.zoom);
+    const float sy = (y + kInfantryFootY) * cam.zoom - std::round(cam.y * cam.zoom);
+    auto draw = [&](bool shadow, SDL_FRect dst, float alpha) {
+        alpha *= opacity;
+        const auto xy = sheet.source(tile, shadow);
+        const SDL_FRect src{float(xy.x), float(xy.y), float(sheet.pitch), float(sheet.pitch)};
+        // Premultiplied coverage. The roof takes light off the uniform, leaving
+        // it opaque. The projected shadow weakens as it enters the same shade.
+        const float colour = alpha * light;
+        if (shadow) alpha *= light;
+        SDL_SetTextureColorModFloat(sheet.texture, colour, colour, colour);
+        SDL_SetTextureAlphaModFloat(sheet.texture, alpha);
+        SDL_RenderTexture(r_, sheet.texture, &src, &dst);
+    };
+    if (!translucent) {
+        const bool mask = silMode_ == SilMode::Collect;
+        const float k = shadowWarp_.active ? shadowWarp_.silhouette : 0;
+        const float darkness = shadowWarp_.active ? shadowWarp_.dark : .48f;
+        const float alpha = mask ? 1.f : darkness * (silMode_ == SilMode::Skip ? 1 - k : 1);
+        const float s = InfantrySheet::span;
+        if (alpha > .001f) {
+            const SDL_FRect dst{sx + (sheet.offsetX() - s * .5f) * z, sy + (sheet.offsetY() - s * .5f) * z, s * z, s * z};
+            if (mask || z < 1.f) {
+                draw(true, dst, alpha);
+            } else {
+                // At Day the terrain mask is off. Soften the small ground shadow here.
+                const float r = .39f * z;
+                draw(true, dst, alpha * .45f);
+                for (auto tap : {SDL_FPoint{r, 0}, SDL_FPoint{-r, 0}, SDL_FPoint{0, r}, SDL_FPoint{0, -r}})
+                    draw(true, {dst.x + tap.x, dst.y + tap.y, dst.w, dst.h}, alpha * .16f);
+            }
+        }
+    }
+    if (silMode_ == SilMode::Collect) return;
+    const auto r = InfantrySheet::target(sx, sy, z);
+    draw(false, {r.x, r.y, r.size, r.size}, translucent ? .5f : 1.f);
+}
+
 void MapRenderer::drawUnit(const game::World& w, const game::Unit& unit, const Camera& cam) {
     const auto& u = templates_.bin.units[unit.type];
     // Sandworms never get a sprite: unitArt is -1 and they keep NOT_DRAWN (0x200000) from
@@ -2267,6 +2403,14 @@ void MapRenderer::drawUnit(const game::World& w, const game::Unit& unit, const C
         flash = Blend::Half;
     }
     if (greyFlash) flash = Blend::Normal;
+    if (u.isInfantry && infantrySheet && !classicSelection) {
+        const auto slot = infantrySheet->slot(unit.side, unit.index);
+        if (slot.tile >= 0) {
+            if (slot.alpha > 0)
+                drawInfantryTile(slot.tile, ax, ay - slot.door.inset(), cam, slot.alpha, flash == Blend::Half, slot.door.light());
+            return;
+        }
+    }
 
     // Infantry size (infantryScale): blitUnit grows this soldier's frames about his feet.
     struct UnitScale {
@@ -2486,7 +2630,9 @@ void MapRenderer::drawHealthBars(const game::World& w, const Camera& cam) {
             const auto& t = templates_.bin.buildings[b.type];
             if (t.specialBehavior == game::building_behaviour::kConcrete || t.hitPoints == 0) continue;
             const float frac = std::clamp(float(b.health) / float(t.hitPoints), 0.f, 1.f);
-            if (!b.selected && (healthBars == 0 || (healthBars < 3 && frac >= 1.0f))) continue;  // 1/2 damaged, 3 always
+            // 1/2 damaged, 3 always, 4 the hovered one (render/selection.hpp healthBarShown)
+            const bool hovered = hoverBuildingSide == b.side && hoverBuilding == i;
+            if (!healthBarShown(healthBars, false, b.selected, frac < 1.0f, hovered)) continue;
             // The whole footprint (tilesOccupiedAll: the art including its skirt rows), the same
             // box for every building type; the bar centred over it at the top of the drawn art
             // (the original anchors its box there too: Y - main.yoff, rendering.md §3).
@@ -2566,14 +2712,15 @@ void MapRenderer::drawHealthBars(const game::World& w, const Camera& cam) {
                 const float h = std::round(half * zoom);
                 drawGroupBadge(r_, groupFont, grp, cx - h - std::round(2 * z), cy - h - std::round(5 * z) + std::round(1.5f * z), z);
             }
-        if (healthBars < 2) continue;  // units: 2 = damaged ones, 3 = all
+        if (healthBars < 2) continue;  // units: 2 = damaged ones, 3 = all, 4 = the hovered one
         for (int i = side.firstUnit; i >= 0; i = side.nextObject(i)) {
             const auto& u = side.units[i];
             if (!u.alive || u.selected || (u.flags & 0x1200100) || u.state == game::UnitState::Dead) continue;
             if ((u.flags & 0x4) && u.side != playerSide) continue;  // cloaked enemies
             const auto& t = templates_.bin.units[u.type];
             if (t.hitPoints == 0) continue;
-            if (healthBars == 2 && u.health >= t.hitPoints) continue;
+            const bool hovered = hoverUnitSide == u.side && hoverUnit == i;
+            if (!healthBarShown(healthBars, true, false, u.health < t.hitPoints, hovered)) continue;
             float bx = unitPx(u.posX), by = unitPx(u.posY - u.posZ), half = t.isInfantry ? 9.0f : 14.0f;
             if (t.isInfantry) infantryBox(bx, by, infantryScale, bx, by, half);
             const float cx = std::round(bx * zoom - ox);

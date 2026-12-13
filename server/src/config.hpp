@@ -29,6 +29,7 @@ struct ServerConfig {
     int controlPerS = 20;                // other requests per IP per second (lists, keepalives, ...)
     int controlBurst = 60;
     int joinAttemptsPerMin = 20;         // new joins / failed joins per IP per minute (room-code guessing)
+    int maxTrackedIps = 50000;           // addresses with rate-limit state at once (bounds memory under spoofed floods)
     std::string statsFile;               // aggregate game statistics, JSON ("" = kept in memory only; restarts reset them)
     bool logIps = false;                 // IP addresses in the log (default: never written)
     bool verbose = false;                // one line per room event

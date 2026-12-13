@@ -179,7 +179,8 @@ World::World(int width, int height, Rules rules, int mySide)
 }
 
 World::World(const formats::MapFile& map, const formats::MisFile& mission, const formats::TileAtr& tileAtr,
-             const formats::TileData& tileData, Rules rules, int mySide, int scriptSide, int difficultyLevel)
+             const formats::TileData& tileData, Rules rules, int mySide, int scriptSide, int difficultyLevel,
+             int yourHouse)
     : width_(map.width), height_(map.height), rules_(rules), mySide_(mySide & 7) {
     difficulty = std::clamp(difficultyLevel, 0, 2);  // gDifficultyLevel, read by ActivateAI (initEconomy)
     cells_.resize(static_cast<std::size_t>(width_) * height_);
@@ -190,6 +191,7 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
         setupPlayAs(mission);
     }
     loadMissionEvents(mission);   // Mission__LoadObjectives: events, conditions, timer
+    if (yourHouse >= 0) setupYourHouse(yourHouse);  // "Your house" (not original): no RNG, before the map objects
     spawnMapObjects(map, tileAtr, tileData);
     if (ext_.active) extInitMap(map, tileAtr);  // community patch: backup tiles (setupmapstuff.c)
     initEconomy(true);
@@ -204,6 +206,14 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
              const formats::TileData& tileData, Rules rules, const SkirmishSetup& setup)
     : width_(map.width), height_(map.height), rules_(rules), mySide_(0) {
     skirmish = true;
+    // The Sardaukar drop (not original): an Emperor side in this skirmish / multiplayer game gets the palace power's
+    // template (before anything reads the templates; no RNG).
+    {
+        bool emperor = setup.playerHouse == kSkirmishEmperor;
+        for (const auto& h : setup.humans) emperor = emperor || h.house == kSkirmishEmperor;
+        for (int h : setup.aiHouses) emperor = emperor || h == kSkirmishEmperor;
+        if (emperor) addSardaukarDropTemplate();
+    }
     netWorms_ = setup.worms != 0;
     difficulty = setup.difficulty;
     // Game__MainLoopFrame: srand, then the colour loop (draws rand), then Game_Init.
@@ -220,6 +230,11 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
         rules_.unlimitedObjects = (setup.mpRules & mp_rules::kUnlimitedUnits) != 0;  // lobby rule, not the caller's
         setMpRules(setup.mpRules);
     }
+    // Computer players with a colour chosen in the lobby (not original; none = the original's draws).
+    for (std::size_t i = 0; i < setup.aiColors.size(); ++i) {
+        const std::size_t side = static_cast<std::size_t>(humans) + i;
+        if (side < fixedColours.size() && setup.aiColors[i] >= 0) fixedColours[side] = setup.aiColors[i] & 7;
+    }
     assignSkirmishColours(fixedColours, setup.humans.empty() ? 1 : humans);
     if (setup.crates) {  // CratesPerPlayer: only with more than one network player
         const formats::Vars& v = vars();
@@ -231,18 +246,26 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
         Side& side = sides_[s];
         side.techLevel = setup.techLevel & 0xFF;
         std::uint32_t credits = setup.startingCredits;
-        if (!isHuman(s)) credits = difficulty == 1 ? 0x2904u : difficulty == 2 ? 14000u : 7000u;
+        if (!isHuman(s)) {
+            const std::size_t ai = static_cast<std::size_t>(s - humans);
+            if (s >= humans && ai < setup.aiDifficulties.size() && setup.aiDifficulties[ai] >= 0)
+                setSideDifficulty(s, std::clamp(setup.aiDifficulties[ai], 0, 2));
+            const int level = sideDifficulty(s);
+            credits = level == 1 ? 0x2904u : level == 2 ? 14000u : 7000u;
+        }
         side.startingCredits = credits;
         side.cash = static_cast<std::int32_t>(credits);
     }
     sides_[mySide_].house = setup.playerHouse;  // UNCERTAIN: other non-AI sides keep the .MIS house
     for (int h = 0; h < static_cast<int>(setup.humans.size()) && h < kMaxSides; ++h)
-        sides_[h].house = std::clamp(setup.humans[static_cast<std::size_t>(h)].house, 0, 2);
-    if (!setup.humans.empty()) applyTeams(setup, humans);
+        sides_[h].house = skirmishHouseValid(setup.humans[static_cast<std::size_t>(h)].house) ? setup.humans[static_cast<std::size_t>(h)].house : 0;
+    if (!setup.humans.empty() || setup.playerTeam != 0 || !setup.aiTeams.empty()) applyTeams(setup, humans);
     aiInit(&mission);
     timerValue_ = mission.timeLimit;  // (MP maps have no events)
     spawnMapObjects(map, tileAtr, tileData, &setup);
     initEconomy(true);
+    // Co-op skirmish (not original): the lobby's "Enemy strength" for the computer players (one shared base).
+    if (setup.coopSkirmish && mp_.active) coopScaleEnemies(mp_rules::enemyStrengthOf(setup.mpRules), false);
     gameTicks_ = 0;
 }
 
@@ -309,6 +332,24 @@ void World::orderAttackTile(int side, int unitIndex, int tileX, int tileY) {
 
 const Unit* World::unitAt(int pixelX, int pixelY, int& sideOut, int& indexOut) const {
     return getUnitOnTile(pixelX, pixelY, sideOut, indexOut, false);
+}
+
+int World::selectedUnitNear(int side, int pixelX, int pixelY, int radius) const {
+    if (side < 0 || side >= kMaxSides) return -1;
+    int us = -1, ui = -1;
+    if (const Unit* u = unitAt(pixelX, pixelY, us, ui); u && us == side && u->selected && !(u->flags & kExcluded)) return ui;
+    const Side& s = sides_[side];
+    int best = -1, bestD = radius + 1;
+    for (int i = s.firstUnit; i != -1; i = s.nextObject(i)) {
+        const Unit& u = s.units[i];
+        if (!u.selected || !u.alive || u.state == UnitState::Dead || (u.flags & kExcluded)) continue;
+        const int d = std::max(std::abs(fixToPixel(u.posX) - pixelX), std::abs(fixToPixel(u.posY) - pixelY));
+        if (d < bestD) {
+            bestD = d;
+            best = i;
+        }
+    }
+    return best;
 }
 
 // GetBuildingOnTile_0 0x4a5640: the owner's (cell flags & 7) first non-concrete building
@@ -529,6 +570,8 @@ void World::processOrder(const Order& o) {
         processBuildingAttackOrder(o);
         return;
     case Order::AttackMove: processAttackMoveOrder(o); return;  // not original (attack_move.cpp)
+    case Order::GiveUnits: processGiveUnits(o); return;        // not original (transfer.cpp)
+    case Order::SendCredits: processSendCredits(o); return;    // not original (transfer.cpp)
     default: break;
     }
     if (o.kind >= Order::CheatSetCredits) {  // not original (cheats.cpp)
@@ -541,6 +584,10 @@ void World::processOrder(const Order& o) {
     }
     Unit* u = unit(o.side, o.unitIndex);
     if (!u) return;
+    // A refinery / repair pad slot is kept in the unit and followed later: only none or a slot of the pool.
+    if ((o.kind == Order::DockRefinery || o.kind == Order::RepairUnit) && o.targetIndex != kNoIndex &&
+        (o.targetIndex < 0 || o.targetIndex >= sides_[o.side].poolSize()))
+        return;
     if (!attackMoves_.empty()) cancelAttackMove(o.side, o.unitIndex);  // a new order ends an attack-move
     if (o.kind == Order::DockRefinery) {  // case 4 (0x17): harvesters go to the given refinery
         if (unitCanTakeOrders(u, true) && unitTemplate(*u).specialBehavior == behaviour::kHarvester &&
@@ -693,6 +740,7 @@ void World::tick() {
     ++gameTicks_;  // main loop 0x449a5e: before the model update
     sounds_ = std::move(uiSounds_);  // speech of UI clicks since the last tick
     uiSounds_.clear();
+    transfers_.clear();
     std::erase_if(shots_, [&](const ShotEvent& e) { return e.tick + std::uint32_t(e.delay) + kShotEventTicks < gameTicks_; });
     if (mp_.active) applyMpRules();  // lobby rules: no frontend setting can change them
     if (timerValue_ != -1) --timerValue_;  // _gTimerValue
@@ -725,6 +773,7 @@ void World::tick() {
         updatePickupQueue(s);  // FUN_0046d180
         updateStarport(s);     // FUN_0046ddc0
         updateDeliveries(s);   // FUN_0046def0
+        if (imperialPerks(s.id)) updateImperialTribute(s);  // not original
     }
     setDeadOrder();   // Map__SetDeadOrder 0x44c520
     updateGameEnd();  // win/lose block
@@ -1357,6 +1406,45 @@ void World::updateParticles() {
     }
 }
 
+// The meal of state 27 (case 0x19): the victim dies without DestroyUnit (no debris), its side's lost counters, the
+// worm digests (+0x25 = 0x32, state 28), the worm's death explosion sound, WORMATTACK for the victim's owner, the
+// explosions deathExplosion and +1 at the worm, meals (+0x29) + 1.
+void World::wormSwallow(Unit& u, Unit& v, int vs) {
+    const auto& t = unitTemplate(u);
+    unitAdjustState(v, UnitState::Dead);  // swallowed: no DestroyUnit, no debris
+    ++sides_[vs].unitsLost;
+    ++sides_[vs].unitsLostPerType[v.type];
+    u.animDelay = 0x32;
+    u.flags &= ~kCloaked;
+    unitAdjustState(u, UnitState::Eating);
+    const int px2 = u.posX / 65536, py2 = u.posY / 65536;
+    const int de = t.deathExplosion;
+    if (de >= 0 && static_cast<std::size_t>(de) < explosionCount())
+        playSound(explosionTemplate(de).sound, px2 / 32, py2 / 32);
+    mentat(vs, "WORMATTACK", true);
+    addExplosion(u.side, static_cast<std::uint8_t>(de), px2, py2, 0);
+    addExplosion(u.side, static_cast<std::uint8_t>(de + 1), px2, py2, 0);
+    ++u.byte29;  // units eaten
+}
+
+// "Worms eat thumpers" (not original): the first working thumper (state 32, on sand, settled on its tile) on the
+// worm's tile or one of the 8 around it; sides 0..7, each in its unit update order. Null = none.
+Unit* World::thumperNextToWorm(const Unit& worm, int& sideOut) {
+    for (int s = 0; s < kMaxSides; ++s) {
+        Side& S = sides_[s];
+        for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
+            Unit& v = S.units[i];
+            if (!v.alive || v.state != UnitState::Thumpering || v.posSteps != 0) continue;
+            if (unitTemplate(v).specialBehavior != behaviour::kThumper) continue;
+            if (std::abs(v.blockFromX - worm.blockFromX) > 1 || std::abs(v.blockFromY - worm.blockFromY) > 1) continue;
+            if (!inBounds(v.blockFromX, v.blockFromY) || !(cell(v.blockFromX, v.blockFromY).flags & kSand)) continue;
+            sideOut = s;
+            return &v;
+        }
+    }
+    return nullptr;
+}
+
 // State 27 (case 0x19).
 void World::updateWormWandering(Unit& u) {
     const auto& t = unitTemplate(u);
@@ -1369,25 +1457,33 @@ void World::updateWormWandering(Unit& u) {
         int vs = 0, vi = 0;
         Unit* v = getUnitOnTile(u.blockFromX << 5, u.blockFromY << 5, vs, vi, false);
         if (!v || unitTemplate(*v).isInfantry) {
+            // "Worms eat thumpers" (not original): on arriving on or next to a working thumper the worm first waits
+            // kWormThumperDelay ticks in state 28 (+0x25 as the countdown; the thumper it waits for is marked in
+            // rememberX / Y as 0x1000 + index / side, values no tile coordinate takes). Back here after the wait,
+            // still next to that thumper, it swallows it. Without the rule it keeps going back and forth between
+            // states 27 and 28 there, as the original.
+            int ts = 0;
+            if (Unit* th = wormsEatThumpers_ ? thumperNextToWorm(u, ts) : nullptr) {
+                if (u.rememberX == kWormWaitMark + th->index && u.rememberY == kWormWaitMark + ts) {
+                    u.rememberX = u.blockFromX;
+                    u.rememberY = u.blockFromY;
+                    wormSwallow(u, *th, ts);
+                    th->deadStateTimer = 0;  // swallowed whole: no infantry death animation, gone next tick
+                } else {
+                    u.rememberX = kWormWaitMark + th->index;
+                    u.rememberY = kWormWaitMark + ts;
+                    u.flags &= ~kCloaked;
+                    u.animDelay = static_cast<std::uint8_t>(kWormThumperDelay);
+                    unitAdjustState(u, UnitState::Eating);
+                }
+                return;
+            }
             u.flags &= ~kCloaked;
             u.animDelay = 0;
             unitAdjustState(u, UnitState::Eating);
             return;
         }
-        unitAdjustState(*v, UnitState::Dead);  // swallowed: no DestroyUnit, no debris
-        ++sides_[vs].unitsLost;
-        ++sides_[vs].unitsLostPerType[v->type];
-        u.animDelay = 0x32;
-        u.flags &= ~kCloaked;
-        unitAdjustState(u, UnitState::Eating);
-        const int px2 = u.posX / 65536, py2 = u.posY / 65536;
-        const int de = t.deathExplosion;
-        if (de >= 0 && static_cast<std::size_t>(de) < explosionCount())
-            playSound(explosionTemplate(de).sound, px2 / 32, py2 / 32);
-        mentat(vs, "WORMATTACK", true);
-        addExplosion(u.side, static_cast<std::uint8_t>(de), px2, py2, 0);
-        addExplosion(u.side, static_cast<std::uint8_t>(de + 1), px2, py2, 0);
-        ++u.byte29;  // units eaten
+        wormSwallow(u, *v, vs);
         return;
     }
     if (u.routeMode == 0) {
@@ -1688,6 +1784,10 @@ void World::specialWeapon(int side, int beh, int tileX, int tileY) {
         launchDeathHand(side, x, y);
         return;
     }
+    if (beh == behaviour::kSardaukarDrop) {
+        launchSardaukarDrop(side, std::clamp(tileX & 0xffff, 0, width_ - 1), std::clamp(tileY & 0xffff, 0, height_ - 1));
+        return;
+    }
     if (beh == behaviour::kOrnithopter) {
         int hx = 0, hy = 0;
         homeViewPosition(side, hx, hy);
@@ -1776,6 +1876,19 @@ void World::launchOrnithopters(int side, int homeX, int homeY, int tx, int ty) {
         o.facing = dir;
         o.facingTurret = dir;
     }
+}
+
+// The Sardaukar drop (not original; docs/play-as.md "Sardaukar drop"): one carryall delivery (as a .MIS Reinforcement
+// event: startReinforcement, from the nearest map edge) brings kSardaukarDropSquad of the side's Sardaukar to the tile;
+// the carryall's arrival plays "Reinforcements have arrived" (updateDeliveries).
+void World::launchSardaukarDrop(int side, int tileX, int tileY) {
+    const Side& S = sides_[side & 7];
+    if (sardaukarIconType_ < 0) return;
+    const int type = sideVersionOfUnit(S, rules_.templates->bin.units[sardaukarIconType_].unitGroup, false);
+    if (type < 0) return;
+    std::array<std::uint8_t, kSardaukarDropSquad> squad{};
+    squad.fill(static_cast<std::uint8_t>(type));
+    startReinforcement(side, tileX & 0xff, tileY & 0xff, squad.data(), kSardaukarDropSquad, 0, 1);
 }
 
 // FUN_0049e860: the missile (groupIds[19]) starts at the primary palace (+0x260aa, exit point 2

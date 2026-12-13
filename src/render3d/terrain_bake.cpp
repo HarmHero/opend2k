@@ -27,6 +27,12 @@ constexpr double kTexelBudget = 48.0 * 1024 * 1024;
 constexpr float kEyeHeight = 4000.0f;  // orthographic camera height above the ground (world px)
 // Detail tiles: memory budget (MB) and texels baked per frame while zoomed in.
 constexpr int kDetailBudgetMB = 160;
+constexpr int kDetailBudgetMBLowPower = 64;  // Android (the GPU shares 2-12 GB of RAM with everything else)
+#if defined(__ANDROID__)
+constexpr bool kLowPowerGpuPlatform = true;
+#else
+constexpr bool kLowPowerGpuPlatform = false;
+#endif
 constexpr std::uint64_t kDetailTexelsPerFrame = 1u << 20;
 // A resident tile no view has used for this many frames is freed (~15-30 s).
 constexpr std::uint64_t kTileIdleFrames = 1800;
@@ -88,7 +94,7 @@ bool TerrainBaker::init() {
     // frame (a 4 x 4-cell tile at 256 texels per cell is 1 M texels).
     detailOff_ = SDL_getenv("D2K_BAKE_DETAIL") && std::atoi(SDL_getenv("D2K_BAKE_DETAIL")) == 0;
     bakeTest_ = SDL_getenv("D2K_BAKE_TEST") != nullptr;
-    detailBudget_ = std::size_t(kDetailBudgetMB) << 20;
+    detailBudget_ = std::size_t(kLowPowerGpuPlatform ? kDetailBudgetMBLowPower : kDetailBudgetMB) << 20;
     if (const char* e = SDL_getenv("D2K_BAKE_DETAIL_MB")) detailBudget_ = std::size_t(std::clamp(std::atoi(e), 8, 2048)) << 20;
     detailTexelsPerFrame_ = kDetailTexelsPerFrame;
     if (const char* e = SDL_getenv("D2K_BAKE_DETAIL_FRAME"))
@@ -106,8 +112,10 @@ bool TerrainBaker::init() {
                                                  dsUse | SDL_GPU_TEXTUREUSAGE_SAMPLER)
                         ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT
                         : SDL_GPU_TEXTUREFORMAT_D16_UNORM;
-    // 4x MSAA: clean rock silhouettes from above.
-    if (SDL_GPUTextureSupportsSampleCount(dev_, colorFormat_, SDL_GPU_SAMPLECOUNT_4) &&
+    // 4x MSAA: clean rock silhouettes from above. Not on Android: the multisampled colour + depth
+    // targets are real allocations there (~130 MB for a 2048 px chunk, on 2-4 GB phones / TVs where
+    // the GPU shares the RAM) and the 4x fill rate is what phone GPUs lack most.
+    if (!kLowPowerGpuPlatform && SDL_GPUTextureSupportsSampleCount(dev_, colorFormat_, SDL_GPU_SAMPLECOUNT_4) &&
         SDL_GPUTextureSupportsSampleCount(dev_, depthFormat_, SDL_GPU_SAMPLECOUNT_4))
         samples_ = SDL_GPU_SAMPLECOUNT_4;
     designed_ = DesignedTerrain::create(dev_, colorFormat_, depthFormat_, samples_);
@@ -294,6 +302,30 @@ Mat4 TerrainBaker::fitLight(float x0, float z0, float x1, float z1, float& depth
     return orthoRH(lx0 - pad, lx1 + pad, ly0 - pad, ly1 + pad, std::max(1.0f, zn - 1), zf + 1) * view;
 }
 
+// Every chunk, a few per command buffer, each waited for before the next: one submission of the
+// whole map (each chunk renders its own 2048^2 sun shadow map and the chunk at 4x MSAA) took ~0.15 s
+// on desktop GPUs but many seconds on phone / TV GPUs (Mali-G52), longer than the driver's GPU job
+// timeout: VK_ERROR_DEVICE_LOST (issue #73) or a hung device. Same draws, same result.
+bool TerrainBaker::bakeAllChunks() {
+    for (std::size_t first = 0; first < chunks_.size(); first += kChunksPerSubmit) {
+        std::vector<Job> jobs;
+        for (std::size_t i = first; i < std::min(chunks_.size(), first + kChunksPerSubmit); ++i) {
+            const Chunk& c = chunks_[i];
+            jobs.push_back({&chunks_[i], c.cx0, c.cy0, c.cx0 + c.cw, c.cy0 + c.ch});
+        }
+        SDL_GPUCommandBuffer* cmd = gpuAcquire(dev_, "Terrain bake");
+        if (!cmd) return false;
+        bake(cmd, jobs);
+        for (const Job& j : jobs) j.s->dx1 = j.s->dx0;  // clean
+        SDL_GPUFence* fence = gpuSubmitWithFence(cmd, "Terrain bake");
+        if (fence) {
+            SDL_WaitForGPUFences(dev_, true, &fence, 1);
+            SDL_ReleaseGPUFence(dev_, fence);
+        }
+    }
+    return true;
+}
+
 bool TerrainBaker::update(const game::World& w, const render::TileAtlas* atlas) {
     const Uint64 t0 = SDL_GetTicksNS();
     // A new map / atlas: full build (a failed build is not retried until one of them changes).
@@ -323,20 +355,7 @@ bool TerrainBaker::update(const game::World& w, const render::TileAtlas* atlas) 
             return false;
         }
         const double cpuMs = double(SDL_GetTicksNS() - t0) / 1e6;
-        std::vector<Job> all;
-        for (std::size_t i = 0; i < chunks_.size(); ++i) {
-            const Chunk& c = chunks_[i];
-            all.push_back({&chunks_[i], c.cx0, c.cy0, c.cx0 + c.cw, c.cy0 + c.ch});
-        }
-        SDL_GPUCommandBuffer* cmd = gpuAcquire(dev_, "Terrain bake");
-        if (!cmd) return false;
-        bake(cmd, all);
-        for (Chunk& c : chunks_) c.dx1 = c.dx0;  // clean
-        SDL_GPUFence* fence = gpuSubmitWithFence(cmd, "Terrain bake");
-        if (fence) {
-            SDL_WaitForGPUFences(dev_, true, &fence, 1);
-            SDL_ReleaseGPUFence(dev_, fence);
-        }
+        if (!bakeAllChunks()) return false;
         buildMs_ = double(SDL_GetTicksNS() - t0) / 1e6;
         SDL_Log("Terrain: Designed%s (2D) %dx%d cells, %d chunks of %d px (%d px per cell, %dx MSAA): build %.0f ms "
                 "(CPU %.0f, GPU bake %.0f)",
@@ -373,19 +392,7 @@ bool TerrainBaker::update(const game::World& w, const render::TileAtlas* atlas) 
     // the build: one pause), drop the detail tiles (re-baked for the view on this frame's draw).
     if (relight_) {
         applyLight();
-        std::vector<Job> all;
-        for (std::size_t i = 0; i < chunks_.size(); ++i) {
-            const Chunk& c = chunks_[i];
-            all.push_back({&chunks_[i], c.cx0, c.cy0, c.cx0 + c.cw, c.cy0 + c.ch});
-        }
-        if (SDL_GPUCommandBuffer* cmd = gpuAcquire(dev_, "Terrain bake")) {
-            bake(cmd, all);
-            for (Chunk& c : chunks_) c.dx1 = c.dx0;  // clean
-            if (SDL_GPUFence* fence = gpuSubmitWithFence(cmd, "Terrain bake")) {
-                SDL_WaitForGPUFences(dev_, true, &fence, 1);
-                SDL_ReleaseGPUFence(dev_, fence);
-            }
-        }
+        bakeAllChunks();
         releaseTiles();
         syncDetail_ = true;
         SDL_Log("Terrain: re-baked under a new light in %.0f ms", double(SDL_GetTicksNS() - t0) / 1e6);

@@ -73,7 +73,7 @@ struct Flare {
 // Emission strength of a building's glowing surfaces (docs/3d-models.md "Emission": the redesigned models'
 // lamps, cyan louvres, lit windows; 3D model_fs, 2D the frames' .glow.png): 0 without lamps (Day + Classic:
 // unchanged), about 0.35 by day with Modern lighting, 1.2 at night; off while building up, being sold or
-// destroyed, flickering below half health; off without power and flickering dim on low power, except the
+// destroyed, flickering below half health; off without power and dimmed on low power (a slow brownout sag every few seconds), except the
 // wind traps, whose cores pulse with the energy they make. time: effect seconds.
 // dayPulse (3D models): the wind trap's pulse also reads by day - it follows the rhythm of the original's
 // working animation (the building's animation counter) and adds up to ~0.5 on its peaks when the lamps

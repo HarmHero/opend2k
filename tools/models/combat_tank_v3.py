@@ -941,9 +941,11 @@ def export_material(images, mr, scratch):
     return m
 
 
-def bake_and_merge(objs, size, samples=24):
+def bake_and_merge(objs, size, samples=24, *, surfaces=None):
     """Bake all non-HOUSE materials into one atlas material "body" and remap the slots."""
     procs = procedural_materials()
+    if surfaces:
+        procs.update(surfaces)
     uv_unwrap(objs, margin=0.003)
     images = V2.bake_atlas(objs, procs, size, samples)
     mr = pack_mr(images, size)

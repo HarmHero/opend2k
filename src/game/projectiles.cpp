@@ -170,9 +170,19 @@ int World::addBullet(int side, int w, int delay, int firer, int srcX, int srcY, 
     b.homingIndex = homingIndex & 0xffff;
     b.homingSide = static_cast<std::int8_t>(homingSide);
     const int dx = b.targetX - px16(b.posX), dy = b.targetY - px16(b.posY);
-    const int dist = static_cast<int>(std::sqrt(static_cast<double>(dx * dx + dy * dy)));
+    // The original's 32-bit integer math wraps (imul / shl). A target far off the map (a bad coordinate, e.g. firing on
+    // after the target's side was defeated) overflowed these as C++ int, which is undefined behaviour: Apple clang
+    // Release, Debug and MSVC built different bullets and a co-op game desynced (owner 2026-12-13, O7V1 tick 7868).
+    // Wrap explicitly (as x86 does); a negative wrapped square gives the x87 "integer indefinite" 0x80000000.
+    const std::int32_t sq = static_cast<std::int32_t>(static_cast<std::uint32_t>(dx) * static_cast<std::uint32_t>(dx) +
+                                                      static_cast<std::uint32_t>(dy) * static_cast<std::uint32_t>(dy));
+    const std::int32_t dist = sq < 0 ? INT32_MIN : static_cast<std::int32_t>(std::sqrt(static_cast<double>(sq)));
     const std::uint32_t speed = wt.projectileSpeed ? wt.projectileSpeed : 1;  // (division by zero otherwise)
-    std::int32_t steps = static_cast<std::int32_t>(dist << 16) / static_cast<std::int32_t>(speed);
+    auto wrapDiv = [](std::uint32_t num, std::uint32_t den) {  // signed 32-bit idiv of wrapped operands
+        const std::int64_t n = static_cast<std::int32_t>(num), d = static_cast<std::int32_t>(den);
+        return d == 0 ? std::int32_t{0} : static_cast<std::int32_t>(static_cast<std::uint32_t>(n / d));
+    };
+    std::int32_t steps = wrapDiv(static_cast<std::uint32_t>(dist) << 16, speed);
     if (wt.flags & kRangeLimited) steps = static_cast<std::int32_t>((wt.range << 16) / speed);
     b.speed = speed;
     b.moveSteps = steps;
@@ -181,11 +191,11 @@ int World::addBullet(int side, int w, int delay, int firer, int srcX, int srcY, 
         if (!(wt.flags & kFalling)) return -1;
         b.speedX = b.speedY = 0;
     } else {
-        b.speedX = static_cast<std::int32_t>(speed * static_cast<std::uint32_t>(dx)) / dist;
-        b.speedY = static_cast<std::int32_t>(speed * static_cast<std::uint32_t>(dy)) / dist;
+        b.speedX = wrapDiv(speed * static_cast<std::uint32_t>(dx), static_cast<std::uint32_t>(dist));
+        b.speedY = wrapDiv(speed * static_cast<std::uint32_t>(dy), static_cast<std::uint32_t>(dist));
     }
     if (wt.flags & kArc) {
-        b.fallSpeed = steps * -0x2000 / 2;
+        b.fallSpeed = static_cast<std::int32_t>(static_cast<std::uint32_t>(steps) * 0xFFFFE000u) / 2;
         b.flags = wt.flags | kShadow;
     }
     if (b.flags & kFalling) {
@@ -195,7 +205,7 @@ int World::addBullet(int side, int w, int delay, int firer, int srcX, int srcY, 
         b.fallSpeed = 0;
         b.posZ = (fi < s.poolSize() && s.links[fi].kind == SlotKind::Unit) ? s.units[fi].posZ : 0;
     }
-    if (b.flags & kHoming) b.moveSteps = steps * 2;
+    if (b.flags & kHoming) b.moveSteps = static_cast<std::int32_t>(static_cast<std::uint32_t>(steps) * 2u);
     const int dirs = projectileDirections(w);
     if (dirs < 2 || (b.flags & kAnimated) || dirs > 32) {
         b.animFrame = b.dir = 0;

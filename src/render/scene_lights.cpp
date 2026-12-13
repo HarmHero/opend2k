@@ -59,6 +59,17 @@ float sputter(double t, float phase) {
     const bool dip = f < 0.08 || (f > 0.16 && f < 0.22);
     return dip ? 0.45f : 0.8f;
 }
+// Low power: a brownout - the lights stay steadily dimmed and every ~6-10 s (per building, so a base never blinks
+// in unison) they sag slowly for about a second and come back. Replaces a constant 4 Hz flicker, which looked bad
+// (owner 2026-12-09). Returns 0..1: 1 = the steady dimmed level, down to about 0.35 at the bottom of a sag.
+float brownout(double t, float phase) {
+    const double period = 6.0 + 4.0 * phase;
+    const double f = std::fmod(t + phase * period, period);  // seconds into this building's cycle
+    if (f > 1.1) return 1.0f;
+    const double x = f / 1.1;  // 0..1 through the sag: down quickly, back slowly
+    const double d = x < 0.3 ? x / 0.3 : 1.0 - (x - 0.3) / 0.7;
+    return static_cast<float>(1.0 - 0.65 * d * d * (3.0 - 2.0 * d));
+}
 float pulse(double t, float period, float phase) {
     return 0.5f + 0.5f * float(std::sin((t / period + phase) * 2 * kPi));
 }
@@ -580,7 +591,7 @@ float buildingGlow(const game::World& w, const formats::Templates& T, int s, int
     } else if (side.powerPercent == 0) {
         return 0;
     } else if (side.powerPercent < 100) {
-        k *= 0.22f + 0.22f * blink(time, 0.23f, 0.7f, ph);
+        k *= 0.36f * brownout(time, ph);  // steadily dimmed, now and then a slow sag
     }
     if (overlayBlink && !windTrap) {
         // models.ini glow = blink (a redesigned building whose original overlay is off, e.g. the Harkonnen
@@ -687,9 +698,9 @@ void SceneLights::addBuilding(const game::World& w, int s, int i, float k, doubl
         }
         return;
     }
-    // Under construction (build-up running): no lamps yet. Low power: dimmed and flickering.
+    // Under construction (build-up running): no lamps yet. Low power: dimmed, with a slow brownout sag now and then.
     float kk = k;
-    if (side.powerPercent < 100) kk *= 0.35f + 0.25f * blink(time, 0.23f, 0.7f, hashPhase(i, s));
+    if (side.powerPercent < 100) kk *= 0.5f * brownout(time, hashPhase(i, s));
     const float ph = hashPhase(s * 131 + i, b.type);
     constexpr float kB = 1.25f;  // building pools: lit doors, bays and windows read at night
     auto at = [&](float fx, float fy, float& ox, float& oy) {

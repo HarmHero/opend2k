@@ -36,6 +36,7 @@ class Bloom;
 class OrderFeedback;
 class Hdr;
 struct SceneLight;
+struct InfantrySheet;
 
 struct Camera {
     float x = 0, y = 0;  // world pixels at the top-left of the view
@@ -89,7 +90,9 @@ public:
     // Enhanced (classicSelection off): health bars. 0 Selected (selected units and buildings
     // only), 1 Damaged (also buildings below full health), 2 Always (every building and unit).
     // A selected building always shows corner brackets and its bar.
-    int healthBars = 3;  // Settings::healthBars: 0 selected, 1 damaged buildings, 2 + damaged units, 3 always
+    int healthBars = 3;  // Settings::healthBars: 0 selected, 1 damaged buildings, 2 + damaged units, 3 always, 4 + hover
+    // Mode 4 ("Selected + hover"): the object under the pointer (side, pool index; -1 = none), set per frame by Session.
+    int hoverUnitSide = -1, hoverUnit = -1, hoverBuildingSide = -1, hoverBuilding = -1;
     // Enhanced (Settings::groupNumbers): own units' control-group badges. 0 off, 1 selected units,
     // 2 every grouped unit; drawn with groupFont (the UI's Play font; nullptr = none).
     int groupNumbers = 0;
@@ -101,6 +104,7 @@ public:
     // sprites drawn this much bigger about the soldier's feet (kInfantryFootY under the unit position); the
     // selection box, health bar and group badge follow (infantryBox). Render only.
     float infantryScale = 1.0f;
+    const InfantrySheet* infantrySheet = nullptr;
     // The soldier's ground contact below the unit position (world px): the pivot the infantry scale grows about,
     // so the feet stay where they were and the figure grows upwards.
     static constexpr float kInfantryFootY = 4.0f;
@@ -129,7 +133,7 @@ public:
     // templates, then (each call) the groups of every unit / building in the world for its house.
     void enableArtPrefetch();
     // view (world px x0, y0, x1, y1; nullptr = everything): only the objects there (touch profiles).
-    void prefetchArt(const game::World& w, const float* view = nullptr);
+    void prefetchArt(const game::World& w, const float* view = nullptr, const InfantrySheet* poses = nullptr);
     int effectParticles() const;
     // Time of day / Modern lighting (render/lighting.hpp; Enhanced only, nullptr = none - always
     // in the Original mode): the grade over the battlefield before the lights (the baked terrain
@@ -207,6 +211,7 @@ private:
     SDL_Texture* rockTex_ = nullptr;
     SDL_Texture* puffTex_ = nullptr;
     void drawUnit(const game::World& w, const game::Unit& u, const Camera& cam);
+    void drawInfantryTile(int tile, float x, float y, const Camera& cam, float opacity, bool translucent, float light);
     // Modern effects + "Vehicle wrecks": the charred hulks of destroyed vehicles (Effects::vehicleHulks), under the
     // live objects (docs/enhanced-graphics.md "Vehicle wrecks").
     void drawHulks(const game::World& w, const Camera& cam);
@@ -266,6 +271,12 @@ private:
     // Bloom: the battlefield up to the lights is drawn into sceneTex_ (view size), copied to the
     // target, and its bloom added.
     SDL_Texture* sceneTex_ = nullptr;
+    // Smooth zoomed-in tiles (render/terrain_composite.hpp): the visible cells at 1x, magnified as one block.
+    SDL_Texture* compTex_ = nullptr;
+    int compW_ = 0, compH_ = 0;
+    bool compFailed_ = false;
+    bool drawTerrainComposite(const game::World& s, int x0, int y0, int x1, int y1,
+                              float left, float top, float right, float bottom);
     bool sceneHdr_ = false;  // sceneTex_ is the half-float HDR target
     std::vector<SDL_Vertex> collapseV_;
     std::vector<int> collapseI_;

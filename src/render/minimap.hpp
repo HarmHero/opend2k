@@ -39,6 +39,8 @@ public:
               const std::vector<SDL_FPoint>* footprint = nullptr);
     // The placement draw() would use for `area` (map rectangle in screen pixels).
     SDL_FRect placement(const SDL_FRect& area) const;
+    // World pixels -> screen pixels in the last drawn placement (false before the first draw).
+    bool worldToScreen(float wx, float wy, float& sx, float& sy) const;
     // Converts a screen point inside the last drawn area to world pixels; false if outside.
     bool screenToWorld(float sx, float sy, float& wx, float& wy) const;
 
@@ -47,6 +49,7 @@ private:
     std::vector<formats::Rgba> tileColour_;
     const formats::HouseColours& colours_;
     SDL_Texture* tex_ = nullptr;
+    std::vector<formats::Rgba> px_;
     int w_ = 0, h_ = 0;
     float dx_ = 0, dy_ = 0, scale_ = 1;  // last drawn placement
 };

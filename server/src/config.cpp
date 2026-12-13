@@ -64,6 +64,7 @@ bool applyConfigValue(ServerConfig& c, const std::string& key, const std::string
         {"control_per_s", &c.controlPerS, 1, 100000},
         {"control_burst", &c.controlBurst, 1, 100000},
         {"join_attempts_per_min", &c.joinAttemptsPerMin, 1, 100000},
+        {"max_tracked_ips", &c.maxTrackedIps, 100, 10000000},
         {"simulate_latency_ms", &c.simulateLatencyMs, 0, 5000},
     };
     for (const IntKey& k : ints) {

@@ -33,11 +33,16 @@ struct ServerStats {
     std::uint64_t relayPackets = 0, relayBytes = 0, relayDropped = 0;
     std::uint64_t roomsCreated = 0, joins = 0, refusedJoins = 0, rateLimited = 0;
     int lobbiesOpen = 0, gamesRunning = 0;  // rooms still in the lobby / rooms whose game has started
+    std::uint64_t returnsToLobby = 0;       // started rooms whose host opened the lobby again ("Back to lobby")
 };
 
 class ServerCore {
 public:
     explicit ServerCore(ServerConfig cfg, std::uint64_t seed = 0);
+    ServerCore(const ServerCore&) = delete;
+    ServerCore& operator=(const ServerCore&) = delete;
+    ServerCore(ServerCore&&) = delete;
+    ServerCore& operator=(ServerCore&&) = delete;
 
     // One received datagram: appends the answers / forwarded datagrams to `out`.
     void handle(const Endpoint& from, std::span<const std::uint8_t> d, std::uint64_t nowMs, std::vector<Outgoing>& out);
@@ -90,7 +95,7 @@ private:
         std::vector<std::uint8_t> houses;
     };
     struct ClientRef {
-        std::string code;
+        Room* room = nullptr;
         std::uint8_t id = 0;
     };
     struct IpState {
@@ -103,14 +108,19 @@ private:
     void onJoin(const Endpoint& from, std::span<const std::uint8_t> d, std::uint64_t now, std::vector<Outgoing>& out);
     void onLeave(const Endpoint& from, std::span<const std::uint8_t> d);
     void onList(const Endpoint& from, std::span<const std::uint8_t> d, std::vector<Outgoing>& out);
-    void onRelay(const Endpoint& from, std::span<const std::uint8_t> d, std::uint64_t now, std::vector<Outgoing>& out);
+    void onRelay(const Endpoint& from, std::span<const std::uint8_t> d, std::uint64_t now, std::vector<Outgoing>& out,
+                 const ClientRef* knownClient = nullptr);
     Member* findMember(const Endpoint& from, Room** room);
+    Member* findMember(const ClientRef& ref, Room** room);
     void removeMember(Room& r, std::uint8_t id, const char* why);
     void closeRoom(const std::string& code, const char* why);
     // The host leaves: a room still in the lobby closes; a started game with other players goes on without it.
     void hostLeaves(Room& r, const char* why);
     // After a registration changed the room: counts the game once when the room leaves the lobby.
     void noteStart(Room& r, std::uint64_t now);
+    // A started room's host registers it open again ("Back to lobby"): the game ends for the statistics and the room
+    // is a lobby again (listed, joinable, its next start a new game).
+    void noteReturnToLobby(Room& r, std::uint64_t now);
     std::int64_t utc() const;
     RoomStateMsg roomState(const Room& r) const;
     JoinStateMsg joinState(const Room& r, const Member& you, const Endpoint& from) const;
@@ -121,6 +131,8 @@ private:
     std::uint64_t started_ = 0, lastNow_ = 0;  // lastNow_: the newest clock value seen (closeRoom has no clock argument)
     bool startedSet_ = false;
     std::map<std::string, Room> rooms_;
+    mutable std::vector<const Room*> publicListCache_;
+    mutable bool publicListDirty_ = true;
     std::unordered_map<std::uint64_t, ClientRef> clients_;  // Endpoint::key() -> room + member
     std::unordered_map<std::uint32_t, IpState> ips_;
     Bucket relayTotal_;

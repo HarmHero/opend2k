@@ -30,7 +30,8 @@ public:
     // never lead the simulation; jumps snap). easeDt = this frame's seconds; < 0 = off.
     // drive (Smooth driving, Enhanced / 3D; render/smooth_drive.hpp): ground vehicles' interpolated
     // positions are moved onto its smoothed path first (SmoothDrive::beginFrame called before).
-    void apply(game::World& w, float alpha, float easeDt = -1, SmoothDrive* drive = nullptr);
+    // In Enhanced and 3D the On the move rule also rounds infantry route corners.
+    void apply(game::World& w, float alpha, float easeDt = -1, SmoothDrive* drive = nullptr, bool roundInfantry = false);
     void restore(game::World& w);
 
     // Picking with what is on screen: the units' positions of the last apply() (the drawn ones).
@@ -59,7 +60,14 @@ private:
         std::uint16_t index;
         std::int32_t x, y, z;
     };
+    struct Bend {
+        float lastX = 0, lastY = 0, span = 0;
+        float ax = 0, ay = 0, factor = 0;
+        std::uint32_t born = 0;
+        void apply(const game::Unit& u, std::int32_t& x, std::int32_t& y, bool fresh, float elapsedTicks);
+    };
     struct Drawn {
+        Bend bend;
         std::int32_t key = -1;   // unit type of the slot when drawn; -1 = not drawn / not moved
         std::int32_t x = 0, y = 0, z = 0;  // the drawn position (16.16)
         double ex = 0, ey = 0;   // eased position (16.16; Smooth camera)
@@ -70,6 +78,7 @@ private:
     std::array<std::vector<Prev>, game::kMaxSides> units_, bullets_, explosions_;
     std::array<std::vector<Drawn>, game::kMaxSides> drawn_;
     std::vector<Saved> saved_, savedDrawn_;
+    double lastDrawTick_ = 0;
     std::uint32_t frame_ = 0;
     bool applied_ = false;  // between apply() and restore()
     int drawnDepth_ = 0;    // applyDrawn() nesting

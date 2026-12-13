@@ -2,6 +2,8 @@
 
 #include "game/lockstep.hpp"
 
+#include "formats/content_transfer.hpp"
+
 #include <algorithm>
 #include <tuple>
 
@@ -156,6 +158,9 @@ std::vector<std::uint8_t> encodeStart(const MpStart& s) {
         w.i32(p.peer);
         w.u8(p.absent ? 1 : 0);
         w.i32(p.pausesUsed);
+        w.i32(p.aiHouse);
+        w.i32(p.aiColor);
+        w.i32(p.difficulty);
     }
     w.i32(s.techLevel);
     w.u32(s.startingCredits);
@@ -211,6 +216,10 @@ MpStart decodeStart(std::span<const std::uint8_t> data) {
         p.peer = r.i32();
         p.absent = r.u8() != 0;
         p.pausesUsed = r.i32();
+        p.aiHouse = r.i32();
+        if (!skirmishHouseValid(p.aiHouse)) p.aiHouse = -1;  // (protocol 29: 3 = the Emperor; anything else random)
+        p.aiColor = std::clamp(r.i32(), -1, 7);
+        p.difficulty = std::clamp(r.i32(), -1, 2);
     }
     s.techLevel = r.i32();
     s.startingCredits = r.u32();
@@ -225,6 +234,9 @@ MpStart decodeStart(std::span<const std::uint8_t> data) {
     s.dataHash = r.u64();
     s.mission = r.str();
     s.campaignId = r.str();
+    // Looked up in the joiner's folders: plain file names only (formats::isSafeFileName).
+    for (const std::string* name : {&s.map, &s.tileset, &s.mission, &s.campaignId})
+        if (!name->empty() && !formats::isSafeFileName(*name)) throw SaveError("game start: bad file name");
     s.missionSide = r.i32();
     s.pausesPerPlayer = r.i32();
     s.leaverAi = r.u8() != 0;
@@ -262,6 +274,7 @@ SkirmishSetup skirmishSetupOf(const MpStart& s, const formats::TechPos* techPos)
     k.seed = s.seed;
     k.crates = s.crates;
     k.mpRules = s.rules;
+    k.coopSkirmish = !s.campaign() && s.humanCount() > s.humanSideCount();  // several humans share a side
     // One SkirmishSetup::Human per human SIDE (the first player of a side picks its house,
     // colour, team and start); co-op partners on the same side add nothing to the world.
     const int humans = s.humanCount(), sides = s.humanSideCount();
@@ -277,7 +290,13 @@ SkirmishSetup skirmishSetupOf(const MpStart& s, const formats::TechPos* techPos)
     k.playerHouse = k.humans[0].house;
     k.playerColor = k.humans[0].color;  // (side 0's free colour travels in humans[0].customRgb)
     k.aiPlayers = std::max(0, static_cast<int>(s.players.size()) - humans);
-    for (std::size_t i = static_cast<std::size_t>(humans); i < s.players.size(); ++i) k.aiTeams.push_back(s.players[i].team);
+    for (std::size_t i = static_cast<std::size_t>(humans); i < s.players.size(); ++i) {
+        const MpPlayer& p = s.players[i];
+        k.aiTeams.push_back(p.team);
+        k.aiHouses.push_back(p.aiHouse);
+        k.aiColors.push_back(p.aiColor);
+        k.aiDifficulties.push_back(p.difficulty);
+    }
     return k;
 }
 
@@ -311,7 +330,9 @@ void applyMpCampaign(World& w, const MpStart& s, const formats::TechPos* techPos
         w.coopAddPartner(p);
     }
     w.setHumanSides(s.humanMask(), /*revealNow*/ true);
-    if (partner >= 0) w.coopScaleEnemies();
+    // The computer players against two players: "Own base" always, the one-base modes by the lobby's Enemy strength
+    // (Normal = only Own base, as before the rule).
+    w.coopScaleEnemies(mp_rules::enemyStrengthOf(s.rules), partner >= 0);
     w.setMpRules(s.rules);
 }
 

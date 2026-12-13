@@ -255,6 +255,8 @@ GraphicsPreviews::~GraphicsPreviews() {
     session_.reset();
     for (auto& [k, e] : entries_)
         if (e.tex) SDL_DestroyTexture(e.tex);
+    for (auto& [k, e] : standIns_)
+        if (e.tex) SDL_DestroyTexture(e.tex);
     if (target_) SDL_DestroyTexture(target_);
 }
 
@@ -267,6 +269,10 @@ void GraphicsPreviews::setData(const std::string& dataDir, const std::string& la
     for (auto& [k, e] : entries_)
         if (e.tex) SDL_DestroyTexture(e.tex);
     entries_.clear();
+    for (auto& [k, e] : standIns_)
+        if (e.tex) SDL_DestroyTexture(e.tex);
+    standIns_.clear();
+    standInFile_.clear();
     jobs_.clear();
     dataDir_ = dataDir;
     languageKey_ = languageKey;
@@ -392,7 +398,29 @@ GraphicsPreviews::Picture GraphicsPreviews::preset(int preset, const Settings& c
         p.unavailable = true;
         return p;
     }
-    return picture(s, PreviewShot::Overview, prefetch);
+    Picture p = picture(s, PreviewShot::Overview, prefetch);
+    if (p.unavailable && !liveAllowed(s)) {
+        // A "lite" device renders no previews itself: the shipped picture of the preset as a standard
+        // device has it (the same look but the lite profile's terrain / quality) rather than none.
+        Settings standard = current;
+        standard.deviceProfile = "standard";
+        Settings s2;
+        if (presetSettings(preset, standard, s2)) {
+            noLive_ = true;
+            const Picture p2 = picture(s2, PreviewShot::Overview, prefetch);
+            noLive_ = false;
+            if (p2.tex) return p2;
+        }
+    }
+    return p;
+}
+
+// The preview game (a whole Enhanced / 3D game at 640 x 400 next to the menu: ~0.5 GB with the terrain
+// bake, ~6 s of building on a phone-class CPU) is not made on "lite" devices (under 3.5 GB of RAM): on a
+// 2.4 GB Android TV the welcome page's Enhanced picture (no shipped picture for the lite profile's
+// settings) ran the TV out of memory (kernel OOM, the system UI restarted). Shipped / cached pictures only.
+bool GraphicsPreviews::liveAllowed(const Settings& s) const {
+    return sync_ || (!noLive_ && s.deviceProfile != "lite");
 }
 
 GraphicsPreviews::Picture GraphicsPreviews::picture(const Settings& s, PreviewShot shot, bool prefetch) {
@@ -421,33 +449,27 @@ GraphicsPreviews::Picture GraphicsPreviews::picture(const Settings& s, PreviewSh
         it = entries_.emplace(key, Entry{}).first;
         Entry& e = it->second;
         e.shipped = shippedFile;
-        // The disk cache first (a PNG load takes a few milliseconds).
+        // The disk cache first (decoded on a worker thread: the page shows a placeholder for a frame or two).
         if (const std::string f = fileOf(key); !f.empty() && e.shipped.empty()) {
             std::error_code ec;
-            if (fs::exists(f, ec))
-                if (SDL_Surface* img = SDL_LoadPNG(f.c_str())) {
-                    e.tex = SDL_CreateTextureFromSurface(r_, img);
-                    e.w = img->w;
-                    e.h = img->h;
-                    SDL_DestroySurface(img);
-                    if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
-                }
+            if (fs::exists(f, ec)) startLoad(e, f, false);
         }
     }
     Entry& e = it->second;
-    if (!e.tex && !e.shipped.empty()) {
+    if (!e.tex && !e.load && !e.shipped.empty()) {
         if (prefetch) return Picture{};  // there when asked for: nothing to render
-        if (SDL_Surface* img = SDL_LoadPNG(e.shipped.c_str())) {
-            e.tex = SDL_CreateTextureFromSurface(r_, img);
-            e.w = img->w;
-            e.h = img->h;
-            SDL_DestroySurface(img);
-            if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
-        }
-        if (!e.tex) {
-            SDL_Log("Graphics previews: %s: %s (rendering it instead)", e.shipped.c_str(), SDL_GetError());
-            e.shipped.clear();
-        }
+        startLoad(e, e.shipped, true);
+    }
+    if (e.load && !takeLoad(e)) {  // still decoding
+        Picture p;
+        p.pending = !prefetch;
+        return p;
+    }
+    if (!e.tex && !e.failed && !dataFailed_ && !liveAllowed(s)) {
+        if (prefetch) return Picture{};
+        Picture p;  // (not cached as failed: a later call may allow it, e.g. after the profile changed)
+        p.unavailable = true;
+        return p;
     }
     if (!e.tex && !e.failed && !dataFailed_) {
         if (sync_) {
@@ -458,6 +480,10 @@ GraphicsPreviews::Picture GraphicsPreviews::picture(const Settings& s, PreviewSh
                 e.failed = true;
             }
         } else if (!e.queued) {
+            // Prefetching never starts the preview game: making it and a scene's first frames stop the menu for
+            // up to seconds (3D: models, terrain), which froze the page right after it opened (TiberFCSL, ModDB,
+            // 2026-12-10). Only the picture the page shows is rendered; prefetch() still warms the disk cache.
+            if (prefetch) return Picture{};
             e.queued = true;
             Job job{key, s, shot};
             job.prefetch = prefetch;
@@ -483,7 +509,101 @@ GraphicsPreviews::Picture GraphicsPreviews::picture(const Settings& s, PreviewSh
                 }
         }
     }
-    return result(e);
+    Picture p = result(e);
+    if (p.pending && !prefetch && e.queued) standIn(p, s, shot);
+    return p;
+}
+
+void GraphicsPreviews::startLoad(Entry& e, const std::string& file, bool shipped) {
+    auto l = std::make_shared<PngLoad>();
+    l->shipped = shipped;
+    l->file = file;
+    if (sync_) {  // one-frame runs: at once
+        std::promise<SDL_Surface*> p;
+        p.set_value(SDL_LoadPNG(file.c_str()));
+        l->f = p.get_future();
+    } else {
+        l->f = std::async(std::launch::async, [file] { return SDL_LoadPNG(file.c_str()); });
+    }
+    e.load = std::move(l);
+}
+
+bool GraphicsPreviews::takeLoad(Entry& e) {
+    if (!e.load) return true;
+    if (!sync_ && e.load->f.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    SDL_Surface* img = e.load->f.get();
+    const bool shipped = e.load->shipped;
+    const std::string file = e.load->file;
+    e.load.reset();
+    if (img) {
+        if (e.tex) SDL_DestroyTexture(e.tex);
+        e.tex = SDL_CreateTextureFromSurface(r_, img);
+        e.w = img->w;
+        e.h = img->h;
+        SDL_DestroySurface(img);
+        if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
+    }
+    if (!e.tex) {
+        SDL_Log("Graphics previews: %s: unreadable (rendering it instead)", file.c_str());
+        if (shipped) e.shipped.clear();
+    }
+    return true;
+}
+
+GraphicsPreviews::PngLoad::~PngLoad() {
+    if (f.valid())
+        if (SDL_Surface* s = f.get()) SDL_DestroySurface(s);
+}
+
+// While a picture is rendered locally: the closest shipped picture of the same framing and graphics mode (most
+// key fields equal: art, effects, terrain...) stands in, so the card shows a picture at once instead of an empty
+// placeholder (TiberFCSL asked for "just an image").
+void GraphicsPreviews::standIn(Picture& p, const Settings& s, PreviewShot shot) {
+    if (shipped_.empty()) return;
+    const std::string sk = shippedKeyOf(s, shot);
+    if (sk.empty()) return;
+    auto found = standInFile_.find(sk);
+    if (found == standInFile_.end()) {
+        found = standInFile_.emplace(sk, closestShippedKey(sk, shipped_)).first;
+        if (!found->second.empty()) found->second = shipped_[found->second];
+    }
+    if (found->second.empty()) return;
+    Entry& e = standIns_[found->second];
+    if (!e.tex && !e.load && !e.failed) startLoad(e, found->second, false);
+    if (e.load && !takeLoad(e)) return;
+    if (!e.tex) {
+        e.failed = true;
+        return;
+    }
+    p.tex = e.tex;
+    p.w = e.w;
+    p.h = e.h;
+}
+
+std::string closestShippedKey(const std::string& key, const std::unordered_map<std::string, std::string>& shipped) {
+    auto split = [](const std::string& k) {
+        std::vector<std::string> f;
+        std::size_t a = 0;
+        for (std::size_t b; (b = k.find('|', a)) != std::string::npos; a = b + 1) f.push_back(k.substr(a, b - a));
+        f.push_back(k.substr(a));
+        return f;
+    };
+    // Fields: 0 scene version, 1 map, 2 framing, 3 graphics mode, then the mode's values.
+    const std::vector<std::string> want = split(key);
+    if (want.size() < 4) return {};
+    std::string best;
+    int bestScore = -1;
+    for (const auto& [k, file] : shipped) {
+        const std::vector<std::string> f = split(k);
+        if (f.size() < 4 || f[0] != want[0] || f[2] != want[2] || f[3] != want[3]) continue;
+        int score = 0;
+        for (std::size_t i = 1; i < std::min(f.size(), want.size()); ++i) score += f[i] == want[i];
+        if (score > bestScore || (score == bestScore && k < best)) {
+            bestScore = score;
+            best = k;
+        }
+    }
+    return best;
 }
 
 bool GraphicsPreviews::ensureSession(const Settings& first, bool block) {
@@ -496,13 +616,22 @@ bool GraphicsPreviews::ensureSession(const Settings& first, bool block) {
             dataLoad_ = p.get_future();
         } else {
             const std::string dir = dataDir_;
-            dataLoad_ = std::async(std::launch::async, [dir] { return loadSceneData(dir); });
+            // Enhanced / 3D: the designed terrain's textures are decoded here too (else ~0.7 s of the Session's
+            // construction on the main thread).
+            const bool terrain = first.enhanced();
+            dataLoad_ = std::async(std::launch::async, [dir, terrain] {
+                if (terrain) render3d::DesignedTerrain::prefetchAssets();
+                return loadSceneData(dir);
+            });
             return false;
         }
     }
     if (!block && dataLoad_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
     std::unique_ptr<GameData> g = dataLoad_.get();
     dataLoad_ = {};
+    struct DropPrefetched {  // what the preview game did not take (or no game was made)
+        ~DropPrefetched() { render3d::DesignedTerrain::dropPrefetchedAssets(); }
+    } dropPrefetched;
     if (!g) {
         dataFailed_ = true;
         return false;
@@ -524,6 +653,7 @@ bool GraphicsPreviews::ensureSession(const Settings& first, bool block) {
     cfg.ticks = kSceneTicks;
     cfg.asyncModels = !sync_;  // the menu keeps running while 3D models load
     try {
+        const render::UiLanguageScope keepLanguage;
         session_ = std::make_unique<Session>(r_, std::move(g), settings_, nullptr, nullptr, cfg);
     } catch (const std::exception& e) {
         SDL_Log("Graphics previews: %s", e.what());
@@ -547,6 +677,7 @@ void GraphicsPreviews::renderFrame() {
     SDL_SetRenderTarget(r_, target_);
     SDL_SetRenderViewport(r_, nullptr);
     SDL_SetRenderClipRect(r_, nullptr);
+    const render::UiLanguageScope keepLanguage;  // (the preview game's render sets its own settings' language)
     ui_->beginFrame();
     session_->render(*ui_);
     ui_->endFrame();
@@ -1164,6 +1295,13 @@ void drawPreviewCard(Ui& ui, const SDL_FRect& r, const GraphicsPreviews::Picture
         const float k = std::min(r.w / float(std::max(1, p.w)), r.h / float(std::max(1, p.h)));
         const float iw = p.w * k, ih = p.h * k;
         ui.image(p.tex, SDL_FRect{r.x + (r.w - iw) / 2, r.y + (r.h - ih) / 2, iw, ih});
+        if (p.pending) {  // a stand-in (the closest shipped picture) while this one is rendered
+            const int dots = int(SDL_GetTicks() / 400 % 4);
+            const std::string line = std::string(render::tr("Rendering preview")) + std::string(std::size_t(dots), '.');
+            const float bandH = ui.textHeight(ts) + 6;
+            ui.fill(SDL_FRect{r.x, r.y + r.h - bandH, r.w, bandH}, Colour{12, 8, 5, 190});
+            ui.text(line, r.x + 6, r.y + r.h - bandH + 3, theme::kDim, ts);
+        }
     } else {
         ui.gradient(r, Colour{58, 42, 26, 255}, Colour{22, 15, 9, 255});
         if (badge && *badge) {

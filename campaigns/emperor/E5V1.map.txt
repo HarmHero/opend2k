@@ -122,6 +122,24 @@ unit 1 light_inf 8,13
 unit 1 light_inf 16,6
 unit 1 light_inf 5,9
 unit 1 light_inf 13,12
+# More teeth for the camp (owner 2026-12-09, after strategyfun and MrChaser's co-op stream took it too easily): rocket
+# turrets and a gun turret on its two open sides (the south-west slope up from the desert and the open sand along the
+# north edge), a wall across the slope with a three-cell gate, and three more tanks.
+building 1 large_gun_turret 6,25
+building 1 medium_gun_turret 3,25
+building 1 wall 3,27
+building 1 wall 4,27
+building 1 wall 8,27
+building 1 wall 9,27
+building 1 wall 10,27
+building 1 large_gun_turret 9,7
+building 1 large_gun_turret 15,6
+building 1 medium_gun_turret 4,5
+building 1 wind_trap 0,14                  # power for the new turrets (the AI sells buildings when short)
+building 1 wind_trap 5,17
+unit 1 combat_tank 6,23
+unit 1 combat_tank 12,9
+unit 1 missile_tank 8,22
 
 # Harkonnen base: the main base - two refineries, both factories, a research centre, seven
 # wind traps for six traps' worth of buildings

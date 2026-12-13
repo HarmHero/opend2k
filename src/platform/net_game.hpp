@@ -28,6 +28,8 @@ namespace d2k::platform {
 // A message the network layer (src/net, English only, no UI text) produced, in the UI language: the exact
 // text or one of its known patterns ("... (%s)") through the multiplayer rows of render/ui_text; unknown text stays.
 std::string trNet(const std::string& english);
+// Prefer portable UTF-8 for newly sent UI text when it fits the existing wire field.
+std::string multiplayerWireText(const std::string& text, std::size_t maxBytes);
 // A region's shown name (America / Europe / Asia translated; an id or an address stays).
 std::string trRegion(const net::OnlineRegion& r);
 
@@ -36,7 +38,7 @@ std::string trRegion(const net::OnlineRegion& r);
 std::uint64_t mpRulesHash(const std::string& dataDir);
 // The content fingerprint of a lobby choice (formats/content_manifest.hpp): the map / mission and everything it loads.
 // 0 = this machine cannot load it (a file is missing) or nothing to check (a saved game).
-std::uint64_t mpContentHash(const std::string& dataDir, const net::LobbySettings& set);
+std::uint64_t mpContentHash(const std::string& dataDir, const net::LobbySettings& set, std::string* verifiedOverlay = nullptr);
 // The files behind it (the file transfer's offer; `overlay`: a download folder, platform/mp_downloads.hpp).
 formats::ContentManifest mpContent(const std::string& dataDir, bool mission, const std::string& file, const std::string& campaignId,
                                    const std::string& overlay = {});
@@ -73,13 +75,36 @@ void coopInto(net::LobbySettings& set, const CoopMissionInfo& ci);
 // host's skirmish settings, or the default values for headless runs.
 net::LobbySettings lobbySettingsFrom(const Options& o, const Settings& s, const std::string& dataDir);
 
+// "Back to lobby" (docs/multiplayer.md section 15): what a finished match needs to return to the same room.
+struct NetReturn {
+    bool host = false;
+    net::LobbyState lobby;      // host: its lobby when the match started (with the peers); joiner: the lobby it saw
+    int hostPeer = -1;          // joiner: the host's transport peer
+    std::string address;        // joiner: the host's address ("room CODE" online); online host: the server
+    std::uint16_t port = 0;     // LAN host: its UDP port
+    std::vector<net::OnlineRegion> regions;  // online host: for the invite link
+    std::uint64_t rulesHash = 0;
+    std::string name;           // joiner: its name on the wire
+};
+
 // A networked game in progress: the socket and the lockstep session. Destroying it while the game
-// runs leaves the game properly (the others are told; up to 2 s).
+// runs leaves the game properly (the others are told; up to 2 s). A host's NetGame that is destroyed also tells the
+// last match's players that the room is closed (no "Back to lobby" for them).
 struct NetGame {
     std::unique_ptr<net::Transport> transport;  // UdpTransport (LAN / direct IP) or InternetTransport
     net::InternetTransport* online = nullptr;    // the transport when it is an internet game
     std::unique_ptr<net::NetSession> session;
     std::string reportDir;  // where a desync report goes (the user data folder)
+    std::optional<NetReturn> back;  // set by NetConnect::takeGame
+    bool hostClosed = false;        // joiner: the host left for the menu (its room is gone)
+    // The match is over for this machine: leave the lockstep (as the destructor does) and keep only the socket, so the
+    // others play on (versus: a defeated player) and the room can be returned to (NetConnect::backToLobby).
+    void endSession();
+    // While the result page shows (after endSession): keeps the socket (and an online room) alive, notices the host
+    // closing the room. Other datagrams are dropped (the lockstep is over; a returning player repeats its REJOIN).
+    void idle();
+    // Whether "Back to lobby" can work from here: the room info is there and the host has not closed the room.
+    bool canReturn() const;
     ~NetGame();
 };
 
@@ -138,6 +163,12 @@ public:
     const std::string& savePath() const { return savePath_; }
     // Leaving the lobby (host: closes it for everyone).
     void leave();
+    // "Back to lobby" after a match: the same room's lobby on the finished match's socket. The host gets the lobby the
+    // match started from (net::LobbyReturn: same rules, computer rows and chat; round + 1, nobody ready), a joiner
+    // returns with REJOIN and waits up to net::kReturnWaitMs for the host. Null (and `error`) when it cannot.
+    static std::unique_ptr<NetConnect> backToLobby(NetGame& game, std::uint64_t nowMs, std::string& error);
+    // A returning joiner still waiting for the host's lobby.
+    bool waitingForHost() const { return join_ && join_->isReturning() && join_->state() == net::LobbyClient::State::Connecting; }
 
     // The in-lobby transfer of community content (docs/multiplayer.md section 14). Joiner: this machine's transfer.
     struct Transfer {
@@ -147,9 +178,12 @@ public:
         std::string error;            // Failed / MissingOriginal: why (English, net layer)
     };
     Transfer transfer() const;
-    // Joiner: the host can send its choice's files and this machine's differ (and nothing is running).
+    std::uint64_t downloadRevision() const { return downloadRevision_; }
+    const std::string& lobbyContentOverlay() const { return lobbyContentOverlay_; }  // path used by the last content check
+    // Joiner: the host can send its choice's files and this machine's differ, or the loaded save and this machine has
+    // no copy of it (and nothing is running).
     bool canRequestFiles() const;
-    void requestFiles(std::uint64_t nowMs);  // "Get files from host"
+    void requestFiles(std::uint64_t nowMs);  // "Get files from host" / "Get save from host"
     // Host: the transfers running to joiners (for the log / tests).
     int activeSenders() const;
     // Screenshots (--menu-page lobby-transfer): show this state instead of the real one.
@@ -157,6 +191,8 @@ public:
 
 private:
     void pollTransfers(std::uint64_t nowMs);
+    bool needsTransfer() const;            // joiner: its files differ, or it has no copy of the loaded save
+    void requestSave(std::uint64_t nowMs);  // joiner: the host's multiplayer save (crc4430, GitHub #67)
     void onHostTransfer(int peer, net::MsgType type, std::span<const std::uint8_t> d);
     void onJoinTransfer(net::MsgType type, std::span<const std::uint8_t> d);
     std::string dataDir_;
@@ -170,6 +206,8 @@ private:
     net::LobbySettings receiverSet_;
     std::uint64_t failedFp_ = 0, rowSentAt_ = 0;
     bool receiverSeen_ = false;  // its end was handled
+    std::uint64_t downloadRevision_ = 0;
+    std::string lobbyContentOverlay_;
     Transfer last_;
     std::optional<Transfer> fake_;
 
@@ -182,6 +220,7 @@ private:
     std::unique_ptr<net::LanBeacon> beacon_;
     std::string address_, error_;
     std::uint16_t port_ = 0;
+    std::uint64_t rulesHash_ = 0;  // (for "Back to lobby")
     bool left_ = false;
     std::string savePath_;
     std::uint64_t checkedSave_ = 0;            // joiner: the save hash looked for last

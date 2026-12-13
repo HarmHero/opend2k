@@ -33,6 +33,7 @@
 #include "game/random.hpp"
 
 #include <array>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -163,7 +164,32 @@ namespace behaviour {
 constexpr int kNone = 0, kHarvester = 1, kCarryall = 2, kEngineer = 3, kSaboteur = 4, kSandworm = 5,
               kMcv = 6, kDevastator = 7, kFrigate = 8, kOrnithopter = 9, kDeathHand = 10, kSardaukar = 11, kFremen = 12,
               kThumper = 14, kBird = 15;
+// Not original (docs/play-as.md "Sardaukar drop"): the skirmish / multiplayer Emperor's palace power. No such value in
+// Templates.bin: World adds a template with it to its own copy of the templates (World::sardaukarDropType()).
+constexpr int kSardaukarDrop = 0xd0;
 }
+// Palace powers / special weapons: built automatically, launched by an order (World::orderSpecialWeapon). The ones that
+// need a target cell: the ornithopter air strike, the Death Hand and the Sardaukar drop.
+inline bool isPalacePower(int beh) {
+    return beh == behaviour::kOrnithopter || beh == behaviour::kDeathHand || beh == behaviour::kSaboteur || beh == behaviour::kFremen ||
+           beh == behaviour::kSardaukarDrop;
+}
+inline bool palacePowerTargets(int beh) {
+    return beh == behaviour::kOrnithopter || beh == behaviour::kDeathHand || beh == behaviour::kSardaukarDrop;
+}
+// The Sardaukar drop (not original; owner 2026-12-10): squad size (fixed by the owner) and the charge speed (the
+// template's buildSpeed: progress per tick at full power, done at 0x5a00; the Fremen's is 5 = 4608 ticks; 4 = 5760 ticks, tuned
+// with the Guild favour and the Imperial tribute below in the balance sweep, docs/play-as.md).
+inline constexpr int kSardaukarDropSquad = 5;
+inline constexpr std::uint32_t kSardaukarDropBuildSpeed = 4;
+// The skirmish / multiplayer Emperor's other perks (not original; owner 2026-12-10, docs/play-as.md): "Guild favour" (its
+// starport prices kGuildDiscountPercent lower, the frigate due after kGuildDeliveryPercent of starportFrigateDelay) and
+// "Imperial tribute" (with at least one Imperial palace, kImperialTributeAmount credits every kImperialTributePeriod ticks,
+// paid as cash like a refund; several palaces pay the same). Period: a multiple of 8 (one side per tick updates).
+inline constexpr int kGuildDiscountPercent = 25;
+inline constexpr int kGuildDeliveryPercent = 70;
+inline constexpr std::uint32_t kImperialTributePeriod = 240;
+inline constexpr std::int32_t kImperialTributeAmount = 70;
 // Building template SpecialBehavior values used by the model.
 namespace building_behaviour {
 constexpr int kOutpost = 1, kConstructionYard = 2, kRefinery = 4, kSilo = 5, kRepairPad = 6, kLightFactory = 7,
@@ -468,7 +494,7 @@ struct Side {
     std::array<std::uint8_t, formats::kMaxBuildingTypes> buildable{};  // +0x24718 sticky per template
     std::array<std::uint8_t, formats::kMaxBuildingTypes> upgrades{};   // +0x24544 level per building group
     std::vector<int> buildingIcons, unitIcons;                         // +0x260bc / +0x261b4 template indexes
-    std::size_t prevBuildingIcons = 0, prevUnitIcons = 0;              // +0x260b8 / +0x261b0
+    std::uint64_t prevBuildingIcons = 0, prevUnitIcons = 0;            // +0x260b8 / +0x261b0 (fixed 64-bit: saved, and in the sync hash - the same on 32-bit ABIs)
     int baseMinX = 0, baseMinY = 0, baseMaxX = 0, baseMaxY = 0;        // +0x262ea/+0x262e8/+0x262eb/+0x262e9
     // Production.
     ProductionSlot buildingQueue;                                      // +0x2651c
@@ -660,6 +686,10 @@ struct SoundEvent {
     // else only the viewer playing that side (speech, "your unit" sounds). The model records an
     // event for every human side it concerns; the session plays those of its local side.
     int side = -1;
+    // UNITREADY only (not original; presentation): the unit type that came out, so the session can hold the speech back
+    // until its factory's whole order is done ("Unit ready announcement: When the order is complete",
+    // World::unitOrderComplete). -1 = any other event.
+    int unitType = -1;
 };
 
 // A shot (render-only output, not part of the model state): every bullet ModelAddBullet
@@ -724,14 +754,77 @@ inline constexpr std::uint32_t kTacticalPause = 1u << 6;    // pause requests (f
 inline constexpr std::uint32_t kBuildTopRow = 1u << 8;     // "Build on the top row of the map" (issue #28)
 inline constexpr std::uint32_t kStarportRetry = 1u << 7;    // "Starport: retry blocked deliveries" (PR #44)
 inline constexpr std::uint32_t kModernAi = 1u << 9;         // "AI: Modern" (staged massed attacks, ai_modern.cpp)
+inline constexpr std::uint32_t kWallRepair = 1u << 10;      // "Wall repair" (Wolfblade / TAK02, Discord)
+// "Starport order limit" (Duke Falcon, forum.dune2k.com): a 3-bit value in bits 11..13, the index into
+// kStarportLimits (0 = 6, the original, so a lobby without the rule keeps rules == 0 there).
+inline constexpr int kStarportLimitShift = 11;
+inline constexpr std::uint32_t kStarportLimitMask = 7u << kStarportLimitShift;
+inline constexpr int kStarportLimits[5] = {6, 10, 15, 20, 0};  // 0 = Unlimited (World::starportOrderCap)
+// The limit a rules word carries (6 / 10 / 15 / 20 / 0 = Unlimited; an unknown index reads as the original 6).
+constexpr int starportLimitOf(std::uint32_t rules) {
+    const std::uint32_t i = (rules & kStarportLimitMask) >> kStarportLimitShift;
+    return i < 5 ? kStarportLimits[i] : 6;
+}
+// The rules word with that limit (any other value -> 6).
+constexpr std::uint32_t withStarportLimit(std::uint32_t rules, int limit) {
+    std::uint32_t i = 0;
+    for (std::uint32_t k = 0; k < 5; ++k)
+        if (kStarportLimits[k] == limit) i = k;
+    return (rules & ~kStarportLimitMask) | (i << kStarportLimitShift);
+}
+// "Last enemy units: Ignore harvesters" (owner 2026-12-09; World::ignoreLastHarvesters).
+inline constexpr std::uint32_t kIgnoreLastHarvesters = 1u << 14;
+// "Worms eat thumpers" (X3M, Discord 2026-12-05; World::wormsEatThumpers).
+inline constexpr std::uint32_t kWormsEatThumpers = 1u << 15;
+// "Enemy strength" (co-op only; the owner 2026-12-09, after strategyfun and MrChaser's co-op stream;
+// World::coopScaleEnemies): a 2-bit value in bits 16..17, 0 = Normal (the scaling before the rule: only "Own base"),
+// 1 = Co-op (scaled), 2 = Hard co-op. Versus and single player ignore it.
+inline constexpr int kEnemyStrengthShift = 16;
+inline constexpr std::uint32_t kEnemyStrengthMask = 3u << kEnemyStrengthShift;
+inline constexpr int kEnemyNormal = 0, kEnemyCoop = 1, kEnemyHardCoop = 2;
+constexpr int enemyStrengthOf(std::uint32_t rules) {
+    const std::uint32_t v = (rules & kEnemyStrengthMask) >> kEnemyStrengthShift;
+    return v <= 2 ? static_cast<int>(v) : kEnemyNormal;
+}
+constexpr std::uint32_t withEnemyStrength(std::uint32_t rules, int level) {
+    const std::uint32_t v = level >= 0 && level <= 2 ? static_cast<std::uint32_t>(level) : 0u;
+    return (rules & ~kEnemyStrengthMask) | (v << kEnemyStrengthShift);
+}
+// "Free harvester when none left" (Module and TAK02, Discord #suggestions 2026-12-09; World::freeHarvester).
+inline constexpr std::uint32_t kFreeHarvester = 1u << 18;
+// "Transfers to allies" (strategyfun and MrChaser, YouTube co-op stream; the owner; World::orderGiveUnits /
+// orderSendCredits, game/transfer.cpp): a 2-bit value in bits 19..20, 0 = Off (no rule word from before it allows
+// a transfer), 1 = Units, 2 = Units + credits. Only between allied human sides.
+inline constexpr int kTransfersShift = 19;
+inline constexpr std::uint32_t kTransfersMask = 3u << kTransfersShift;
+inline constexpr int kTransfersOff = 0, kTransfersUnits = 1, kTransfersAll = 2;
+constexpr int transfersOf(std::uint32_t rules) {
+    const std::uint32_t v = (rules & kTransfersMask) >> kTransfersShift;
+    return v <= 2 ? static_cast<int>(v) : kTransfersOff;
+}
+constexpr std::uint32_t withTransfers(std::uint32_t rules, int level) {
+    const std::uint32_t v = level >= 0 && level <= 2 ? static_cast<std::uint32_t>(level) : 0u;
+    return (rules & ~kTransfersMask) | (v << kTransfersShift);
+}
+inline constexpr std::uint32_t kInfantryTurns = 1u << 21;  // start moving while turning on foot
+// Every bit this build knows (bits 0..21). A rules word from elsewhere (a remembered lobby in settings.ini, written
+// by another build) keeps only these: a bit this build does not know is dropped (knownRules).
+inline constexpr std::uint32_t kKnownRulesMask = (1u << 22) - 1;
+constexpr std::uint32_t knownRules(std::uint32_t rules) { return rules & kKnownRulesMask; }
 // (Cheats have no bit: always off in multiplayer - cheat orders are dropped.)
 }  // namespace mp_rules
+
+// The houses a skirmish / multiplayer player (human or computer) may play: the original's three, plus the Emperor
+// (house 3, not original; docs/play-as.md "The Emperor in skirmish"): the Harkonnen tree with the Imperial yard and
+// heavy factory, the Imperial palace and the Sardaukar (as the co-op "Own base" partner; docs/multiplayer.md section 11).
+inline constexpr int kSkirmishEmperor = 3;
+inline bool skirmishHouseValid(int h) { return h >= 0 && h <= kSkirmishEmperor; }
 
 // Skirmish (GameType 1) parameters normally set by the lobby. The local player is side 0;
 // computer players take sides 1..aiPlayers (Setup_SpawnMapObjects 0x469790 skirmish pass).
 struct SkirmishSetup {
     const formats::TechPos* techPos = nullptr;  // bin/TECHPOS.BIN (null: MCVs only)
-    int playerHouse = 0;              // gMisHouseId[MySideID] (0 Atreides, 1 Harkonnen, 2 Ordos)
+    int playerHouse = 0;              // gMisHouseId[MySideID] (0 Atreides, 1 Harkonnen, 2 Ordos; 3 the Emperor, not original)
     int aiPlayers = 1;                // gNetAIPlayers
     int techLevel = 7;                // gNetTechLevel
     std::uint32_t startingCredits = 5000;  // gNetStartingCredits (the AIs get 7000/10500/14000)
@@ -749,7 +842,7 @@ struct SkirmishSetup {
     // them, and the world runs as a multiplayer game (World::multiplayer(): every human side gets
     // gNetStartingCredits, its own shroud plane and speech, and no computer player).
     struct Human {
-        int house = 0;   // 0 Atreides, 1 Harkonnen, 2 Ordos
+        int house = 0;   // 0 Atreides, 1 Harkonnen, 2 Ordos, 3 the Emperor (not original)
         int color = 0;   // 0..7 (bin/COLOURS); unique per player
         int team = 0;    // 0 = no team; equal non-zero teams are allied (diplomacy 0)
         int spawn = -1;  // start location index (map order), -1 = the original's choice
@@ -758,9 +851,20 @@ struct SkirmishSetup {
     };
     std::vector<Human> humans;
     std::vector<int> aiTeams;  // team of each computer player (missing = 0, no team)
+    // Per computer player (not original; the team skirmish lobbies), missing or -1 = the original's choice:
+    // the house (else drawn by the RNG, which is still drawn so the rest of the game start is unchanged), the
+    // colour 0..7 (else drawn), and the AI difficulty 0..2 (else `difficulty`).
+    std::vector<int> aiHouses, aiColors, aiDifficulties;
+    // The local player's team in a single-human skirmish (`humans` empty; with `humans` their own `team` counts).
+    // With any non-zero team the lobby teams set the diplomacy (applyTeams) as in multiplayer.
+    int playerTeam = 0;
     // Multiplayer lobby rules (mp_rules bits; only with `humans`): they replace the frontend's
     // own settings (Rules::unlimitedObjects, Modern movement, rally points, order limit...).
     std::uint32_t mpRules = 0;
+    // Co-op skirmish (several humans share side 0 against the computer players; game::skirmishSetupOf): the lobby's
+    // "Enemy strength" (mp_rules::enemyStrengthOf(mpRules)) scales the computer players at the start
+    // (World::coopScaleEnemies). False = versus / single player: no scaling.
+    bool coopSkirmish = false;
 };
 
 // --- Cheats (cheats.cpp; not original). Per-side build availability override of one
@@ -860,9 +964,12 @@ public:
     // gets one (its .MIS AI block), and the outcome follows the play-as rules (mission.cpp).
     // `difficultyLevel` = gDifficultyLevel, set before Game_Init as the DIFFICULTY page does: ActivateAI
     // reads it (Hard: UnitBuildRate x1.5), so it must be known before the computer players start.
+    // `yourHouse` (not original, "Your house", docs/play-as.md): 0..2 = the human side plays that house
+    // instead of the mission's (a side that already has it takes the human side's house; house-only map
+    // objects and event units of the changed sides become their new house's); -1 = the mission's houses.
     World(const formats::MapFile& map, const formats::MisFile& mission, const formats::TileAtr& tileAtr,
           const formats::TileData& tileData, Rules rules, int mySide = 0, int scriptSide = -1,
-          int difficultyLevel = 1);
+          int difficultyLevel = 1, int yourHouse = -1);
     // Skirmish start on a multiplayer map with _SPAWN.MIS: AI sides, random AI houses, an MCV
     // and TECHPOS starting units per player at the map's spawn locations; default win/lose rules.
     World(const formats::MapFile& map, const formats::MisFile& mission, const formats::TileAtr& tileAtr,
@@ -875,8 +982,24 @@ public:
 
     int width() const { return width_; }
     int height() const { return height_; }
-    Cell& cell(int x, int y) { return cells_[static_cast<std::size_t>(y) * width_ + x]; }
-    const Cell& cell(int x, int y) const { return cells_[static_cast<std::size_t>(y) * width_ + x]; }
+    // The original's flat y*width+x index (x = -1 / width still reach the row before / after, as there). An index
+    // outside the map array (only from corrupt data: a crafted mission, save or rules file) reaches a scratch cell
+    // instead of memory past the array: it reads as an empty cell and absorbs writes.
+    Cell& cell(int x, int y) {
+        const std::size_t i = static_cast<std::size_t>(y) * width_ + x;
+        if (i >= cells_.size()) [[unlikely]] return outsideCell();
+        return cells_[i];
+    }
+    const Cell& cell(int x, int y) const {
+        const std::size_t i = static_cast<std::size_t>(y) * width_ + x;
+        if (i >= cells_.size()) [[unlikely]] return outsideCell();
+        return cells_[i];
+    }
+    static Cell& outsideCell() {
+        static thread_local Cell scratch;
+        scratch = Cell{};
+        return scratch;
+    }
     bool inBounds(int x, int y) const { return x >= 0 && y >= 0 && x < width_ && y < height_; }
 
     std::array<Side, kMaxSides>& sides() { return sides_; }
@@ -887,6 +1010,16 @@ public:
     std::uint32_t gameTicks() const { return gameTicks_; }
     Random& rng() { return rng_; }
     const Rules& rules() const { return rules_; }
+    // The Sardaukar drop's template index (-1: none in this game) and the unit whose sidebar icon it shows.
+    int sardaukarDropType() const { return sardaukarDropType_; }
+    int sardaukarIconType() const { return sardaukarIconType_; }
+    // The skirmish / multiplayer Emperor's perks (Sardaukar drop, Guild favour, Imperial tribute): house 3 in a skirmish.
+    bool imperialPerks(int side) const { return skirmish && side >= 0 && side < kMaxSides && sides_[side].house == kSkirmishEmperor; }
+    std::uint32_t starportDelay(int side) const;  // starportFrigateDelay ("Guild favour": shorter for the skirmish Emperor)
+    // The building group of the Imperial palace when this game has the Emperor's perks (-1: none).
+    int imperialPalaceGroup() const {
+        return sardaukarDropType_ >= 0 ? rules_.templates->bin.units[sardaukarDropType_].prereq1BuildingGroup : -1;
+    }
     // "Unit limit" (not original): false = the original 1000 shared slots per side; chosen when
     // the game starts (Rules::unlimitedObjects) and saved with it.
     bool unlimitedObjects() const { return unlimitedObjects_; }
@@ -958,11 +1091,52 @@ public:
     // Units Destroyed conditions on the player's side count the partner's buildings and units too (shared win
     // and lose: neither loses the mission alone while the other stands).
     void coopAddPartner(const CoopPartnerSetup& p);
-    // Two bases against the mission's computer players: every computer side hostile to a human side gets
+    // Two bases against the mission's computer players ("Own base"): every computer side hostile to a human side gets
     // credits x1.5, its unit build rate and emergency build rate intervals x2/3 and its attack strength x1.25
-    // (capped at 100 %). Deterministic; called once at the start.
-    void coopScaleEnemies();
+    // (capped at 100 %).
+    // "Enemy strength" (not original; mp_rules::enemyStrengthOf, owner 2026-12-09): `level` Normal / Co-op / Hard co-op,
+    // `ownBase` = the co-op "Own base" mode. Normal: only Own base is scaled (the values above, as before the rule);
+    // Co-op: Own base keeps those values, the one-base modes (Shared base, Play the ally, co-op skirmish) get credits
+    // x1.25, the build rate intervals x3/4 and attack strength +15 %; Hard co-op (every mode): credits x1.75, the
+    // intervals x1/2, attack strength +30 %. Co-op and Hard co-op also copy the hostile sides' starting units
+    // (coopCopyStartingUnits) and scale their scripted waves (coopScaledWave). No RNG; called once at the start.
+    void coopScaleEnemies(int level, bool ownBase);
+    // The extra starting units of `level` (Co-op: one copy of every second unit of each type per side, so a type's N
+    // units become ceil(1.5 N); Hard co-op: one copy of each), for every non-human side hostile to a human side, in
+    // the fixed order sides 0..7, each side's unit update order; each copy on the nearest free cell around its
+    // original (World::nearestFreeTile, radius 4, never on an object), with its facing and guard state. Not copied:
+    // aircraft, sandworms, MCVs and harvesters. Consumes no RNG. Returns the number of units added.
+    int coopCopyStartingUnits(int level);
+    // A co-op mission's scripted wave (.MIS Reinforcement / Starport Delivery / Unit Spawn) for `side`: the list with
+    // the extra units of the lobby's Enemy strength appended (Co-op 1.5x, Hard co-op 2x, rounded up per type) when
+    // `side` is a computer side hostile to the humans; otherwise the list unchanged.
+    std::vector<std::uint8_t> coopScaledWave(int side, const std::uint8_t* units, int count) const;
+    // The Enemy strength in effect for the running game's scripted waves: a co-op mission's lobby rule, else Normal.
+    int coopWaveLevel() const { return mp_.active && !skirmish ? mp_rules::enemyStrengthOf(mp_.rules) : mp_rules::kEnemyNormal; }
     int coopPartner() const { return mp_.active ? static_cast<int>(static_cast<std::int8_t>(mp_.coopPartner)) : -1; }
+    // Transfers to allies (not original; game/transfer.cpp; lobby rule "Transfers to allies", mp_rules::transfersOf;
+    // strategyfun and MrChaser, YouTube co-op stream; the owner). Only in a multiplayer game, only from a human side to
+    // another human side allied both ways (diplomacy 0) that is still in the game; never to an enemy or a computer side.
+    // Queued orders (GiveUnits / SendCredits), so every peer runs them in the same tick; processOrder refuses what the
+    // rule does not allow. Units: ground units only (no aircraft, no MCV, no sandworm), alive and free: not carried, in
+    // the air, deviated, inside a building, on a repair pad or deploying. A soldier changes sides together with every
+    // other soldier of its side in its cells (cells hold one side's infantry), else it stays. The units keep their
+    // health, spice load and place, stop what they did (a short move to their own cell) and lose their selection.
+    // Credits: taken from the sender's cash first, then its spice; paid to the receiver as cash; refused when the
+    // sender has less than the amount.
+    bool transferTargetOk(int side, int toSide) const;  // the sides, the alliance and the game (not the rule)
+    bool canGiveUnits(int side, int toSide) const { return transferTargetOk(side, toSide) && mp_rules::transfersOf(mp_.rules) >= mp_rules::kTransfersUnits; }
+    bool canSendCredits(int side, int toSide) const { return transferTargetOk(side, toSide) && mp_rules::transfersOf(mp_.rules) == mp_rules::kTransfersAll; }
+    bool unitTransferable(int side, int index) const;  // one unit's own conditions (not the infantry cell rule)
+    int transferableCredits(int side) const;           // what SendCredits may take: cash + spice with the pending drips
+    // Queues the order for the transferable units among `units` (max 255); returns how many went into it (0: nothing queued).
+    int orderGiveUnits(int side, int toSide, const std::vector<int>& units);
+    bool orderSendCredits(int side, int toSide, int amount);
+    // What the last tick transferred (render-only output, not saved): the receiving player's notice.
+    struct TransferEvent {
+        int fromSide = 0, toSide = 0, units = 0, credits = 0;
+    };
+    const std::vector<TransferEvent>& transferEvents() const { return transfers_; }
     // The outcome for one side: single player = gameEndState() for mySide(); multiplayer = that
     // side's own result (defeated / last one standing with its allies).
     GameEnd gameEndState(int side) const;
@@ -1084,12 +1258,15 @@ public:
     // "Unit movement: Modern" (not original; modern_move.cpp, docs/modern-movement.md): ground
     // vehicles drive at any angle on string-pulled paths, accelerate / brake, turn while
     // driving, queue and spread out instead of reserving tiles; a group move order gives each
-    // vehicle its own tile around the target. Infantry, aircraft and worms keep the original
-    // movement. Chosen when the game starts (before the first tick) and saved with it; Original
+    // vehicle its own tile around the target. This rule leaves infantry, aircraft and worms alone.
+    // Chosen when the game starts (before the first tick) and saved with it; Original
     // (false) is bit-exact with the original game.
     // ===================================================================================
     bool modernMovement() const { return modernMovement_; }
     void setModernMovement(bool on) { modernMovement_ = mp_.active ? (mp_.rules & mp_rules::kModernMovement) != 0 : on; }
+    // Optional for infantry, independent of the vehicle movement rule. Chosen at game start.
+    bool infantryTurns() const { return infantryTurns_; }
+    void setInfantryTurns(bool on) { infantryTurns_ = mp_.active ? (mp_.rules & mp_rules::kInfantryTurns) != 0 : on; }
     // "Starport: retry blocked deliveries" (not original; economy.cpp, PR #44 by morfidon): a frigate keeps the
     // paid cargo and retries when the drop tile is blocked or the unit pool is full (the original gives up after
     // 0x51 tries and cancels the delivery). Off = the original rules, bit-exact. Saved in its own tail (v13).
@@ -1101,6 +1278,58 @@ public:
     // placement search (canAIPlaceBuilding) and MCV deployment keep the row-0 refusal in the patch too.
     bool buildTopRow() const { return buildTopRow_; }
     void setBuildTopRow(bool on) { buildTopRow_ = mp_.active ? (mp_.rules & mp_rules::kBuildTopRow) != 0 : on; }
+    // "Wall repair" (not original; production.cpp / economy.cpp; Wolfblade and TAK02, Discord 2026-12-07): the
+    // original never repairs walls (the wall template lacks the repairable flag 0x200). With the rule on, repair
+    // mode works on own walls at the normal building rate (Model_RepairBuildings: ((cost * BuildingRepairValue) >> 1)
+    // / maxHP credits, min 1, per BuildingRepairValue HP), and a finished wall placed on an own damaged wall
+    // restores it to full health (C&C style). Off = the original rules, bit-exact. Saved in the rules tail (v20).
+    bool wallRepair() const { return wallRepair_; }
+    void setWallRepair(bool on) { wallRepair_ = mp_.active ? (mp_.rules & mp_rules::kWallRepair) != 0 : on; }
+    // "Starport order limit" (not original; economy.cpp / ai.cpp; Duke Falcon, forum.dune2k.com 2026-12-08): the
+    // original refuses a starport pick once 6 units are picked in total (ModelStarportPick 0x456fd0). The rule
+    // allows 10 / 15 / 20 or Unlimited (0), which stops at kStarportUnlimitedCap = 40: one frigate's cargo
+    // (Delivery::units) and also every unit the 8 starport types can hold (5 each). 6 = the original rules,
+    // bit-exact. Saved in the rules tail (v21) only when it is not 6.
+    static constexpr int kStarportUnlimitedCap = 40;
+    int starportOrderLimit() const { return starportOrderLimit_; }
+    int starportOrderCap() const { return starportOrderLimit_ <= 0 ? kStarportUnlimitedCap : std::min(starportOrderLimit_, kStarportUnlimitedCap); }
+    void setStarportOrderLimit(int limit) { starportOrderLimit_ = mp_.active ? mp_rules::starportLimitOf(mp_.rules) : validStarportLimit(limit); }
+    static constexpr int validStarportLimit(int v) { return v == 10 || v == 15 || v == 20 || v == 0 ? v : 6; }
+    // "Last enemy units" (not original; mission.cpp evaluateExists; strategyfun and MrChaser, YouTube co-op stream, and the owner, 2026-12-09): Original / Ignore harvesters.
+    // With the rule on, a computer side with no buildings left no longer "exists" through its unarmed ground
+    // vehicles (primaryWeapon -1, not infantry, not the MCV): a hidden last harvester stops holding the mission
+    // open. Human sides keep the original counting (a player with only a harvester left does not lose). Only
+    // gUnitsExist changes; the skirmish flags (_persideflags_6B8258) stay as the original. Off = bit-exact.
+    // Saved in the rules tail (v22, bit 32) only when it is on.
+    bool ignoreLastHarvesters() const { return ignoreLastHarvesters_; }
+    void setIgnoreLastHarvesters(bool on) { ignoreLastHarvesters_ = mp_.active ? (mp_.rules & mp_rules::kIgnoreLastHarvesters) != 0 : on; }
+    // Whether a unit of `side` keeps that side alive (gUnitsExist) under the current rules; evaluateExists' test.
+    // Also used by the frontend's "Show last enemies" (which counts harvesters regardless: countHarvesters).
+    bool countsAsLastUnit(int side, const Unit& u, bool countHarvesters) const;
+    // "Worms eat thumpers" (not original; X3M, Discord #general 2026-12-05: the worms go to a deployed thumper and stay
+    // there but never eat it): Original / On. The original draws a worm to a thumpering thumper on sand
+    // (Worm_FindNearestThumper 0x44d500) but eats only non-infantry, so the thumper is never eaten. With the rule on, a
+    // worm that arrives on or next to a working thumper waits kWormThumperDelay ticks, then swallows it through the same
+    // path as a vehicle (lost counters, explosions, WORMATTACK for the owner, meals++). Off = bit-exact. Saved in the rules
+    // tail (v23, bit 64) only when it is on.
+    static constexpr int kWormThumperDelay = 60;  // ticks the worm waits at the thumper (3 s at GameSpeed 75)
+    static constexpr int kWormWaitMark = 0x1000;  // the waiting worm's rememberX / Y: mark + thumper index / side
+    bool wormsEatThumpers() const { return wormsEatThumpers_; }
+    void setWormsEatThumpers(bool on) { wormsEatThumpers_ = mp_.active ? (mp_.rules & mp_rules::kWormsEatThumpers) != 0 : on; }
+    // "Free harvester when none left" (not original; Module and TAK02, Discord #suggestions 2026-12-09): Original / On.
+    // The original gives a free harvester only with a new refinery (ModelAddBuilding 0x4563b0) and some missions
+    // script a replacement. With the rule on, every side (human or computer) that still owns a refinery but has no
+    // harvester, none in a delivery on its way, gets one by carryall to its first refinery's dock (as a new
+    // refinery's) kFreeHarvesterDelay ticks after it was first seen without one. A side whose mission script has its
+    // own harvester replacement event is left to the script. Subsumes coopHarvesterReplacement. Off = bit-exact.
+    // Saved in the rules tail (v24, bit 128, then freeHarvesterSince_) only when it is on.
+    static constexpr std::uint32_t kFreeHarvesterDelay = 400;  // ticks (about 20 s at GameSpeed 75)
+    bool freeHarvester() const { return freeHarvester_; }
+    void setFreeHarvester(bool on) { freeHarvester_ = mp_.active ? (mp_.rules & mp_rules::kFreeHarvester) != 0 : on; }
+    // Whether repair mode may start on this building: the template's repairable flag, or an own wall with the rule.
+    bool repairable(const Building& b) const;
+    // The own wall on a tile a finished wall may be placed on to restore it ("Wall repair"; kNoIndex = none).
+    int damagedWallAt(int side, int tileX, int tileY) const;
     // "AI: Modern" (not original; ai_modern.cpp, re/notes/ai.md "Modern AI"): the computer players gather their attack
     // units at a staging point outside the target's defences, in rows (infantry in front, siege at the back), wait for
     // a wave size per difficulty, then attack together with attack-move; survivors regroup. Base building, economy
@@ -1125,6 +1354,21 @@ public:
     // Object lookup with the original tile semantics (pixel inputs for units).
     const Unit* unitAt(int pixelX, int pixelY, int& sideOut, int& indexOut) const;  // GetUnitOnTile 0x4a5270
     const Building* buildingAt(int tileX, int tileY, int& sideOut, int& indexOut) const;  // GetBuildingOnTile_0 0x4a5640
+    // Not original (UI helper, no simulation state): the selected own ground unit a click at (pixelX, pixelY) means -
+    // the one the cell hit test (GetUnitOnTile) finds, else the selected one whose centre is nearest to the point
+    // within `radius` px on both axes. A sprite is bigger than its cell and a moving unit holds one cell (two in the
+    // original mover mid-step), so a click on the body of a driving MCV often lands on the next cell; the original
+    // click then became a move order there (X3M, Discord 2026-12-05: "if you try to redeploy, it moves to another
+    // location"). Returns the unit index or -1.
+    int selectedUnitNear(int side, int pixelX, int pixelY, int radius) const;
+    // "Show last enemies" (not original; UI helper, no simulation state; last_enemies.cpp): the ground units (flyers
+    // and worms left out, harvesters included) of every computer side hostile to `viewer` that has no buildings
+    // (walls do not count) and at most `maxUnits` such units left. Human sides are never listed.
+    struct LastEnemyUnit {
+        int side = 0, index = 0;
+        float x = 0, y = 0;  // world pixels (the unit's simulated position)
+    };
+    std::vector<LastEnemyUnit> lastEnemyUnits(int viewer, int maxUnits = 5) const;
     // Read-only queries for the UI (mouse cursor choice, render/cursor.cpp).
     const Unit* unitAt(int pixelX, int pixelY, int& sideOut, int& indexOut, bool skipCloaked) const {
         return getUnitOnTile(pixelX, pixelY, sideOut, indexOut, skipCloaked);
@@ -1149,6 +1393,21 @@ public:
     // The original decrements Unit/Building::flicker once per drawn frame; call once per frame.
     void decayFlicker();
     int difficulty = 1;  // gDifficultyLevel (0 easy, 1 normal, 2 hard): cost % for survivors
+    // Per-side computer-player difficulty (not original; the offline team skirmish lets each computer player
+    // have its own): the level a side's AI uses (skirmish starting credits, ActivateAI's Hard bonus, AI: Modern
+    // wave sizes, the Easy delivery skip). -1 (the default) = `difficulty`, so every original setup is unchanged.
+    int sideDifficulty(int side) const {
+        const int d = sideDifficulty_[static_cast<std::size_t>(side & 7)];
+        return d < 0 ? difficulty : d;
+    }
+    void setSideDifficulty(int side, int level) {
+        sideDifficulty_[static_cast<std::size_t>(side & 7)] = static_cast<std::int8_t>(level < 0 ? -1 : std::min(level, 2));
+    }
+    bool hasSideDifficulties() const {
+        for (std::int8_t d : sideDifficulty_)
+            if (d >= 0) return true;
+        return false;
+    }
 
     // Model functions (also used by tests). Return the object index or -1.
     int addUnit(int side, int type, int x, int y, int targetX, int targetY, int pxOffX = 0, int pxOffY = 0);
@@ -1216,6 +1475,10 @@ public:
     bool orderAutoInfinite(int side, int type);
     bool orderAutoRemove(int side, int type);
     AutoQueueState autoQueueFor(int side, int unitType) const;
+    // Not original (presentation; Slovnoslon, YouTube): true when nothing more of `unitType`'s factory kind is waiting -
+    // no production slot of that factory group holds a unit and no extended-queue run of the group is left (an infinite
+    // run never completes). Without the extended queue every unit completes its order.
+    bool unitOrderComplete(int side, int unitType) const;
     bool orderUpgrade(int side, int buildingGroup);        // 0x2d
     bool orderCancelUpgrade(int side, int buildingType);   // 0x2e (template being upgraded)
     // Place the finished building (top-left of its 4x4 footprint at tileX/tileY).
@@ -1319,6 +1582,12 @@ public:
     // as "the player" (the Spice Harvested condition, extended "my side" filters); = mySide()
     // in a normal game.
     bool playAs() const { return scriptSide_ >= 0; }
+    // "Your house" (not original; your_house.hpp): the sides whose house was changed at the start (bit per
+    // side; 0 = the mission's own houses). The unit / building template a changed side gets for `type`
+    // (vanilla and extended events, map objects); unchanged sides: `type`.
+    std::uint8_t houseSwapped() const { return houseSwapped_; }
+    int yourHouseUnit(int side, int type) const;
+    int yourHouseBuilding(int side, int type) const;
     int scriptSide() const { return scriptSide_ >= 0 ? scriptSide_ : mySide_; }
     bool buildingsExist(int side) const { return buildingsExist_[side & 7] != 0; }  // gBuildingsExist
     bool unitsExist(int side) const { return unitsExist_[side & 7] != 0; }          // gUnitsExist
@@ -1412,6 +1681,9 @@ public:
             BuildingAttackUnit,      // 0x1e GenerateBuildingAttackUnitOrder 0x459d20 (ProcessOrder case 0xb)
             BuildingAttackBuilding,  // 0x1f GenerateBuildingAttackBuildingOrder 0x459de0 (case 0xc)
             AttackMove,              // not original (attack_move.cpp); x/y = destination tile
+            // Transfers to allies (not original; transfer.cpp; lobby rule mp_rules::transfersOf).
+            GiveUnits,    // targetSide = the receiving side, payload = the unit indices (u16, little endian)
+            SendCredits,  // targetSide = the receiving side, x = the amount
         } kind;
         int side, unitIndex, x, y;
         int targetSide = 0, targetIndex = kNoIndex;
@@ -1455,12 +1727,15 @@ private:
     void updateRepairing(Unit& u);                         // case 0x17 (state 25)
     void updateLeavingRepairPad(Unit& u);                  // case 0x18 (state 26)
     void updateWormWandering(Unit& u);                     // UpdateUnit case 0x19 (state 27)
+    void wormSwallow(Unit& worm, Unit& victim, int victimSide);  // the vehicle meal of state 27 (also "Worms eat thumpers")
+    Unit* thumperNextToWorm(const Unit& worm, int& sideOut);     // "Worms eat thumpers": a working thumper on / next to the worm
     void updateWormEating(Unit& u);                        // case 0x1a (state 28)
     void updateWormSleeping(Unit& u);                      // case 0x1b (state 29)
     void updateSelfdestruct(Unit& u);                      // case 0x1d (state 31)
     void updateThumper(Unit& u);                           // case 0x1e (state 32)
     bool deathHandFlight(Unit& u);                         // FUN_00494cd0 (false = exploded)
     void launchDeathHand(int side, int tileX, int tileY);  // FUN_0049e860
+    void launchSardaukarDrop(int side, int tileX, int tileY);  // not original: a carryall brings the squad to the tile
     void specialWeapon(int side, int beh, int tileX, int tileY);  // ProcessOrder case 0x1d
     bool findThumper(int fromX, int fromY, int& ox, int& oy);              // FUN_0044d500
     bool findVehicleOnSand(int fromX, int fromY, int& ox, int& oy) const;  // FUN_0044d630
@@ -1663,6 +1938,7 @@ private:
     void markFlyer(int x, int y, bool on);                                        // 0x49f370 / 0x49f330
     void initStarport(Side& s);                                                   // FUN_0046e7a0
     void updateStarport(Side& s);                                                 // FUN_0046ddc0
+    void updateImperialTribute(Side& s);  // not original (the skirmish Emperor's "Imperial tribute")
     void queueDelivery(Side& s, int x, int y, int unitType, int type, int deployAction);
     void starportPick(int side, int type);                                        // ModelStarportPick 0x456fd0
     void starportUnpick(int side, int type);                                      // ModelStarportUnpick 0x4570d0
@@ -1728,6 +2004,12 @@ private:
         sounds_.push_back(mentatEvent(name, queue, throttle, priority));
         sounds_.back().side = side;
     }
+    // UNITREADY for a unit of `unitType` (tagged SoundEvent::unitType; not part of the model state).
+    void unitReadyMentat(int side, int unitType) {
+        const std::size_t n = sounds_.size();
+        mentat(side, "UNITREADY", true);
+        if (sounds_.size() > n) sounds_.back().unitType = unitType;
+    }
     static SoundEvent mentatEvent(const char* name, bool queue, int throttle = 0, int priority = 0) {
         SoundEvent e{-1, name};
         e.house = true;
@@ -1780,6 +2062,10 @@ private:
     };
     void loadMissionEvents(const formats::MisFile& mission);  // Mission__LoadObjectives (events part)
     void coopHarvesterReplacement();                          // coop.cpp: the player's harvester replacement for the other humans
+    void freeHarvesterCheck();                                // coop.cpp: "Free harvester when none left"
+    // coop.cpp: the timer period of the mission script's harvester replacement event for `side` (0 = none).
+    std::uint32_t scriptedHarvesterPeriod(int side) const;
+    bool harvesterOnItsWay(const Side& S) const;              // a harvester alive or in an active delivery
     void checkEvents();                                       // Mission__CheckEvents 0x453b90
     void executeEvent(const MisEvent& e);                     // FUN_00454120
     bool evaluateExists(int side, bool units);                // EvaluateIfBuildingsOrUnitsExistForSide 0x455290
@@ -1804,6 +2090,7 @@ private:
     void aiDefaults(int side);                     // InitAI FUN_0041af50 for one side
     // Play as any side (not original; mission.cpp).
     void setupPlayAs(const formats::MisFile& mission);
+    void setupYourHouse(int house);          // "Your house": swap the houses, before the map objects
     bool playAsHostile(int other) const;     // enemy of the human side either way (diplomacy 1)
     void missionOutcome(bool scriptWin);      // Mission Win / Fail events (10/11, extended ET_WIN/ET_LOSE)
     void checkPlayAsEnd();                    // elimination rules, after the mission's events
@@ -1824,6 +2111,11 @@ private:
     std::uint32_t gameTicks_ = 0;
     Random rng_;
     Rules rules_;
+    // Not original: the templates plus the Sardaukar drop's template (a skirmish / multiplayer game with an Emperor side;
+    // rules_.templates then points here). Rebuilt from the setup, not saved.
+    std::shared_ptr<const formats::Templates> ownTemplates_;
+    int sardaukarDropType_ = -1, sardaukarIconType_ = -1;  // the drop's template index, the unit whose icon it shows
+    void addSardaukarDropTemplate();
     int mySide_ = 0;
     bool unlimitedObjects_ = false;              // saved (v8)
     int orderUnitLimit_ = kOrderUnitsOriginal;   // UI setting, not saved
@@ -1832,6 +2124,10 @@ private:
     std::vector<SoundEvent> sounds_;
     std::vector<SoundEvent> uiSounds_;
     std::vector<ShotEvent> shots_;  // render-only output (not saved, never read by the model)
+    std::vector<TransferEvent> transfers_;  // render-only output of the last tick (transfer.cpp; not saved)
+    void processGiveUnits(const Order& o);     // transfer.cpp
+    void processSendCredits(const Order& o);
+    Unit* transferUnit(int fromSide, int toSide, int index);
     int screenShakes_ = 0;
     int unitResponseType_ = -1, unitResponseKind_ = 0;
     formats::Vars defaultVars_{};
@@ -1856,6 +2152,8 @@ private:
     // sides seen hostile with objects since the start (bit per side; the elimination win needs one).
     int scriptSide_ = -1;
     std::uint8_t playAsHostiles_ = 0;
+    // "Your house" (not original): the sides whose house changed (saved in the v19 tail, only when set).
+    std::uint8_t houseSwapped_ = 0;
     // Several human sides (docs/multiplayer.md). Saved in the v11 multiplayer tail, present only
     // when `active` (single-player saves and hashes are unchanged). The single-player copies of
     // the per-side fields (Cell::shroud, lowMoneyWarned_, radarOnline_, win_/lose_) stay
@@ -1893,6 +2191,7 @@ private:
     int numCratesAllowed_ = 0;
     bool netWorms_ = true;  // gNetWorms (skirmish/MP setup, not saved: a load rebuilds the world from the same setup); the Thumper needs it
     std::array<int, kMaxSides> playerColors_{-1, -1, -1, -1, -1, -1, -1, -1};
+    std::array<std::int8_t, kMaxSides> sideDifficulty_{-1, -1, -1, -1, -1, -1, -1, -1};  // sideDifficulty (save v17 tail)
     CheatState cheats_;
     std::vector<RallyPoint> rallyPoints_;    // not original (rally.cpp)
     std::vector<RallyPending> rallyPending_;
@@ -1900,13 +2199,24 @@ private:
     // Modern movement (not original; modern_move.cpp): the switch is saved (v10: the world
     // section's modern tail); the rest is scratch rebuilt every tick, not saved.
     bool modernMovement_ = false;
+    bool infantryTurns_ = false;           // "Infantry turns: On the move", optional world tail (v26)
     bool buildTopRow_ = false;               // not original (production.cpp); saved from v13 in the rules tail
+    bool wallRepair_ = false;                // not original (production.cpp); saved from v20 in the rules tail
+    bool ignoreLastHarvesters_ = false;      // "Last enemy units: Ignore harvesters"; saved from v22 in the rules tail
+    bool wormsEatThumpers_ = false;          // "Worms eat thumpers"; saved from v23 in the rules tail
+    bool freeHarvester_ = false;             // "Free harvester when none left"; saved from v24 in the rules tail
+    // "Free harvester when none left": per side the tick it was first seen with a refinery and no harvester (0 = not
+    // waiting); saved with the rule (v24).
+    std::array<std::uint32_t, kMaxSides> freeHarvesterSince_{};
+    int starportOrderLimit_ = 6;             // "Starport order limit": 6 original, 10/15/20, 0 Unlimited; saved from v21
     bool starportRetry_ = false;             // not original (economy.cpp); saved from v13 in its own tail
     bool modernAi_ = false;                  // not original (ai_modern.cpp); saved from v14 in the rules tail
     std::array<ModernAiArmy, kMaxSides> modernArmies_{};
     std::vector<std::int32_t> vehicleAt_;    // per cell: (side << 16 | index) + 1 of the vehicle there, 0 = none
     std::uint32_t vehicleAtTick_ = 0xFFFFFFFFu;
     std::vector<std::int32_t> astarG_, astarFrom_;  // A* scratch (per cell)
+    std::vector<std::uint64_t> astarOpen_;
+    std::vector<int> astarPath_;
     struct RouteCell {
         std::uint32_t seen = 0, terrainStamp = 0;
         int cost = 0;  // entry surcharge, or -1 if this vehicle cannot enter in this search

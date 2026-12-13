@@ -3,16 +3,23 @@
 #include "platform/net_game.hpp"
 #include "platform/safe_fs.hpp"
 
+#include <cstdlib>
+
 #include "formats/content_manifest.hpp"
+#include "formats/content_transfer.hpp"
 #include "formats/io.hpp"
+#include "formats/language.hpp"
 #include "formats/mission_ini.hpp"
 #include "game/coop.hpp"
+#include "platform/community_menu.hpp"
 #include "platform/data_dir.hpp"
 #include "game/save_check.hpp"
+#include "net/loopback.hpp"
 #include "game/savegame.hpp"
 #include "platform/mp_start.hpp"
 #include "platform/mp_downloads.hpp"
 #include "platform/mp_files.hpp"
+#include "net/save_transfer.hpp"
 #include "platform/saves.hpp"
 #include "render/ui_text.hpp"
 
@@ -47,6 +54,8 @@ std::uint64_t mpRulesHash(const std::string& dataDir) { return formats::rulesFin
 
 formats::ContentManifest mpContent(const std::string& dataDir, bool mission, const std::string& file, const std::string& campaignId,
                                    const std::string& overlay) {
+    // Names from the host: a single plain file name each (also checked when the lobby message is decoded).
+    if (!formats::isSafeFileName(file) || (!campaignId.empty() && !formats::isSafeFileName(campaignId))) return {};
     return mission ? formats::missionContent(dataDir, builtinMissionDirs(), file, campaignId, overlay)
                    : formats::skirmishContent(dataDir, file, overlay);
 }
@@ -63,7 +72,8 @@ std::uint64_t mpDataHash(const std::string& dataDir, const game::MpStart& m) {
     return mine;
 }
 
-std::uint64_t mpContentHash(const std::string& dataDir, const net::LobbySettings& set) {
+std::uint64_t mpContentHash(const std::string& dataDir, const net::LobbySettings& set, std::string* verifiedOverlay) {
+    if (verifiedOverlay) verifiedOverlay->clear();
     if (set.loading()) return 0;  // a saved game has its own check (the save's content hash)
     const bool mission = set.mode == net::LobbyMode::CoopCampaign;
     const std::string& file = mission ? set.mission : set.map;
@@ -73,7 +83,10 @@ std::uint64_t mpContentHash(const std::string& dataDir, const net::LobbySettings
     // A joiner that received these files before (or just now): the download folder of the host's fingerprint.
     if (const std::string ov = mpDownloadDir(set.contentHash); !ov.empty()) {
         const std::uint64_t got = mpContent(dataDir, mission, file, set.campaignId, ov).lobbyHash();
-        if (got == set.contentHash) return got;
+        if (got == set.contentHash) {
+            if (verifiedOverlay) *verifiedOverlay = ov;
+            return got;
+        }
     }
     return mine;
 }
@@ -86,6 +99,7 @@ std::uint32_t parseMpRules(const std::string& list) {
         const std::size_t q = std::min(list.find(',', p), list.size());
         const std::string k = list.substr(p, q - p);
         if (k == "modern") v |= r::kModernMovement;
+        else if (k == "infantry-turns") v |= r::kInfantryTurns;
         else if (k == "unlimited-units") v |= r::kUnlimitedUnits;
         else if (k == "rally") v |= r::kRallyPoints;
         else if (k == "queue") v |= r::kExtendedQueue;
@@ -94,6 +108,22 @@ std::uint32_t parseMpRules(const std::string& list) {
         else if (k == "starport-retry") v |= r::kStarportRetry;
         else if (k == "top-row") v |= r::kBuildTopRow;
         else if (k == "modern-ai") v |= r::kModernAi;
+        else if (k == "wall-repair") v |= r::kWallRepair;
+        else if (k == "ignore-harvesters") v |= r::kIgnoreLastHarvesters;
+        else if (k == "worms-eat-thumpers") v |= r::kWormsEatThumpers;
+        else if (k == "free-harvester") v |= r::kFreeHarvester;
+        else if (k.rfind("transfers=", 0) == 0) {  // transfers=off|units|all ("Transfers to allies")
+            const std::string n = k.substr(10);
+            v = r::withTransfers(v, n == "all" ? r::kTransfersAll : n == "units" ? r::kTransfersUnits : r::kTransfersOff);
+        }
+        else if (k.rfind("enemy-strength=", 0) == 0) {  // enemy-strength=normal|coop|hard (co-op games)
+            const std::string n = k.substr(15);
+            v = r::withEnemyStrength(v, n == "hard" ? r::kEnemyHardCoop : n == "coop" ? r::kEnemyCoop : r::kEnemyNormal);
+        }
+        else if (k.rfind("starport-limit=", 0) == 0) {  // starport-limit=6|10|15|20|unlimited
+            const std::string n = k.substr(15);
+            v = r::withStarportLimit(v, n == "unlimited" ? 0 : std::atoi(n.c_str()));
+        }
         else if (k == "pause" || k == "tactical-pause") v |= r::kTacticalPause;
         else if (!k.empty() && k != "none") SDL_Log("--mp-rules: unknown rule '%s'", k.c_str());
         p = q + 1;
@@ -117,9 +147,17 @@ GameStart gameStartOf(const game::MpStart& m) {
     g.sk.difficulty = m.difficulty;
     g.sk.crates = m.crates;
     g.movement = (m.rules & game::mp_rules::kModernMovement) ? 1 : 0;
+    g.infantryTurnsRule = (m.rules & game::mp_rules::kInfantryTurns) ? 1 : 0;
     g.starportRetryRule = (m.rules & game::mp_rules::kStarportRetry) ? 1 : 0;
     g.buildTopRowRule = (m.rules & game::mp_rules::kBuildTopRow) ? 1 : 0;
     g.modernAiRule = (m.rules & game::mp_rules::kModernAi) ? 1 : 0;
+    g.wallRepairRule = (m.rules & game::mp_rules::kWallRepair) ? 1 : 0;
+    g.starportLimitRule = game::mp_rules::starportLimitOf(m.rules);
+    g.lastEnemiesRule = (m.rules & game::mp_rules::kIgnoreLastHarvesters) ? 1 : 0;
+    g.thumperRule = (m.rules & game::mp_rules::kWormsEatThumpers) ? 1 : 0;
+    g.freeHarvesterRule = (m.rules & game::mp_rules::kFreeHarvester) ? 1 : 0;
+    // The 1998 CD's data: the rules the fingerprint was made of (formats::rulesFingerprint; equal on every peer).
+    g.cdRules106Rule = formats::installedDataIsCd() && formats::cdRules106() ? 1 : 0;
     g.mp = m;
     g.contentOverlay = mpDownloadDir(m.dataHash);  // community files received in the lobby (verified for this fingerprint)
     return g;
@@ -343,12 +381,15 @@ net::LobbySettings lobbySettingsFrom(const Options& o, const Settings& s, const 
             t.coopMode = game::CoopMode::Shared;
         }
     }
+    if (!o.mpRulesSet)  // "Transfers to allies": Units + credits in co-op, off in versus (--mp-rules transfers=... sets it)
+        t.rules = game::mp_rules::withTransfers(t.rules, t.mode == net::LobbyMode::Versus ? game::mp_rules::kTransfersOff
+                                                                                       : game::mp_rules::kTransfersAll);
     return t;
 }
 
-NetGame::~NetGame() {
-    if (!session || !transport) return;
-    if (session->state() == net::NetSession::State::Running) {
+void NetGame::endSession() {
+    if (!session) return;
+    if (transport && session->state() == net::NetSession::State::Running) {
         std::uint64_t now = steadyMs();
         session->leave(now);
         while (!session->leaveDone(now)) {
@@ -358,9 +399,51 @@ NetGame::~NetGame() {
             now = steadyMs();
         }
     }
+    hostClosed = hostClosed || session->hostClosed();
+    session.reset();
+}
+
+void NetGame::idle() {
+    if (!transport || session) return;
+    int peer = -1;
+    std::vector<std::uint8_t> d;
+    while (transport->receive(peer, d)) {
+        const auto type = net::messageType(d);
+        if (type == net::MsgType::Reject && back && !back->host && peer == back->hostPeer) hostClosed = true;
+    }
+    if (online && online->status() == net::InternetTransport::Status::Failed) hostClosed = true;
+}
+
+bool NetGame::canReturn() const {
+    if (!transport || !back || hostClosed) return false;
+    if (session && session->hostClosed()) return false;
+    return true;
+}
+
+NetGame::~NetGame() {
+    if (!transport) return;
+    endSession();
+    // The host leaves for the menu: the room is closed, the last match's players get no lobby to return to.
+    if (back && back->host) {
+        const auto r = net::encodeReject("the host closed the game");
+        for (const net::LobbyPlayer& p : back->lobby.players)
+            if (p.human && p.peer >= 0)
+                for (int i = 0; i < 3; ++i) transport->send(p.peer, r);
+    }
 }
 
 // --- the connection (lobby) ------------------------------------------------------------------
+
+std::string multiplayerWireText(const std::string& text, std::size_t maxBytes) {
+    const std::string utf8 = uiUtf8(text);
+    if (utf8.size() <= maxBytes) return utf8;
+    namespace lang = formats::lang;
+    const int active = lang::activeCodepage();
+    const int legacy = active == lang::kUtf8 ? 1252 : active;
+    const std::string bytes = lang::toCodepage(utf8, legacy);
+    // Test the display decoder as well as the size. It must see the original text.
+    return bytes.size() <= maxBytes && uiUtf8(bytes) == utf8 ? bytes : utf8;
+}
 
 std::unique_ptr<NetConnect> NetConnect::host(const net::LobbySettings& set, const net::LobbyPlayer& me, std::uint16_t port,
                                              std::uint64_t rulesHash, std::string& error) {
@@ -370,7 +453,10 @@ std::unique_ptr<NetConnect> NetConnect::host(const net::LobbySettings& set, cons
     udp->acceptNewPeers(true);
     c->port_ = udp->localPort();
     c->t_ = std::move(udp);
-    c->host_ = std::make_unique<net::LobbyHost>(*c->t_, set, me, rulesHash);
+    net::LobbyPlayer host = me;
+    host.name = multiplayerWireText(me.name, 32);
+    c->rulesHash_ = rulesHash;
+    c->host_ = std::make_unique<net::LobbyHost>(*c->t_, set, std::move(host), rulesHash);
     c->beacon_ = std::make_unique<net::LanBeacon>();
     return c;
 }
@@ -391,7 +477,8 @@ std::unique_ptr<NetConnect> NetConnect::join(const std::string& address, const s
     net::UdpTransport* t = udp.get();
     c->t_ = std::move(udp);
     c->address_ = c->t_->peerName(peer);
-    c->join_ = std::make_unique<net::LobbyClient>(*c->t_, peer, name, rulesHash, nowMs);
+    c->rulesHash_ = rulesHash;
+    c->join_ = std::make_unique<net::LobbyClient>(*c->t_, peer, multiplayerWireText(name, 32), rulesHash, nowMs);
     // The mesh: a link to every other player's machine, at the address the host knows it by. A machine the host
     // sees as loopback (127.x) runs on the host's computer: that is the host's address from here.
     std::string hostIp;
@@ -447,14 +534,16 @@ int NetConnect::myRow() const { return host_ ? 0 : join_->you(); }
 bool NetConnect::inLobby() const { return host_ || (join_ && join_->state() == net::LobbyClient::State::InLobby); }
 
 void NetConnect::attachContent(const std::string& dataDir) {
-    auto resolver = [dataDir](const net::LobbySettings& set) { return mpContentHash(dataDir, set); };
     dataDir_ = dataDir;
     if (host_) {
-        host_->setContentResolver(resolver);
+        host_->setContentResolver([this](const net::LobbySettings& set) { return mpContentHash(dataDir_, set); });
         host_->setTransferHandler([this](int peer, net::MsgType type, std::span<const std::uint8_t> d) { onHostTransfer(peer, type, d); });
     }
     if (join_) {
-        join_->setContentResolver(resolver);
+        lobbyContentOverlay_.clear();
+        join_->setContentResolver([this](const net::LobbySettings& set) {
+            return mpContentHash(dataDir_, set, &lobbyContentOverlay_);
+        });
         join_->setTransferHandler([this](net::MsgType type, std::span<const std::uint8_t> d) { onJoinTransfer(type, d); });
     }
 }
@@ -465,7 +554,16 @@ namespace {
 bool filesDiffer(const net::LobbyPlayer& mine, const net::LobbySettings& set) {
     return set.contentHash != 0 && !set.loading() && mine.contentFor == set.contentHash && mine.content != set.contentHash;
 }
+// What a transfer is for: a loaded save's content hash (crc4430, GitHub #67), else the map / mission's fingerprint.
+std::uint64_t transferKey(const net::LobbySettings& set) { return set.loading() ? set.saveHash : set.contentHash; }
 }  // namespace
+
+bool NetConnect::needsTransfer() const {
+    if (!join_ || join_->you() < 0) return false;
+    const net::LobbySettings& set = join_->lobby().set;
+    if (set.loading()) return checkedSave_ == set.saveHash && !join_->mine().haveSave;  // this machine looked and has no copy
+    return filesDiffer(join_->mine(), set);
+}
 
 void NetConnect::onHostTransfer(int peer, net::MsgType type, std::span<const std::uint8_t> d) {
     const std::uint32_t session = net::xferSessionOf(d);
@@ -512,14 +610,15 @@ int NetConnect::activeSenders() const {
 bool NetConnect::canRequestFiles() const {
     if (!join_ || join_->state() != net::LobbyClient::State::InLobby || join_->you() < 0) return false;
     const net::LobbySettings& set = join_->lobby().set;
-    if (set.transfer != net::XferAvail::Offer || !filesDiffer(join_->mine(), set)) return false;
-    return !receiver_ || receiver_->state() == net::FileReceiver::State::Failed || receiver_->fingerprint() != set.contentHash;
+    if (set.transfer != net::XferAvail::Offer || !needsTransfer()) return false;
+    return !receiver_ || receiver_->state() == net::FileReceiver::State::Failed || receiver_->fingerprint() != transferKey(set);
 }
 
 void NetConnect::requestFiles(std::uint64_t nowMs) {
     if (!join_ || join_->you() < 0) return;
     const net::LobbySettings set = join_->lobby().set;
-    if (set.contentHash == 0 || set.loading()) return;
+    if (set.loading()) return requestSave(nowMs);
+    if (set.contentHash == 0) return;
     failedFp_ = 0;
     receiverSet_ = set;
     const std::uint64_t fp = set.contentHash;
@@ -577,6 +676,53 @@ void NetConnect::requestFiles(std::uint64_t nowMs) {
     last_.state = net::XferState::Running;
 }
 
+// A loaded save this machine does not have (crc4430, GitHub #67): the host's .d2kmp, checked (size, hash, decodes, the
+// lobby's save hash) and written into this machine's saves/mp (net/save_transfer.hpp).
+void NetConnect::requestSave(std::uint64_t nowMs) {
+    const std::uint64_t fp = join_->lobby().set.saveHash;
+    if (fp == 0) return;
+    failedFp_ = 0;
+    receiverSet_ = join_->lobby().set;
+    const std::string dir = mpSavesDir();
+    if (dir.empty()) {
+        last_ = {};
+        last_.state = net::XferState::Failed;
+        last_.error = "no folder for multiplayer saves";
+        failedFp_ = fp;
+        return;
+    }
+    auto received = std::make_shared<std::vector<std::uint8_t>>();
+    auto name = std::make_shared<std::string>();
+    net::FileReceiver::Hooks h;
+    h.plan = [fp, name](const formats::TransferManifest& offer, std::vector<bool>& want, std::string& refusal, bool& missing) {
+        missing = false;
+        if (!net::planMpSaveTransfer(offer, fp, want, refusal)) return false;
+        *name = offer.entries[0].dest.substr(std::string(net::kMpSaveDest).size());
+        SDL_Log("mp: getting the saved game %s (%llu bytes) from the host", name->c_str(), static_cast<unsigned long long>(offer.entries[0].size));
+        return true;
+    };
+    h.store = [fp, received](const formats::TransferManifest& offer, int index, const std::vector<std::uint8_t>& bytes, std::string& error) {
+        if (!net::checkMpSaveFile(offer, index, bytes, fp, error)) return false;
+        *received = bytes;
+        return true;
+    };
+    h.commit = [fp, received, name, dir](std::string& error) {
+        if (received->empty()) {
+            error = "the saved game did not arrive";
+            return false;
+        }
+        const std::string path = net::storeMpSaveFile(dir, *name, *received, fp, error);
+        if (path.empty()) return false;
+        SDL_Log("mp: received the host's saved game into %s", path.c_str());
+        return true;
+    };
+    const std::uint32_t session = static_cast<std::uint32_t>((nowMs * 2654435761ull) ^ (fp >> 7) ^ reinterpret_cast<std::uintptr_t>(this)) | 1u;
+    receiver_ = std::make_unique<net::FileReceiver>(*t_, join_->hostPeer(), fp, session, std::move(h), nowMs);
+    receiverSeen_ = false;
+    last_ = {};
+    last_.state = net::XferState::Running;
+}
+
 NetConnect::Transfer NetConnect::transfer() const {
     if (fake_) return *fake_;
     return last_;
@@ -589,15 +735,27 @@ void NetConnect::pollTransfers(std::uint64_t nowMs) {
             return;
         }
         const net::LobbySettings& set = host_->state().set;
-        if (set.contentHash != offerFp_) {
+        if (transferKey(set) != offerFp_) {
             // Another choice: what can be sent for it; transfers of the old one stop.
             for (auto& sd : senders_) sd->cancel("the host chose another map");
             senders_.clear();
-            offerFp_ = set.contentHash;
+            offerFp_ = transferKey(set);
             offer_ = {};
             net::XferAvail avail = net::XferAvail::Nothing;
             std::uint64_t bytes = 0;
-            if (offerFp_ != 0 && !dataDir_.empty() && !set.loading()) {
+            if (offerFp_ != 0 && set.loading()) {
+                // A loaded save (crc4430, GitHub #67): OpenD2K's own file, so it may always be offered.
+                std::vector<std::uint8_t> file;
+                try {
+                    if (!savePath_.empty()) file = formats::readFile(savePath_);
+                } catch (const std::exception&) {
+                    file.clear();
+                }
+                offer_ = net::mpSaveOfferOf(offerFp_, savePath_, file);
+                avail = offer_.refusal.empty() ? net::XferAvail::Offer : net::XferAvail::Refused;
+                bytes = offer_.sendBytes();
+                if (avail == net::XferAvail::Refused) SDL_Log("mp: the saved game cannot be sent: %s", offer_.refusal.c_str());
+            } else if (offerFp_ != 0 && !dataDir_.empty() && !set.loading()) {
                 const bool mission = set.mode == net::LobbyMode::CoopCampaign;
                 offer_ = formats::transferManifestOf(mpContent(dataDir_, mission, mission ? set.mission : set.map, set.campaignId), dataDir_, offerFp_);
                 avail = offer_.refusal.empty() ? net::XferAvail::Offer : offer_.nothingToSend ? net::XferAvail::Nothing : net::XferAvail::Refused;
@@ -624,12 +782,13 @@ void NetConnect::pollTransfers(std::uint64_t nowMs) {
     }
     if (!join_ || join_->state() != net::LobbyClient::State::InLobby || join_->you() < 0) return;
     const net::LobbySettings& set = join_->lobby().set;
-    if (receiver_ && receiver_->fingerprint() != set.contentHash) {
+    const std::uint64_t key = transferKey(set);
+    if (receiver_ && receiver_->fingerprint() != key) {
         if (!receiver_->finished()) receiver_->cancel("the host chose another map");
         receiver_.reset();
         last_ = {};
     }
-    if (!receiver_ && set.autoSendFiles && set.transfer == net::XferAvail::Offer && failedFp_ != set.contentHash && filesDiffer(join_->mine(), set))
+    if (!receiver_ && key != 0 && set.autoSendFiles && set.transfer == net::XferAvail::Offer && failedFp_ != key && needsTransfer())
         requestFiles(nowMs);
     if (receiver_) {
         receiver_->poll(nowMs);
@@ -641,7 +800,11 @@ void NetConnect::pollTransfers(std::uint64_t nowMs) {
         last_.total = receiver_->totalBytes();
         if (st == net::FileReceiver::State::Done) {
             last_.state = net::XferState::Done;
-            if (fresh) join_->recheckContent();  // fingerprint again (with the download folder): the verdict turns OK
+            if (fresh) {
+                ++downloadRevision_;
+                if (set.loading()) checkedSave_ = 0;  // look for the save again (next poll): haveSave turns on
+                else join_->recheckContent();  // fingerprint again (with the download folder): the verdict turns OK
+            }
         } else if (st == net::FileReceiver::State::Failed) {
             last_.state = receiver_->missingOriginal() ? net::XferState::MissingOriginal : net::XferState::Failed;
             last_.error = receiver_->error();
@@ -696,11 +859,11 @@ bool NetConnect::hostLoad(const std::string& path, std::string& error) {
     net::LobbySettings& t = st.set;
     t.mode = m.campaign() ? net::LobbyMode::CoopCampaign : m.humanSideCount() < m.humanCount() ? net::LobbyMode::CoopSkirmish : net::LobbyMode::Versus;
     if (m.campaign()) {
+        if (t.missionTitle.empty() || t.mission != m.mission) t.missionTitle = m.mission;
         t.mission = m.mission;
         t.campaignId = m.campaignId;
         t.missionSide = m.missionSide;
         t.coopMode = m.coopMode;
-        if (t.missionTitle.empty() || t.mission != m.mission) t.missionTitle = m.mission;
     } else {
         if (t.map != m.map) t.mapTitle = m.map;
         t.map = m.map;
@@ -757,7 +920,20 @@ std::vector<std::string> NetConnect::statusLines() const {
         for (const auto& p : l.players) humans += p.human;
         out.push_back(host_->autoStart > 0 ? render::trf("Players: %d / %d", humans, static_cast<int>(host_->autoStart)) : render::trf("Players: %d", humans));
         const auto& log = host_->log();
-        for (std::size_t i = log.size() > 6 ? log.size() - 6 : 0; i < log.size(); ++i) out.push_back(trNet(log[i]));
+        using Kind = net::LobbyHost::LogEntry::Kind;
+        for (std::size_t i = log.size() > 6 ? log.size() - 6 : 0; i < log.size(); ++i) {
+            const auto& entry = log[i];
+            const std::string subject = uiUtf8(entry.subject);
+            switch (entry.kind) {
+            case Kind::Hosting: out.push_back(render::tr("Hosting")); break;
+            case Kind::Starting: out.push_back(render::tr("Starting")); break;
+            case Kind::Joined: out.push_back(render::trf("%s joined from %s", subject.c_str(), uiUtf8(entry.detail).c_str())); break;
+            case Kind::Left: out.push_back(render::trf("%s left", subject.c_str())); break;
+            case Kind::Disconnected: out.push_back(render::trf("%s left (connection lost)", subject.c_str())); break;
+            case Kind::Removed: out.push_back(render::trf("%s was removed", subject.c_str())); break;
+            case Kind::Refused: out.push_back(render::trf("Refused %s: %s", subject.c_str(), uiUtf8(trNet(entry.detail)).c_str())); break;
+            }
+        }
         out.push_back(render::tr("Waiting for players... (Esc cancels)"));
     } else if (join_) {
         out.push_back(render::trf("Joining %s", address_.c_str()));
@@ -785,10 +961,68 @@ std::unique_ptr<NetGame> NetConnect::takeGame(std::uint64_t nowMs) {
         online_->setRoomDetails(static_cast<std::uint8_t>(host_->state().set.mode), onlineRoomMap(host_->state().set), houses);
     }
     if (online_ && host_) online_->updateRoom(static_cast<int>(cfg.start.humanCount()), host_->state().set.maxPlayers, false);
+    // What "Back to lobby" needs after the match (a saved game's lobby too: the room returns to a new game).
+    NetReturn back;
+    back.host = host_ != nullptr;
+    back.lobby = lobby();
+    back.hostPeer = join_ ? join_->hostPeer() : -1;
+    back.address = address_;
+    back.port = port_;
+    back.regions = regions_;
+    back.rulesHash = rulesHash_;
+    if (join_) back.name = join_->mine().name;
+    g->back = std::move(back);
     g->transport = std::move(t_);
     g->session = std::make_unique<net::NetSession>(*g->transport, cfg, nowMs);
     left_ = true;
     return g;
+}
+
+std::unique_ptr<NetConnect> NetConnect::backToLobby(NetGame& game, std::uint64_t nowMs, std::string& error) {
+    if (!game.canReturn()) {
+        error = "the host closed the game";
+        return nullptr;
+    }
+    game.endSession();
+    const NetReturn& b = *game.back;
+    auto c = std::make_unique<NetConnect>();
+    c->online_ = game.online;
+    c->regions_ = b.regions;
+    c->address_ = b.address;
+    c->port_ = b.port;
+    c->rulesHash_ = b.rulesHash;
+    c->t_ = std::move(game.transport);
+    game.online = nullptr;
+    if (b.host) {
+        net::LobbyReturn ret;
+        ret.previous = b.lobby;
+        ret.nowMs = nowMs;
+        c->host_ = std::make_unique<net::LobbyHost>(*c->t_, ret, b.rulesHash);
+        if (auto* udp = dynamic_cast<net::UdpTransport*>(c->t_.get())) {
+            udp->acceptNewPeers(true);
+            c->beacon_ = std::make_unique<net::LanBeacon>();
+        }
+        return c;
+    }
+    c->join_ = std::make_unique<net::LobbyClient>(*c->t_, b.hostPeer, b.name, b.rulesHash, nowMs, static_cast<std::uint32_t>(net::kReturnWaitMs));
+    c->join_->returning(b.lobby.round);
+    if (c->online_) {
+        c->join_->setPeerResolver(c->online_->meshResolver());
+    } else if (auto* t = dynamic_cast<net::UdpTransport*>(c->t_.get())) {
+        std::string hostIp;
+        std::uint16_t hostPort = 0;
+        net::splitHostPort(c->address_, hostIp, hostPort);
+        c->join_->setPeerResolver([t, hostIp](const std::string& a) {
+            std::string h, err;
+            std::uint16_t p = 0;
+            if (!net::splitHostPort(a, h, p)) return -1;
+            if (h.rfind("127.", 0) == 0 && hostIp.rfind("127.", 0) != 0) h = hostIp;
+            return t->addPeer(h, p, err);
+        });
+    } else {
+        c->join_->setPeerResolver(net::loopbackPeer);  // (tests: an in-process network)
+    }
+    return c;
 }
 
 void NetConnect::abort(const std::string& reason) {

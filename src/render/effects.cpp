@@ -104,9 +104,12 @@ void Effects::reset() {
     flashes_.clear();
     scorch_.clear();
     worms_.clear();
+    wormArcs_.clear();
+    wormChannels_.clear();
     dropIns_.clear();
     dropInImpacts_.clear();
     assemblies_.clear();
+    rises_.clear();
     marks_.clear();
     pending_.clear();
     for (auto& v : lastShot_) v.clear();
@@ -188,6 +191,43 @@ void Effects::buildTextures() {
                     const float ca = r > 0 ? u / r : 0;  // cos of the angle from +x
                     const float span = std::clamp((ca - 0.42f) / 0.4f, 0.0f, 1.0f);
                     a = rim * span * span * (3 - 2 * span);
+                    break;
+                }
+                case kFurrow: {
+                    // Run the grains along the furrow. Its shadow falls back into the trench.
+                    const float n = noise2(3.2f * u, 2 * v, 215) - 0.5f;
+                    const float grit = noise2(18 * u, 38 * v, 221) - 0.5f;
+                    const float f = v + 0.39f * n + 0.18f * grit;
+                    const float edge = 1 - smooth01(0.35f, 0.97f, std::abs(u) + 0.17f * n);
+                    lum = std::clamp(0.54f + 0.39f * smooth01(-0.15f, 0.17f, f) + 0.27f * grit, 0.0f, 1.0f);
+                    a = edge * std::exp(-f * f * 3.7f) * (0.82f + 0.35f * n + 0.21f * grit);
+                    break;
+                }
+                case kCrest: {
+                    // A wave of loose sand. The slip face falls off sharply, the back
+                    // breaks into streaks and the terrain remains visible between them.
+                    const float n = noise2(4 * u, 5 * v, 173) - 0.5f;
+                    const float grit = noise2(23 * u, 34 * v, 179) - 0.5f;
+                    const float bank = v + 0.23f * n + 0.06f * grit;
+                    const float slope = u + 0.84f * bank * bank - 0.37f + 0.24f * n + 0.12f * grit;
+                    const float ridge = std::exp(-slope * slope * (slope > 0 ? 27 : 2.8f));
+                    const float shade = std::clamp(0.5f + 4.2f * slope, 0.0f, 1.0f);
+                    const float edge = 1 - smooth01(0.5f, 0.98f, std::abs(bank));
+                    const float folds = noise2(u * 5, bank * 18, 211);
+                    lum = std::clamp(0.92f - 0.38f * shade + 0.26f * grit + 0.15f * n, 0.0f, 1.0f);
+                    a = edge * ridge * (0.65f + 0.5f * folds) * smooth01(-0.99f, -0.56f, u);
+                    break;
+                }
+                case kFilament: {
+                    // One continuous cross section. The core stays icy white at a bend and the
+                    // overlapping edges of the blue corona cannot paint over it in a later pass.
+                    const float core = std::exp(-v * v * 151);
+                    const float sheath = std::exp(-v * v * 28);
+                    const float air = std::exp(-v * v * 5);
+                    rgb[0] = 0.085f + 0.04f * sheath + 0.895f * core;
+                    rgb[1] = 0.19f + 0.42f * sheath + 0.43f * core;
+                    rgb[2] = 1;
+                    a = 0.37f * air + 0.66f * sheath + 0.41f * core;
                     break;
                 }
                 case kLine: a = std::exp(-v * v * 9) * 0.85f + 0.15f * std::exp(-v * v * 2.5f); break;
@@ -295,8 +335,8 @@ void Effects::buildTextures() {
                 default: break;
                 }
                 // 1px transparent border per cell so linear filtering never bleeds between cells.
-                // (kLine keeps its u ends: strips join end to end; sampling stays inside the cell.)
-                if (((x == 0 || x == kTexCell - 1) && t != kLine) || y == 0 || y == H - 1) a = 0;
+                // Keep the ends of the strip textures: neighbouring quads share that edge.
+                if (((x == 0 || x == kTexCell - 1) && t != kLine && t != kFilament) || y == 0 || y == H - 1) a = 0;
                 if (t == kGlowPM) lum = a;  // premultiplied: the Light blend ignores alpha
                 const int A = std::clamp(int(a * 255 + 0.5f), 0, 255), L = std::clamp(int(lum * 255 + 0.5f), 0, 255);
                 auto ch = [](float c) { return std::clamp(int(c * 255 + 0.5f), 0, 255); };
@@ -1305,6 +1345,7 @@ void Effects::buildMarks() {
     burnMarks();   // soot around burning buildings (render/effects_fire.cpp)
     dropInMarks(); // drop-in build-up: the shadow under a falling building, the dark sand of its landing
     assemblyMarks(); // assemble build-up: the survey outline (render/effects_assemble.cpp)
+    riseMarks();     // rise from rock: the cracked ground, the earth heaped round it (render/effects_rise.cpp)
     for (const Wreck& k : wrecks_) {
         const float e = time_ - k.start;
         const float cx = (k.x0 + k.x1) * 0.5f, cy = (k.y0 + k.y1) * 0.5f;
@@ -1404,9 +1445,10 @@ void Effects::buildMarks() {
             marks_.push_back({m.x, m.y, L, W * 0.8f, m.rot, kScorch, Blend::Alpha, withAlpha(scaleRgb(m.c, 0.72f), int(48 * a))});
             for (int k = -1; k <= 1; k += 2) {  // the ridges, a little irregular; the one facing north-west lit
                 const float o = W * (0.62f + 0.25f * hashf(m.seed, 3 + k)) * float(k);
-                const float lit = ny * float(k) < 0 ? 0.62f : 0.4f;  // towards a warm highlight (the dome texture shades it)
-                marks_.push_back({m.x + nx * o, m.y + ny * o, L * (0.7f + 0.3f * hashf(m.seed, 7 + k)), W * (0.34f + 0.14f * hashf(m.seed, 9 + k)),
-                                  m.rot, kMound, Blend::Alpha, withAlpha(lerpColour(m.c, rgba(255, 242, 214, 255), lit), int(120 * a))});
+                const float lit = ny * float(k) < 0 ? 0.56f : 0.34f;
+                const float rot = m.rot + (k < 0 ? kPi : 0) + 0.27f * (hashf(m.seed, 12 + k) - 0.5f);
+                marks_.push_back({m.x + nx * o, m.y + ny * o, L * (0.82f + 0.37f * hashf(m.seed, 7 + k)), W * (0.53f + 0.22f * hashf(m.seed, 9 + k)),
+                                  rot, kFurrow, Blend::Alpha, withAlpha(lerpColour(m.c, rgba(255, 242, 214, 255), lit), int(122 * a))});
             }
             break;
         }
@@ -1787,6 +1829,7 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
     updateBurns(w, dt, cam, viewW, viewH, showShroud);          // (render/effects_fire.cpp)
     updateDropIns(w, atlas, dt, cam, viewW, viewH, showShroud); // (render/effects_dropin.cpp)
     updateAssemblies(w, atlas, dt, cam, viewW, viewH, showShroud); // (render/effects_assemble.cpp)
+    updateRises(w, atlas, dt, cam, viewW, viewH, showShroud);      // (render/effects_rise.cpp)
     // The death explosions of a wrecked building (EX_BUILDING, 2 per solid tile) do not shake on
     // their own: the wreck shakes by the building's size.
     auto inWreck = [&](float x, float y) -> const Wreck* {
@@ -2364,6 +2407,7 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
         ++i;
     }
     buildBeams();
+    updateWormArcs(dt);  // the wormsign channels (render/effects_events.cpp)
     if (dt > 0) step(dt);
     budget_.step(dt, areaK_);  // effects intensity: the busy level (render/fx_budget.hpp)
     // D2K_FX_BUDGET_LOG=1: the busy level once a second (effect time).
@@ -2552,6 +2596,33 @@ void Effects::drawAir(const Camera& cam) {
             }
     };
     if (!hideParticles()) {
+        // Draw the electric channels under the airborne dust. One pair of shared edges
+        // per bend, with both ends projected from their actual height above the sand.
+        float u0, v0, u1, v1;
+        texRect(kFilament, u0, v0, u1, v1);
+        for (const auto& c : wormChannels_) {
+            auto project = [z](const wormsign::Point& p, int) {
+                return wormsign::Projected{p.x * z, (p.y - p.z) * z, z};
+            };
+            auto strip = [&](int j, wormsign::Offset l, wormsign::Offset r) {
+                const auto& a = c.p[j];
+                const auto& b = c.p[j + 1];
+                const float ax = a.x * z - ox, ay = (a.y - a.z) * z - oy;
+                const float bx = b.x * z - ox, by = (b.y - b.z) * z - oy;
+                const SDL_FColor left{1, 1, 1, a.light}, right{1, 1, 1, b.light};
+                const SDL_Vertex p0{{ax - l.x * z, ay - l.y * z}, left, {u0, v0}};
+                const SDL_Vertex p1{{bx - r.x * z, by - r.y * z}, right, {u1, v0}};
+                const SDL_Vertex p2{{bx + r.x * z, by + r.y * z}, right, {u1, v1}};
+                const SDL_Vertex p3{{ax + l.x * z, ay + l.y * z}, left, {u0, v1}};
+                // A single diagonal across a bend would pull the white core off the
+                // path and into the halo. Give it its own edge on both sides.
+                const float vm = (v0 + v1) * 0.5f;
+                const SDL_Vertex m0{{ax, ay}, left, {u0, vm}};
+                const SDL_Vertex m1{{bx, by}, right, {u1, vm}};
+                vAlpha_.insert(vAlpha_.end(), {p0, p1, m1, p0, m1, m0, m0, m1, p2, m0, p2, p3});
+            };
+            wormsign::ribbon(c, project, strip);
+        }
         for (const auto& p : beams_) one(p);
         for (const auto& p : particles_) one(p);
     }

@@ -1,9 +1,12 @@
 # Android
 
 OpenD2K builds as an Android app (`android/`, app id `com.opend2k.app`, minSdk 26 / Android 8.0,
-arm64-v8a + x86_64, landscape). Like the iPad build it is a *touch platform* (`kTouchPlatform`): touch
+arm64-v8a + armeabi-v7a + x86_64, landscape; armeabi-v7a for 32-bit devices such as many Android TVs). Like the iPad build it is a *touch platform* (`kTouchPlatform`): touch
 controls, Enhanced graphics by default, phone layout (`render/phone_hud.*`) when the screen's short side
 is under 600 dp, the iPad/tablet touch layout above that (`Settings::touchLayout` overrides it).
+The touch command bar (Stop, Deploy, Guard, the context buttons Attack-move / Rally point / Clear rally, deselect,
+groups) is the same as on iOS: docs/ios.md §4 and "Phone layout". Attack-move shows for armed units whatever Options →
+Attack-move says (that option guards the desktop A key only); multiplayer follows the lobby rule.
 
 ## Game data
 The data page's **Choose installer (.exe)...** opens the system file picker (Storage Access Framework, no
@@ -38,6 +41,20 @@ The Java side is SDL's own `SDLActivity`, taken from the SDL source tree (`-Psdl
 downloads the tarball pinned in FetchSDL.cmake), so Java and native SDL always match.
 In Android Studio: open `android/`, put `sdl.dir=<SDL source>` in `android/local.properties`.
 
+### Checks on a device ABI (32-bit)
+The simulation must give the same results on every ABI (lockstep multiplayer, saves). `-DD2K_ANDROID_TESTS=ON` (with
+the NDK toolchain, outside Gradle) also builds the command-line `d2k` (`SDL_MAIN_HANDLED`) and `game_test`, with SDL and
+libc++ linked statically (`-DANDROID_STL=c++_static`; an emulator's ARM translation does not search
+`LD_LIBRARY_PATH`); `-DD2K_TEST_DATA_DIR=/data/local/tmp/d2k/data` is where the tests look for game data (and
+`../campaigns` next to it). Run them with `adb shell` and `D2K_ANDROID_CLI=1` (skips the APK asset unpacking, which
+needs SDL's Java side). The data folder names are case-sensitive there (`maps`, `Missions`, `bin`).
+Legion results (2026-12-06, dev d722c0c + the fixes below; API 30 x86 emulator image, armeabi-v7a through its ARM
+translation): `--simtest --map H5V1.MAP` gives `fa6fe9de2d1e8aa5` / `41227621f000357e` on x86 and armeabi-v7a, as on
+64-bit; `game_test` passes with game data; a headless lockstep game (`--host` on Windows x64, `--join 10.0.2.2` from the
+emulator, 3000 ticks, sync hash every 100) ends `status=ok` with equal hashes on both sides.
+Fixed for 32-bit: `Side::prevBuildingIcons` / `prevUnitIcons` were `std::size_t` and saved by size (4 bytes on 32-bit
+instead of 8: a different save file and sync hash); the simtest's distance searches used `long` with `1L << 40`.
+
 ## Signing
 Release APKs are signed with the project key, which is **never in the repository**. It is held by the
 owner (generated 2026-11-13 on the Windows build machine, PKCS12, alias `opend2k`, RSA 4096, 30 years;
@@ -45,6 +62,23 @@ certificate SHA-256 `99:34:B6:C6:81:44:F9:8E:DC:9C:0F:A2:EB:A5:26:AB:60:1A:9A:DF
 Every future update must be signed with the same key or Android refuses to install it over the old one.
 `package_android.sh` takes it from the environment: `D2K_KEYSTORE` (path), `D2K_KEYSTORE_PASS`
 (optional `D2K_KEY_ALIAS`, `D2K_KEY_PASS`), handed to Gradle as `ORG_GRADLE_PROJECT_*` properties.
+
+## Performance and memory (0.0.5 regression, 2026-12-09)
+0.0.5 packed `assets/terrain` into the APK (bdd32ff, so the Designed / Faithful terrain works on Android). In 0.0.4
+the terrain fell back to the tiles; since 0.0.5 the Enhanced preset (the Android default) bakes the Faithful 2D terrain
+(`render3d/terrain_bake.*`): the material arrays + rocks, the chunks with their half / quarter copies, 4x MSAA targets
+and up to 160 MB of detail tiles, about +450 MB over the upscaled tiles (desktop footprint, A1V1 and H5V1), and the
+whole map was baked in ONE GPU submission. On the owner's TCL TV (Mali-G52, 2.4 GB) the welcome page's preview game
+never finished that bake (watchdog 4 / 8 / 16 / 32 s, 576-642 MB of Mali GPU memory held by the app) and the kernel
+OOM killer took the app and the system UI; on phones a submission that long trips the driver's GPU job timeout:
+`VK_ERROR_DEVICE_LOST` (issue #73). Since then:
+- the full bake is one chunk per command buffer, each waited for (same draws, same picture);
+- on Android the bake has no 4x MSAA (the multisampled targets are real allocations) and 64 MB of detail tiles;
+- "lite" devices (under 3.5 GB of RAM, `deviceTier`) get the upscaled 2D terrain in the Enhanced / 3D presets
+  (`Settings::presetTerrain2d`; a saved preset moves with it) and never build the Graphics previews' preview game
+  (shipped / cached pictures only; a preset card falls back to the standard device's shipped picture).
+GPU memory on Mali is not in `dumpsys meminfo` ("Graphics 0"): the kernel's `mali ... OOM notifier: tsk SDLThread ...
+N kB` lines in logcat show it.
 
 ## Notes
 - Renderer: SDL's GPU renderer on Vulkan where available (the 3D mode needs it); otherwise SDL falls back

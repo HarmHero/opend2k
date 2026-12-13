@@ -99,6 +99,8 @@ void testCodec() {
     const HostRegisterMsg h2 = decodeHostRegister(encode(h));
     CHECK(h2.key == h.key && h2.gameProtocol == 1002 && h2.flags == h.flags && h2.passwordHash == 99 && h2.mode == 2 && h2.players == 3);
     CHECK(h2.name.size() == kMaxNameLength && h2.map == "A4V1" && h2.local.size() == 2 && h2.local[1] == (Endpoint{3, 4}));
+    h.map = "穆阿迪布之穴（大型，4–6 人）";
+    CHECK(decodeHostRegister(encode(h)).map == "穆阿迪布之穴（大型，4–6 人");
 
     RoomStateMsg r;
     r.code = "ABCDEF";
@@ -327,6 +329,22 @@ void testLimits() {
         answered += !f.out.empty();
     }
     CHECK(answered == 5);
+    // Spoofed sources: at most maxTrackedIps addresses get rate-limit state; the rest are dropped until idle
+    // entries expire.
+    ServerConfig c3;
+    c3.maxTrackedIps = 100;
+    Harness g(c3);
+    int got = 0;
+    for (std::uint32_t i = 0; i < 300; ++i) {
+        g.send(Endpoint{0x0A000000u + i, 5000}, encodeStatusQuery());
+        got += !g.out.empty();
+    }
+    CHECK(got == 100);
+    CHECK(g.core.stats(g.now).ips == 100);
+    g.now += 121000;
+    g.core.tick(g.now);
+    g.send(Endpoint{0x0B000001u, 5000}, encodeStatusQuery());
+    CHECK(!g.out.empty());
 }
 
 void testExpiry() {
@@ -571,6 +589,38 @@ void testStats() {
     CHECK(GameStats::top(flood.maps, 10).size() == 10);
 }
 
+// "Back to lobby" (game 0.0.6): a started room whose host registers it open again is a lobby again: listed, joinable,
+// the match counted as ended (its length), and the next start a new game. The players who stayed keep their member ids.
+void testBackToLobby() {
+    std::int64_t clock = 1700000000;
+    Harness h;
+    h.core.utcNow = [&] { return clock; };
+    const Endpoint host = ep(1, 8001), a = ep(2, 8002), b = ep(3, 8003), c = ep(4, 8004);
+    const std::string code = registerRoom(h, host, 201, true, 0, "Arena", {}).code;
+    CHECK(h.join(a, 211, code).error == RvError::Ok && h.join(b, 221, code).error == RvError::Ok);
+    registerRoom(h, host, 201, false, 0, "Arena", {0, 1, 2});  // the match starts
+    CHECK(h.list(ep(50, 1)).rooms.empty() && h.join(c, 231, code).error == RvError::AlreadyStarted);
+    std::string st = h.core.statusText(h.now);
+    CHECK(statusValue(st, "games_total") == "1" && statusValue(st, "games_running") == "1");
+    // b leaves after the match (its slot frees); the host returns to the lobby 5 minutes after the start.
+    h.send(b, encode(LeaveMsg{221}));
+    h.now += 300000;
+    registerRoom(h, host, 201, true, 0, "Arena", {0, 1});
+    st = h.core.statusText(h.now);
+    CHECK(statusValue(st, "games_running") == "0" && statusValue(st, "lobbies_open") == "1" && statusValue(st, "timed_games") == "1" &&
+          statusValue(st, "avg_game_s") == "300" && statusValue(st, "returns_to_lobby") == "1" && statusValue(st, "games_total") == "1");
+    CHECK(h.list(ep(50, 1)).rooms.size() == 1 && h.core.roomMembers(code) == 2);  // listed again; host + a (a stayed)
+    // A newcomer takes the free slot; a refresh of the open lobby changes nothing.
+    const JoinStateMsg j = h.join(c, 231, code);
+    CHECK(j.error == RvError::Ok && j.you == 3 && h.core.roomMembers(code) == 3);
+    registerRoom(h, host, 201, true, 0, "Arena", {0, 1});
+    CHECK(statusValue(h.core.statusText(h.now), "returns_to_lobby") == "1");
+    // The rematch counts as a new game.
+    registerRoom(h, host, 201, false, 0, "Arena", {0, 1, 2});
+    st = h.core.statusText(h.now);
+    CHECK(statusValue(st, "games_total") == "2" && statusValue(st, "games_running") == "1" && h.join(ep(5, 1), 241, code).error == RvError::AlreadyStarted);
+}
+
 }  // namespace
 
 int main() {
@@ -585,6 +635,7 @@ int main() {
     testExpiry();
     testMesh();
     testStats();
+    testBackToLobby();
     std::printf("server_test: %d checks, %d failed\n", gChecks, gFailed);
     return gFailed ? 1 : 0;
 }

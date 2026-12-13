@@ -16,7 +16,10 @@
 //   phone layout           = long press on a quick-build icon: its menu (+ Pin / Unpin); a
 //                            horizontal swipe on the drawer tab / the drawer opens / closes it;
 //                            the buttons shrink to small icons with larger touch areas
-//   on-screen buttons      = Menu, Stop, Deploy, Guard, Deselect (X), "1998" (the classic view,
+//   on-screen buttons      = Menu, Stop, Deploy, Guard, Deselect (X), the context buttons (touch_logic.hpp:
+//                            Attack-move with armed units selected, Rally point / Clear rally with one own
+//                            factory; Attack-move / Rally point arm, the next battlefield tap is the order, a
+//                            second tap on the button / Deselect / Menu disarms), "1998" (the classic view,
 //                            Enhanced / 3D: hold = peek, or a tap toggles it - Settings::classicView),
 //                            groups 1-5 (tap selects, hold assigns)
 // A real mouse / trackpad keeps working as on the Mac (its events are not touch events).
@@ -57,7 +60,8 @@ private:
     struct Btn {
         SDL_FRect r{};
         std::string label;
-        int kind = 0;  // 0 menu, 1 stop, 2 deploy, 3 guard, 4 deselect, 5 classic view, 10+n group n
+        int kind = 0;  // 0 menu, 1 stop, 2 deploy, 3 guard, 4 deselect, 5 classic view, 6 tactical pause,
+                       // 7 attack-move, 8 rally point, 9 clear rally, 10+n group n
         SDL_FRect t{};  // touch area (phone layout: larger than the small button)
     };
     struct PopupItem {
@@ -71,6 +75,8 @@ private:
     void button(Session& s, Ui& ui, float x, float y, int button, bool down);
     void click(Session& s, Ui& ui, float x, float y, int button, SDL_Keymod mod = SDL_KMOD_NONE);
     void hideMouse(Session& s, Ui& ui);
+    void showToast(std::string text, Uint64 now, Uint64 ms = 1600);
+    static bool buttonLit(Session& s, int kind);  // the outline lit: group used, peek / pause / attack-move / rally on
     void tap(Session& s, Ui& ui, float x, float y, Uint64 now);
     void layoutButtons(Session& s, Ui& ui);
     int buttonAt(float x, float y) const;

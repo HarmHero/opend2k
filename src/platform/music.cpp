@@ -58,6 +58,39 @@ void MusicPlayer::stop() {
     restart_ = true;
 }
 
+std::string MusicPlayer::next() {
+    if (files_.empty()) return {};
+    const std::string before = current_;
+    const std::string pick = pickRandom();
+    if (pick.empty() || pick == before) return {};
+    current_ = pick;
+    restart_ = true;
+    return currentName();
+}
+
+std::string MusicPlayer::prettyTrackName(const std::string& stem) {
+    std::string s = stem;
+    for (auto& c : s)
+        if (c == '_') c = ' ';
+    bool hasLower = false, hasUpper = false;
+    for (const char c : s) {
+        hasLower = hasLower || std::islower((unsigned char)c);
+        hasUpper = hasUpper || std::isupper((unsigned char)c);
+    }
+    if (!(hasLower && hasUpper)) {  // ARAKATAK / arakatak -> Arakatak
+        for (auto& c : s) c = char(std::tolower((unsigned char)c));
+        if (!s.empty()) s[0] = char(std::toupper((unsigned char)s[0]));
+    }
+    return s;
+}
+
+std::string MusicPlayer::currentName() const {
+    if (current_.empty()) return {};
+    const auto it = files_.find(current_ + ".aud");
+    const std::string stem = it == files_.end() ? current_ : std::filesystem::path(it->second).stem().string();
+    return prettyTrackName(stem);
+}
+
 void MusicPlayer::silenceForMovie(Audio& audio, const char* what) {
     if (!silenced_) SDL_Log("Music: paused for movie %s (was %s)", what, current_.empty() ? "silent" : current_.c_str());
     silenced_ = true;

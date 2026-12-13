@@ -36,6 +36,7 @@ struct Options {
     std::string httpGetUrl, httpGetOut;
     std::string map;      // --map NAME: go straight into that mission (empty = main menu)
     int playAs = -1;      // --play-as SIDE: play the --map mission as that side (GameStart::playAsSide)
+    int yourHouse = -1;   // --your-house atreides|harkonnen|ordos (or 0..2): GameStart::yourHouse ("Your house")
     std::string tileset;  // --tileset NAME.R16 (empty = take it from the map's mission file)
     std::string screenshot;
     // --record DIR (with --frames N, --record-fps F): deterministic recording - every frame
@@ -64,6 +65,8 @@ struct Options {
     int strikeSide = -1;   // --strike-side S --strike-from N: from tick N the seat's idle armed units attack side S's units
     int strikeFrom = 0;
     int ticks = 0;         // --ticks N: simulate N ticks before showing/screenshotting
+    int cdRules = -1;      // --cd-rules 1.00|1.06: the 1998 CD's data with its own / the 1.06 rules (docs/cd-vs-106.md)
+    int infantryTurns = -1;  // --infantry-turns original|moving (Enhanced / 3D)
     int movement = -1;     // --movement original|modern ("Unit movement" of the games started; -1 = Settings)
     bool battle = false;   // --battle: every armed ground unit attacks the nearest enemy (demo)
     bool vfxDemo = false;  // --vfx-demo: a weapon effects gallery around --at (render checks; changes the world)
@@ -90,6 +93,7 @@ struct Options {
     std::string mapSurroundings;  // --map-surroundings off|band|full (on = band) (Reimagined; docs/3d-mode.md "World beyond the map")
     std::string sandDrift;     // --sand-drift on|off (Reimagined; docs/3d-mode.md "Sand drift")
     std::string tiltWithZoom;  // --tilt-with-zoom on|off (3D; docs/3d-mode.md "Tilt with zoom"; screenshot modes)
+    std::string zoomLimit;     // --zoom-limit free|wider|original (Enhanced / 3D; Settings::zoomLimit; screenshot modes)
     std::string aerialHaze;    // --aerial-haze on|off (Reimagined; docs/3d-mode.md "Aerial haze": depth haze + bloom)
     std::string timeOfDay;  // --time-of-day day|dawn|dusk|night|cycle (Enhanced / 3D; docs/enhanced-graphics.md "Lighting")
     std::string lighting;   // --lighting classic|modern (Enhanced / 3D; docs/enhanced-graphics.md "Lighting")
@@ -98,8 +102,14 @@ struct Options {
     // --msaa 1|2|4, --aniso 1|4|16, --vsync on|off|adaptive, --fps-limit 0|30|60|120.
     std::string quality, hdr, hdrOutput, vsync;
     std::string display;  // --display B,C,G,S: brightness, contrast, gamma x100, saturation (Settings)
+    // Stereo output (Settings::stereo; platform/stereo.hpp): --stereo off|sbs|sbs-full|sbs-aspect|tb|tb-full (sbs / tb =
+    // the half formats; sbs-half / tb-half also read), --stereo-separation PERCENT (Eye separation 0..400),
+    // --stereo-convergence PERCENT (Convergence), --stereo-swap [on|off] (bare = on). One-frame runs: this run only.
+    std::string stereo, stereoSwap;
+    int stereoSeparation = -1, stereoConvergence = -1;
     int msaa = 0, aniso = 0, fpsLimit = -1;
     std::string resolution3d;  // --resolution3d auto|100|75|50 (Settings::resolution3d)
+    std::string upscale3d;     // --upscale3d smooth|sharp (Settings::upscale3d)
     std::string graphics;  // --graphics original|enhanced|3d (empty = the saved setting);
                            // --hq = enhanced, --classic-ui = original
     // --graphics-preset original|enhanced|3d|3d-classic: that graphics preset (Settings::applyPreset) before
@@ -117,12 +127,12 @@ struct Options {
     std::string minimapNav;        // --minimap-without-radar auto|original|navigate (empty = the saved setting / the default)
     std::string wildlife;          // --wildlife on|off (Enhanced / 3D; render/wildlife.*; empty = the saved setting / the default)
     std::string vehicleAnimation;  // --vehicle-animation original|modern (empty = the saved setting)
-    std::string infantryScale;  // --infantry-scale 1|1.25|1.5 (Enhanced / 3D infantry size; empty = saved)
+    std::string infantryScale;  // --infantry-scale 0.5|0.8|1|1.25|1.5 (Enhanced / 3D infantry size; empty = saved)
     std::string panelTransparency;  // --panel-transparency off|light|medium (Enhanced panel; empty = saved)
     std::string shroud;    // --shroud classic|soft (Enhanced shroud edge; empty = the saved setting)
     std::string shroudLook;  // --shroud-look black|sandstorm (Enhanced / 3D; docs/enhanced-graphics.md "Sandstorm shroud")
     std::string stormLightning;  // --storm-lightning on|off (the Sandstorm shroud's lightning; docs/enhanced-graphics.md)
-    // Option clips / screenshots only (ignored in a normal run, never saved): --health-bars selected|damaged|damaged-all|always,
+    // Option clips / screenshots only (ignored in a normal run, never saved): --health-bars selected|damaged|damaged-all|always|hover,
     // --smooth-motion on|off, --group-numbers off|selected|always (tools/release/render_option_clips.py).
     std::string healthBars, smoothMotion, groupNumbers;
     bool reveal = false;   // --reveal: draw without shroud
@@ -133,22 +143,26 @@ struct Options {
     bool noMusic = false;  // --no-music
     bool skirmish = false; // --skirmish: start --map as a skirmish (lobby values from the settings)
     int skirmishAi = 0;    // --skirmish-ai N: computer players of that skirmish (this run; 0 = the setting)
+    int skirmishHouse = -1;  // --skirmish-house N: the player's house of that skirmish, 0..3 (3 the Emperor; -1 = the setting)
     // Multiplayer without a network (docs/multiplayer.md; hot-seat / debug): --mp-local-sides 0,1
     // = player k commands side list[k] (equal entries: co-op shared command), all on this
     // machine, as a multiplayer skirmish of --map; --mp-view N = the side shown (F9 cycles).
     std::vector<int> mpLocalSides;
+    std::vector<int> mpTeams;  // --mp-teams 1,1[,2...]: the hot-seat players' teams (equal non-zero = allies; screenshots)
     std::vector<std::uint32_t> mpColours;  // --mp-colours RRGGBB[,RRGGBB...]: free colours of the hot-seat players (screenshots)
     int mpView = -1;
     // --mp-selftest: headless lockstep check - two Worlds from one start and one order stream,
     // hashes compared every 100 ticks (needs the game data; --map picks the multiplayer map).
     bool mpSelftest = false;
+    // --wifi-receive-selftest: headless check of the Wi-Fi receiver (platform/wifi_receive.hpp) over 127.0.0.1.
+    bool wifiSelftest = false;
     // Networked multiplayer (docs/multiplayer.md Phase B; docs/multiplayer-testing.md):
     // --host [--port N] --map 2PLAY1.MAP [--players N] [--skirmish-ai N] [--mp-rules LIST]: wait for
     // N-1 players on UDP port N (default 47100), then start; --join HOST[:PORT]: connect and play.
     // --mp-headless: no window - scripted orders for this side, --ticks N (default 3000), prints
     // the final sync hash ("MP-RESULT ..."). --mp-sabotage T: one extra local order at tick T (a
     // deliberate desync). --name NAME: the player name. --mp-timeout S: give up waiting after S s.
-    // --mp-delay N: input delay in ticks (host). --mp-rules: comma list of modern,unlimited-units,
+    // --mp-delay N: input delay in ticks (host). --mp-rules: comma list of modern,infantry-turns,unlimited-units,
     // rally,queue,attack-move,unlimited-orders (host; default: the host's settings).
     bool mpHost = false;
     std::string mpJoin;          // HOST[:PORT]
@@ -215,6 +229,7 @@ struct Options {
     // (gMouseMode: 2 repair, 3 sell, 4 air strike target, 5 death hand target).
     std::optional<std::pair<float, float>> cursorAt;
     int cursorMode = 0;
+    int gameEnd = 0;             // --game-end won|lost: one-frame runs draw the game end (banner screenshots)
     std::string sidebarPage;     // --sidebar-page starport|upgrade|select-upgradable: open that sidebar page
                                  //   / select an upgradable building (screenshots)
     std::string menuPage;        // --menu-page NAME (main, campaign, missions[-a|-h|-o], briefing,
@@ -232,11 +247,18 @@ struct Options {
     int windowW = 0, windowH = 0;
     std::string resolution;
     std::string uiScale;  // --ui-scale auto|100..300: the Enhanced UI scale for this run (Settings::uiScale)
-    // --phone-layout / --tablet-layout: Settings::touchLayout Phone / Tablet for this run (the iPhone
+    // --phone-layout / --tablet-layout / --tv-layout: Settings::touchLayout Phone / Tablet / Tv for this run (the iPhone
     // layout on the Mac for testing); --ui-size tiny|small|normal: Settings::phoneUiSize this run;
     // --safe-insets L,T,R,B: pretend the window has these safe-area insets (points; e.g. an iPhone
     // 12 Pro Max in landscape: 47,0,47,21) for phone-layout screenshots.
     std::string touchLayout, phoneUiSize;
+    // --gamepad-script FILE (one-frame runs, tests): a virtual gamepad driven by the script (platform/gamepad.hpp).
+    std::string gamepadScript;
+    // --pad-preset default|ps1: the gamepad layout for this run (Settings::pad; one-frame runs, tests).
+    std::string padPreset;
+    // --gpu-probe FILE: build the pipelines FILE lists and log which the GPU accepts, then quit (render3d/gpu_probe.hpp);
+    // --gpu-probe-dump DIR: write the built-in MSL sources to DIR and quit.
+    std::string gpuProbe, gpuProbeDump;
     // --phone-menus D: the front end's phone layouts (Menu::phoneUi) on a desktop, D output pixels per
     // dp (e.g. 1 at --window 844x390, 2.8125 for a 450 dpi Android phone at 2340x1080); with
     // --safe-insets the welcome page keeps out of the notch too.

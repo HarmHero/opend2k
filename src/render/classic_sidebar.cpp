@@ -1,7 +1,12 @@
 #include "render/classic_sidebar.hpp"
 
+#include "render/sidebar.hpp"
+
 #include "render/side_colour.hpp"
 #include "render/build_icons.hpp"
+#include "render/ttf_font.hpp"
+#include "render/ui_text.hpp"
+#include "formats/language.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -45,7 +50,7 @@ constexpr int kDataFrameDigitBlank = 37;  // DAT_006e5748
 constexpr int kDataFrameGroupDigit0 = 17; // DAT_006e2df0[10]: small digits 0..9 (starport picks)
 
 // Unit behaviours handled by the special-weapon click path (palace weapons / airstrike).
-bool specialUnit(int beh) { return beh == 4 || beh == 9 || beh == 10 || beh == 12; }
+bool specialUnit(int beh) { return game::isPalacePower(beh); }
 
 formats::Rgba packRgb(int r, int g, int b) {
     return 0xFF000000u | (std::uint32_t(b) << 16) | (std::uint32_t(g) << 8) | std::uint32_t(r);
@@ -497,12 +502,32 @@ void ClassicSidebar::drawCredits(const game::World& w, int side) {
     }
 }
 
+int ClassicSidebar::textWidth(const std::string& text) const {
+    if (TtfFont::needsBitmapFallback(text)) {
+        if (!unicode_) unicode_ = TtfFont::makeRegular(r_);
+        return int(unicode_->width(text, assets_.fontCol ? assets_.fontCol->height : 12));
+    }
+    if (!assets_.fontCol) return 0;
+    const int cp = formats::lang::activeCodepage();
+    return assets_.fontCol->textWidth(cp == formats::lang::kUtf8 ? formats::lang::forBitmapFont(text, 1252) : text);
+}
+
 void ClassicSidebar::drawText(const std::string& text, int x, int y, const SDL_Color* tint) {
     const formats::Font* f = assets_.fontCol;
+    if (TtfFont::needsBitmapFallback(text)) {
+        if (!unicode_) unicode_ = TtfFont::makeRegular(r_);
+        const Colour colour = tint ? Colour{tint->r, tint->g, tint->b, tint->a} : Colour{255, 235, 180, 255};
+        const float height = f ? float(f->height) : 12.0f;
+        if (!tint) unicode_->draw(text, float(x + 1), float(y + 1), height, {0, 0, 0, 200});
+        unicode_->draw(text, float(x), float(y), height, colour);
+        return;
+    }
     const Tex& atlas = tint ? textMask_ : textAtlas_;
     if (!f || !atlas.t) return;
     if (tint) SDL_SetTextureColorMod(atlas.t, tint->r, tint->g, tint->b);
-    for (unsigned char ch : text) {
+    const int cp = formats::lang::activeCodepage();
+    const auto bytes = cp == formats::lang::kUtf8 ? formats::lang::forBitmapFont(text, 1252) : text;
+    for (unsigned char ch : bytes) {
         const formats::Glyph* g = f->glyphFor(ch);
         if (!g) { x += f->spaceWidth; continue; }
         const SDL_Rect& rc = glyphRects_[std::size_t(g - f->glyphs.data())];
@@ -514,7 +539,7 @@ void ClassicSidebar::drawText(const std::string& text, int x, int y, const SDL_C
 
 // Display__DrawNormalSideBarMenu 0x426e80.
 void ClassicSidebar::drawStrips(const game::World& w, int side) {
-    const auto& T = assets_.templates.bin;
+    const auto& T = w.rules().templates->bin  /* (the world's: it may hold the Sardaukar drop) */;
     const int house = w.sides()[side].house;
     // Ready/Hold font colour: r = b = 20 + t, g = 210 + t, t cycling 0..40 per drawn frame.
     const SDL_Color pulse{Uint8(20 + pulse_), Uint8(210 + pulse_), Uint8(20 + pulse_), 255};
@@ -646,7 +671,8 @@ void ClassicSidebar::drawUpgradePage(const game::World& w, int side) {
 }
 
 // Display__DrawStarportSideBarMenu 0x427690: the 8 starport units (left/right, 4 rows), greyed
-// when out of stock, while a frigate is on its way or with more than 5 picked; the picked count
+// when out of stock, while a frigate is on its way or with more than 5 picked ("Starport order limit": the
+// limit reached, World::starportUnits); the picked count
 // as a small digit (DAT_006e2df0) at the slot's top-left.
 void ClassicSidebar::drawStarportPage(const game::World& w, int side) {
     const int house = w.sides()[side].house;
@@ -661,6 +687,62 @@ void ClassicSidebar::drawStarportPage(const game::World& w, int side) {
         const auto& o = list[std::size_t(i)];
         blit(icon(o.iconFrame, house, !o.available), x, y);
         blit(icon(kDataFrameGroupDigit0 + std::clamp(o.ordered, 0, 9), house, false), x + 4, y + 4);
+    }
+}
+
+// The gamepad's build ring (platform/gamepad.hpp): one icon as drawStrips / drawUpgradePage / drawStarportPage draw it.
+void ClassicSidebar::drawRingIcon(const BuildRingItem& it, int x, int y, const game::World& w, int side) {
+    const auto& T = w.rules().templates->bin  /* (the world's: it may hold the Sardaukar drop) */;
+    const int house = w.sides()[side].house;
+    const SDL_Color pulse{Uint8(20 + pulse_), Uint8(210 + pulse_), Uint8(20 + pulse_), 255};
+    auto label = [&](const std::string& s) { drawText(s, x + (kIconW - textWidth(s)) / 2, y + 0x10, &pulse); };
+    auto readyFrame = [&] { frameRect(x, y, x + kIconW - 1, y + kIconH - 1, pulse); };
+    switch (it.kind) {
+    case BuildRingItem::Building: {
+        const game::QueueState q = w.buildingQueue(side);
+        if (!q.active) { blit(icon(it.iconFrame, house, false), x, y); break; }
+        if (buildingIconGreyed(q, it.type)) { blit(icon(it.iconFrame, house, true), x, y); break; }
+        blit(workIcon(0, it.iconFrame, house, q.progress >> 6), x, y);
+        if (q.onHold) label(assets_.holdText);
+        if (q.progress >= game::kBuildDone) {
+            label(assets_.readyText);
+            readyFrame();
+        }
+        break;
+    }
+    case BuildRingItem::Unit: {
+        const auto queues = w.unitQueues(side);
+        const game::QueueState* mine = nullptr;
+        const bool busy = unitIconBusy(w, queues, it.type, &mine);
+        if (!busy || (!mine && extendedQueue && !specialUnit(T.units[it.type].specialBehavior))) {
+            blit(icon(it.iconFrame, house, false), x, y);
+            drawQueueCount(w, side, it.type, house, x, y);
+            break;
+        }
+        if (!mine) { blit(icon(it.iconFrame, house, true), x, y); break; }
+        blit(workIcon(std::clamp(mine->slot, 0, 9) + 1, it.iconFrame, house, mine->progress >> 6), x, y);
+        drawQueueCount(w, side, it.type, house, x, y);
+        if (mine->onHold) label(assets_.holdText);
+        if (mine->progress >= game::kBuildDone) {
+            label(assets_.readyText);
+            readyFrame();
+        }
+        break;
+    }
+    case BuildRingItem::Upgrade: {
+        const game::QueueState q = w.upgradeQueue(side);
+        if (!q.active) blit(icon(it.iconFrame, house, false), x, y);
+        else if (it.type != q.type) blit(icon(it.iconFrame, house, true), x, y);
+        else {
+            blit(workIcon(11, it.iconFrame, house, q.progress >> 6), x, y);
+            if (q.onHold) drawText(assets_.holdText, x + (kIconW - textWidth(assets_.holdText)) / 2, y + 0x10);
+        }
+        break;
+    }
+    case BuildRingItem::Port:
+        blit(icon(it.iconFrame, house, !it.available), x, y);
+        blit(icon(kDataFrameGroupDigit0 + std::clamp(it.ordered, 0, 9), house, false), x + 4, y + 4);
+        break;
     }
 }
 
@@ -730,7 +812,7 @@ void ClassicSidebar::drawTooltip(const game::World& w, int side, float camX, flo
     tipX_ = wx;
     tipY_ = wy;
     bool shown = false;
-    const auto& T = assets_.templates.bin;
+    const auto& T = w.rules().templates->bin  /* (the world's: it may hold the Sardaukar drop) */;
     auto text = [&](const std::string& key) -> std::string {
         if (assets_.text)
             if (const std::string* t = assets_.text->findNoCase(key)) return *t;  // GetTextID
@@ -740,7 +822,11 @@ void ClassicSidebar::drawTooltip(const game::World& w, int side, float camX, flo
         if (!assets_.text || id < 0 || id >= int(assets_.text->entries.size())) return {};
         return assets_.text->entries[std::size_t(id)].second;
     };
-    auto unitName = [&](int type) { return text(T.unitGroupNames[T.units[type].unitGroup]); };
+    auto unitName = [&](int type) {
+        if (T.units[type].specialBehavior == game::behaviour::kSardaukarDrop)  // (not original: no Text.UIB entry)
+            return formats::lang::toCodepage(tr("Sardaukar drop"), formats::lang::activeCodepage());
+        return text(T.unitGroupNames[T.units[type].unitGroup]);
+    };
     auto buildingName = [&](int type) { return text(T.buildingGroupNames[T.buildings[type].buildingGroup]); };
     auto show = [&](const std::string& name, int price, int x0, int y0, int limitX, SDL_Color c) {
         if (name.empty()) return;
@@ -907,6 +993,14 @@ bool ClassicSidebar::radarCell(float gx, float gy, const game::World& w, int& cx
     return cx >= 0 && cy >= 0 && cx < mw && cy < mh;
 }
 
+bool ClassicSidebar::worldToRadar(float wx, float wy, const game::World& w, int side, float& gx, float& gy) const {
+    if (!radarOn(w, side) && !navigateWithoutRadar) return false;
+    const int ox = (kRadarSize - w.width()) / 2, oy = (kRadarSize - w.height()) / 2;
+    gx = float(kMiniMapX + dx_ + ox) + wx / 32.0f;
+    gy = float(kRadarY + oy) + wy / 32.0f;
+    return true;
+}
+
 bool ClassicSidebar::radarToWorld(float sx, float sy, const game::World& w, int side, int& wx, int& wy) const {
     int cx = 0, cy = 0;
     if (!(radarOn(w, side) || navigateWithoutRadar) || !radarCell(sx / scale_, sy / scale_, w, cx, cy)) return false;
@@ -975,7 +1069,7 @@ ClassicAction ClassicSidebar::mouseDown(float sx, float sy, int button, const ga
     if (gx > lx && gx < rx + kIconW && gy > kPanelsY && gy < kPanelsY + kIconH * iconCount_) {
         const int row = int(gy - kPanelsY) / kIconH;
         const bool left = gx < lx + kIconW;
-        const auto& T = assets_.templates.bin;
+        const auto& T = w.rules().templates->bin  /* (the world's: it may hold the Sardaukar drop) */;
         if (page_ == Page::Starport) {  // 0x4433a0: only while no frigate is on its way
             if (row >= 4 || w.starportBusy(side)) return {};
             const auto list = w.starportUnits(side);
@@ -1018,7 +1112,7 @@ ClassicAction ClassicSidebar::mouseDown(float sx, float sy, int button, const ga
         if (specialUnit(beh)) {
             const auto q = w.unitQueueFor(side, type);
             if (!q.active || !q.ready) return {};
-            if (beh == 9 || beh == 10) return {A::TargetWeapon, beh};
+            if (game::palacePowerTargets(beh)) return {A::TargetWeapon, beh};
             return {A::SpecialWeapon, beh};
         }
         return {A::BuildUnit, type};
@@ -1036,6 +1130,25 @@ ClassicAction ClassicSidebar::mouseDown(float sx, float sy, int button, const ga
 }
 
 void ClassicSidebar::mouseUp(int) { pressed_ = -1; }
+
+std::vector<ClassicSidebar::NavRect> ClassicSidebar::navRects(const game::World& w, int side) {
+    std::vector<NavRect> v;
+    updateButtons(w, side);
+    for (int i = 0; i < 15; ++i) {
+        if (buttons_[i].state == 0 || i == kOrb) continue;  // (the orb does nothing here)
+        const int fi = i * 3;
+        if (fi >= int(assets_.ui.frames.size())) continue;
+        const auto& f = assets_.ui.frames[fi];
+        if (f.empty()) continue;
+        v.push_back({SDL_Rect{bx(i), by(i), f.width, f.height}, 1, 0});
+    }
+    const int rows = page_ == Page::Normal ? iconCount_ : std::min(4, iconCount_);
+    for (int strip = 0; strip < 2; ++strip)
+        for (int row = 0; row < rows; ++row)
+            v.push_back({SDL_Rect{(strip == 0 ? kPanelLeftX : kPanelRightX) + dx_, kPanelsY + row * kIconH, kIconW, kIconH}, 0, strip});
+    v.push_back({SDL_Rect{kMiniMapX + dx_, kRadarY, kRadarSize, kRadarSize}, 2, 0});
+    return v;
+}
 
 void ClassicSidebar::wheel(float sx, float sy, float dy, const game::World& w, int side) {
     const float gx = sx / scale_, gy = sy / scale_;

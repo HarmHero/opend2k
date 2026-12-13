@@ -20,6 +20,8 @@
 #include "render/effect_anchors.hpp"
 #include "render/fx_budget.hpp"
 #include "render/smooth_drive.hpp"
+#include "render/worm_motion.hpp"
+#include "render/wormsign.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +38,7 @@ namespace d2k::render {
 class MuzzleTips;
 class DropInSource;
 class AssemblySource;
+class RiseSource;
 
 struct Camera;
 class TileAtlas;
@@ -103,6 +106,10 @@ public:
     // sparks along the rising cuts, a weld flash and dust where each part seats (render/effects_assemble.cpp).
     // Set before update().
     void setAssembly(const AssemblySource* s) { assembly_ = s; }
+    // Rise from rock build-up (render/building_rise.hpp; "Building placement: Rise from rock" with 3D models): who
+    // says which buildings are rising this frame (nullptr = none): cracked ground, dust round the base, rocks falling
+    // off the walls, the earth heaped round the edge (render/effects_rise.cpp). Set before update().
+    void setRise(const RiseSource* s) { rise_ = s; }
     // Particle density of the continuous emitters (building fires): 1 = High, less on lower Quality
     // presets (phones). Set before update().
     void setDetail(float d) { detail_ = std::clamp(d, 0.25f, 1.0f); }
@@ -158,6 +165,9 @@ public:
         kFire, kMuzzle, kStreak, kCapsule, kScorch, kShock, kMound,
         kTongue, kTongue2,  // flame tongues (building fires): coloured (white-yellow core, orange, dark red tips),
                             // base at -u, tip at +u (drawn as strips: len along rot, size across)
+        kFilament,  // soft blue sheath around a white discharge, sampled all the way to both ends
+        kCrest,     // broken ridge of sand under a moving discharge
+        kFurrow,    // loose bank of settling sand along either side of the wake
         kTexCount
     };
     // Alpha: normal blending; Add: additive (hot cores, sparks); Light: dst * (1 + src), i.e. the
@@ -245,6 +255,7 @@ public:
     const std::vector<Light>& lights() const { return lights_; }  // ground glows (x, y = drawn point)
     // Beam strips rebuilt every update (sonic ribbons): drawn like particles (age 0 = c0).
     const std::vector<Particle>& beams() const { return beams_; }
+    const std::vector<wormsign::Channel>& wormChannels() const { return wormChannels_; }
     SDL_Texture* atlasTexture() const { return atlasTex_; }
     // ---- Modern craters (Effects: Modern + Designed terrain; render/effects_craters.cpp): the
     // simulation's terrain damage per cell (cell.damage > 0x10 on rock / sand, exactly where the
@@ -635,7 +646,9 @@ private:
     // one-pixel sand particles, World::particles), wormsign bursts, the swallow's eruption and dust.
     struct WormLook {
         int side = 0, index = 0;
-        float x = 0, y = 0, heading = 0;  // world px; heading radians (0 = east, ground plane)
+        wormsign::Course course;
+        float wakeX = 0, wakeY = 0, wakeAngle = 0;  // the previous crest crossing, for the trailing banks
+        bool wake = false;
         float trailAcc = 0, rippleAcc = 0, dustAcc = 0, sprayAcc = 0;
         float moving = 0;                 // 0..1 eased: a hump while it travels under the sand
         float churn = 0;                  // s left of churning after a swallow
@@ -647,6 +660,11 @@ private:
                      bool showShroud);
     void wormMarks();
     void spawnWormSign(const game::World& w, const TileAtlas& atlas, float x, float y);
+    // The wormsign events persist. Both renderers see the same channels rebuilt from their ages.
+    std::vector<wormsign::Discharge> wormArcs_;
+    std::vector<wormsign::Channel> wormChannels_;
+    void spawnWormArc(float x, float y);
+    void updateWormArcs(float dt);
     void spawnWormStrike(const game::World& w, const TileAtlas& atlas, float x, float y, const Camera& cam, int viewW,
                          int viewH);
     void spawnWormDust(const game::World& w, const TileAtlas& atlas, float x, float y);
@@ -685,6 +703,20 @@ private:
     void updateAssemblies(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW, int viewH,
                           bool showShroud);
     void assemblyMarks();
+    // Rise from rock build-up (render/effects_rise.cpp).
+    struct RiseSeen {
+        int side = 0, index = 0, type = 0, tileX = 0, tileY = 0;
+        float lastP = -1, p = 0, height = 0;
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // the solid footprint (world px)
+        float crackAcc = 0, dustAcc = 0, rockAcc = 0;
+        std::uint32_t sand = 0, seed = 0;
+        bool seen = false, visible = false;
+    };
+    std::vector<RiseSeen> rises_;
+    const RiseSource* rise_ = nullptr;  // setRise
+    void updateRises(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW, int viewH,
+                     bool showShroud);
+    void riseMarks();
     std::vector<ExClass> exClass_;
     std::vector<float> exScale_;          // fireball size per explosion type (classify)
     std::vector<std::uint8_t> exReplace_; // the original sprite is replaced (replacesExplosion)

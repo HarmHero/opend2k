@@ -12,8 +12,10 @@
 #include "formats/templates.hpp"
 #include "render/building_assemble.hpp"
 #include "render/building_dropin.hpp"
+#include "render/building_rise.hpp"
 #include "render3d/model_assembly.hpp"
 #include "render3d/flyer_motion.hpp"
+#include "render3d/infantry_motion.hpp"
 #include "render3d/model_drive.hpp"
 #include "render3d/model_gltf.hpp"
 #include "render3d/renderer3d.hpp"
@@ -24,14 +26,20 @@
 #include <SDL3/SDL.h>
 
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+namespace d2k::render {
+struct InfantrySheet;
+}
+
 namespace d2k::render3d {
 
-class ModelRenderer final : public ModelHook, public render::DropInSource, public render::AssemblySource {
+class ModelRenderer final : public ModelHook, public render::DropInSource, public render::AssemblySource,
+                            public render::RiseSource {
 public:
     enum class Source { Sprites, Ps1, Pack };
     // Building life (docs/3d-mode.md "Building life"): how a named node moves (models_life.cpp lifeKind).
@@ -117,6 +125,7 @@ public:
     // (rayUnit), their anchors and health bars placed (unitModelHeight) - this much bigger about their feet.
     void setInfantryScale(float s) { infantryScale_ = std::clamp(s, 0.5f, 2.0f); }
     float infantryScale() const { return infantryScale_; }
+    void setInfantryMotion(bool smooth) { infantryMotion_ = smooth; }
     // Infantry: original sprites (Settings::infantry3d, GitHub issue #6; render only): the infantry types count
     // as having no model (hasUnitModel / unitPlacement say no), so Renderer3D draws, shadows and picks them as
     // billboards of the original sprites, like the PS1 models' soldiers.
@@ -145,23 +154,32 @@ public:
     // Building placement: Assemble (render/building_assemble.hpp): building models in build-up are
     // built up from the ground part by part (render3d/model_assembly.*). Buildings that stand when the
     // renderer first sees a world, or after settle(), are drawn finished (mission start, a loaded save).
+    // Building placement: Rise from rock (render/building_rise.hpp): building models in build-up push up out of
+    // the ground through a clip at ground level (model_fs), shaking, with rock dust on the walls.
+    void setRise(bool on) { rise_ = on; }
+    bool rise() const { return rise_; }
+    float buildingRise(const game::World& w, int side, int building, float* height = nullptr) const override;
     void setAssemble(bool on) { assemble_ = on; }
     bool assemble() const { return assemble_; }
     // Every building in build-up at the next frame stands finished (call after a new world / a load).
     void settle() {
         settleNext_ = true;
+        infantryYaw_.clear();
         if (wrecks_) wrecks_->reset();  // (a loaded game: the old battle's hulks are not its own)
     }
     float buildingAssembly(const game::World& w, int side, int building,
                            std::vector<render::AssemblyPartWorld>* parts) const override;
     // Puts the models read so far on the GPU (once; prepare() does it too): right after load() it keeps
     // their full CPU copies from living alongside the 3D terrain's build at the first frame (docs/memory.md).
-    void upload(SDL_GPUDevice* dev);
+    bool upload(SDL_GPUDevice* dev);
     void prepare(SDL_GPUDevice* dev, SDL_GPUCommandBuffer* cmd, const ModelFrame& f) override;
     int draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, const ModelFrame& f) override;
     int drawShadowDepth(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, const ModelFrame& f) override;
 
 private:
+    // The 2D capture owns a separate renderer with just the compatible infantry rigs.
+    friend class InfantryAtlas;
+    const render::InfantrySheet* sheet_ = nullptr;
     struct Range { std::uint32_t first = 0, count = 0; };  // indices into ib_ (first index, index count)
     struct GpuModel {
         formats::Model3D::Anchor anchor = formats::Model3D::Anchor::Centre;
@@ -190,8 +208,10 @@ private:
         Range lodBody, lodTurret, lodHouse;
         bool hasLod = false;
     };
+    std::vector<unsigned char> viewSkip_;  // draw(): this view's skipped draws (ModelFrame::viewCull)
     struct Draw {
         int model = -1;
+        int tile = -1;  // 2D capture only
         Mat4 bodyM, turretM, shadowM;
         float plane[4] = {0, 1, 0, 0};  // ground plane for projected shadows (normal, dot(normal, point))
         float house[3] = {1, 1, 1};
@@ -202,6 +222,7 @@ private:
         // scan-line drift; buildK = how much stands (its shadow-map caster is squashed by it).
         float build[3] = {};
         float buildK = 1;
+        float riseSink = 0;  // Rise from rock (render/building_rise.hpp): px the matrices are lowered (the shadows undo it)
         // Drop-in (render/building_dropin.hpp): model_vs skin.y = 1 + unfold (0 = off), skin.z = model height;
         // Assemble (render/building_assemble.hpp): skin.w = 1 + progress (0 = off).
         float unfold[3] = {0, 0, 0};
@@ -219,6 +240,8 @@ private:
         // Realistic grade (docs/3d-mode.md): the height (px) of the sand dust band over the model's foot, above
         // its ground plane (0 = none: flyers, cargo).
         float dustBand = 0;
+        // The screen margin (view px) its collect cull used around its body matrix's origin (ModelFrame::viewCull).
+        float cullReach = 400;
         // Vehicle wrecks (render3d/wrecks.hpp): a hulk's draw - model_fs dust.zw = (how charred 0..1; the ember
         // glow 0..1, or -(the share crumbled away)); 0, 0 = a live model. parts: 1 = body (+ house), 2 = turret
         // (a hulk's blown-off turret is a draw of its own).
@@ -235,6 +258,7 @@ private:
     // Animation (docs/3d-models.md "Animation"): per model, how the simulation's animation state
     // picks a pose.
     struct AnimInfo {
+        std::unique_ptr<InfantryRig> rig;  // compatible infantry_kit skeletons only
         FrameMap frameMap;          // infantry: original art frame -> glTF animation / time / turn
         std::vector<int> frameAnim; // frameMap entries' animation indices (-1 = missing)
         int poseAnim = -1;          // the "pose" animation (pose k at time k / 24 s), -1 none
@@ -256,6 +280,7 @@ private:
         float time = 0;     // s
         int bodyPose = -1;  // body mesh variant
         bool framed = false;  // a frame-map entry: turn / shift / scale below replace the facing
+        float actionFrame = -1;  // continuous timing before pose cache quantisation
         float yaw = 0, shiftE = 0, shiftN = 0, scale = 1, alpha = 1;
     };
     UnitPose unitPose(const game::Unit& u, int type, int model) const;
@@ -269,7 +294,14 @@ private:
     const FlyerMotion* flyerState(const game::Unit& u) const;
     // A carried unit's carryall (World::dragCargo), nullptr = none.
     const game::Unit* carrierOf(const game::World& w, const game::Unit& u) const;
-    void easeInfantryYaw(const ModelFrame& f, const game::Unit& u, int type, int model);
+    // Return the marked headroom and half-width, or zeroes on open ground.
+    float doorHeight(const game::World& w, int side, float x, float z, float trail, float& halfWidth) const;
+    // Step the displayed facing and return the per-soldier motion for a compatible infantry rig.
+    InfantryMotion* easeInfantryYaw(const ModelFrame& f, const game::Unit& u, int type, int model, const UnitPose& pose);
+    Mat4 framedPlacement(const game::Unit& u, int type, const UnitPose& p, const Vec3& at) const;
+    void poseUnit(Draw& d, int mi, const UnitPose& p, InfantryMotion* motion,
+                  const InfantryRig::Ground& ground, const InfantryRig::Ground& paving = {});
+    void ageFacings();
     int buildingPose(const game::World& w, const game::Building& b, int model) const;
     // False when the pack has no variants for the key (the overlay pack then falls back to the main pack's).
     bool loadVariants(int model, const std::string& packDir, const std::string& key, const std::string& glbPath,
@@ -343,7 +375,7 @@ private:
     int buildingLife(const game::World& w, int side, int index, const game::Building& b, int model, bool building,
                      bool turret, float& turretOff);
     std::vector<std::vector<DriveContact>> contacts_;  // per model: ground wheels / track loops (track marks)
-    void uploadPalette(SDL_GPUCommandBuffer* cmd);
+    bool uploadPalette(SDL_GPUCommandBuffer* cmd);
     // Lazy reading (glTF packs): file / adjustment of a key, the parallel pre-read, one model, one type.
     std::string fileFor(const char* kind, const std::string& key) const;
     bool isOverlay(const std::string& file) const;
@@ -389,6 +421,12 @@ private:
     std::int64_t gpuTexBytes_ = 0, gpuBufBytes_ = 0;
     bool ensurePipelines(SDL_GPUDevice* dev, const ModelFrame& f);
     void collect(const ModelFrame& f);
+    // The scene pass's draw groups: 0 opaque, 1 blended (build-up holograms; everything without the opaque pipeline),
+    // 2 translucent (stealth). sortDraws (once per frame, after collect) puts the draws in group order - draw() relies
+    // on it - with the opaque ones grouped by (PBR maps, model) for fewer pipeline and buffer binds; the blended ones
+    // keep their collect order.
+    int drawGroup(const Draw& d) const { return d.alpha < 1 ? 2 : d.build[1] > 0 || !meshOpaquePipe_ ? 1 : 0; }
+    void sortDraws();
     // The walkable cells of a building (tilesOccupiedAll but not tilesOccupiedSolid: units drive
     // over them), bit y * 4 + x; 0 for a building without a model.
     std::uint32_t walkMask(int buildingType) const;
@@ -403,8 +441,9 @@ private:
     void poseWreck(const ModelFrame& f, const game::World& w, Wrecks::Hulk& h, const game::Unit* u);
     bool smallOnScreen(const ModelFrame& f, const GpuModel& g, const Vec3& at) const;
     // Placement of an object's model this frame (also for the anchors): body / turret matrices.
+    struct Walkout;
     bool unitPlacement(const Terrain& terr, const game::World& w, const game::Unit& u, int type, float height,
-                       bool flying, Mat4& body, Mat4& turret, Mat4& tilt, Vec3& at) const;
+                       bool flying, Mat4& body, Mat4& turret, Mat4& tilt, Vec3& at, Walkout* path = nullptr) const;
     // Carried cargo (docs/3d-models.md "Carried cargo"): the simulation hangs a carryall's cargo 10 px under it,
     // less than a model's height, so the meshes overlapped. Render-only extra height (px) for a flyer drawn at
     // `height`: the carrier is lifted near the ground and the cargo lowered in the air, so the cargo's top stays
@@ -423,6 +462,20 @@ private:
         float x0 = 0, z0 = 0;
         int w = 0, h = 0;
         std::vector<float> y;  // highest surface <= kCap per cell, -1 none
+        // At boot scale a cell is as wide as the foot. Keep the actual
+        // projected faces of a marked path, including any diagonal cut.
+        struct Paver {
+            float x, z, ux, uz, vx, vz;  // origin and inverse basis in plan
+            float top, y, ay, by;         // highest point, origin and two rises
+        };
+        std::vector<std::vector<Paver>> paving;  // indexed by deck row, only for marked exits
+        float step(float x, float z) const;
+    };
+    struct Walkout {
+        const Terrain& terrain;
+        const Deck* deck = nullptr;
+        Vec3 origin{};
+        float top(float x, float z) const;
     };
     // Per model: model-space boxes of the parts drawn with the body matrix (body + house) and with
     // the turret matrix (picking; built lazily). Empty box: lo > hi.
@@ -456,7 +509,7 @@ private:
     void buildDeck(int model);
     // The deck under (wx, wy) of the building on cell (cx, cy), only on the cells where the original
     // puts units on a building: a refinery's dock, a repair pad, a factory's exit cell (0 elsewhere).
-    float deckAt(const game::World& w, float wx, float wy, int cx, int cy) const;
+    float deckAt(const game::World& w, float wx, float wy, int cx, int cy, Walkout* path = nullptr) const;
     // Docking harvester (docs/3d-models.md "Docking"): the plan shift (px) that brings its unloading
     // pipe's nozzle (unit model anchor fx_nozzle, else the rear-most point of its last pose) onto the
     // refinery model's inlet (anchor fx_inlet*), eased in over the docking frames. False = none.
@@ -539,6 +592,8 @@ private:
     bool pipelineFailed_ = false;
     std::vector<Draw> draws_;
     bool dropIn_ = false;
+    bool rise_ = false;  // setRise
+    float riseProgress(const game::Building& b) const;  // Rise from rock: build-up / sale progress, else < 0
     // The time into the next tick of the last collected frame (the drop-in pose between ticks).
     mutable float tickFrac_ = 0;
     // The share of the current simulation tick that has passed in real time (the frame time against the measured
@@ -579,6 +634,7 @@ private:
     // tick phase (setTickPhase): the walk cycle runs continuously at any GameSpeed. D2K_MODERN_ANIM=0: the
     // original's steps (one pose per 2D frame).
     bool smoothAnim_ = true;
+    bool infantryMotion_ = true, gaitOn_ = true;  // Smooth motion and D2K_INFANTRY_GAIT
     float tickPhase_ = 0;         // setTickPhase
     float infantryScale_ = 1;     // setInfantryScale
     bool infantrySprites_ = false;  // setInfantrySprites
@@ -586,10 +642,14 @@ private:
     // Infantry: the drawn yaw per unit (side << 16 | index), eased towards the frame map's (8 directions: a
     // turn was a 45 degree snap). Updated by addUnit, read by unitPlacement.
     struct InfantryYaw {
+        std::unique_ptr<InfantryMotion> motion;
+        float east = 0, north = 0, scale = 1;
         float yaw = 0;
         double time = 0;
         int type = -1;
+        std::uint32_t seen = 0;
     };
+    std::uint32_t facingFrame_ = 0;
     std::unordered_map<std::uint32_t, InfantryYaw> infantryYaw_;
     // Flyer motion (setFlyerMotion): per flyer (side << 16 | index) its motion state; the render clock it runs on
     // (seconds, stands still while the game is paused) and the game clock it last saw.

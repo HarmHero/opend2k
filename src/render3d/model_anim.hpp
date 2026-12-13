@@ -21,6 +21,8 @@ void restWorld(const formats::Model3D::Skeleton& sk, std::vector<float>& out);
 // Column-major 4x4 helpers shared with the loader.
 void mat4Mul(const float a[16], const float b[16], float out[16]);
 bool mat4Inverse(const float m[16], float out[16]);
+// Decompose a TRS transform (no shear or reflection).
+void mat4ToTrs(const float m[16], float t[3], float r[4], float sc[3]);
 void mat4FromTrs(const float t[3], const float r[4], const float s[3], float out[16]);
 
 }  // namespace d2k::render3d

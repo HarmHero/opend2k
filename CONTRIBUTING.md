@@ -16,6 +16,9 @@ Open an issue with the **Bug report** template. The most useful things to includ
 copyrighted. Save games and screenshots are fine.
 
 ## Pull requests
+- **Before starting a bigger change, say so:** comment in its issue (or open one) or open a draft pull request,
+  so nobody builds the same thing twice. Issues the maintainers are already working on carry the `in progress`
+  label, and the milestones and the pinned "What we're working on" discussion show what is planned for the next releases.
 - Fork the repository, make your change on a branch, open a pull request against `main`.
 - Keep the simulation (`src/game/`) deterministic and free of platform / SDL calls; every non-original feature
   goes behind a setting, and Graphics: Original must stay pixel-exact.

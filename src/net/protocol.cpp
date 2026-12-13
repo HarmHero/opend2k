@@ -1,5 +1,7 @@
 #include "net/protocol.hpp"
 
+#include "common/utf8.hpp"
+
 #include <algorithm>
 
 namespace d2k::net {
@@ -29,11 +31,58 @@ std::optional<MsgType> messageType(std::span<const std::uint8_t> d) {
     return static_cast<MsgType>(d[4]);
 }
 
+std::vector<std::uint8_t> encodeAware(const AwareMsg& m) {
+    SaveWriter w = header(MsgType::Aware);
+    w.u8(m.player);
+    w.u16(m.seq);
+    auto i16 = [&](std::int16_t v) { w.u16(static_cast<std::uint16_t>(v)); };
+    i16(m.placeType);
+    i16(m.placeX);
+    i16(m.placeY);
+    i16(m.camX);
+    i16(m.camY);
+    i16(m.camW);
+    i16(m.camH);
+    const std::size_t n = std::min(m.pings.size(), kMaxAwarePings);
+    w.u8(static_cast<std::uint8_t>(n));
+    for (std::size_t k = 0; k < n; ++k) {
+        w.u16(m.pings[k].id);
+        i16(m.pings[k].x);
+        i16(m.pings[k].y);
+    }
+    return std::move(w.data());
+}
+
+AwareMsg decodeAware(std::span<const std::uint8_t> d) {
+    SaveReader r = body(d, MsgType::Aware);
+    AwareMsg m;
+    m.player = r.u8();
+    m.seq = r.u16();
+    auto i16 = [&]() { return static_cast<std::int16_t>(r.u16()); };
+    m.placeType = i16();
+    m.placeX = i16();
+    m.placeY = i16();
+    m.camX = i16();
+    m.camY = i16();
+    m.camW = i16();
+    m.camH = i16();
+    const std::size_t n = r.u8();
+    if (n > kMaxAwarePings) throw SaveError("net: too many pings");
+    for (std::size_t k = 0; k < n; ++k) {
+        AwarePing p;
+        p.id = r.u16();
+        p.x = i16();
+        p.y = i16();
+        m.pings.push_back(p);
+    }
+    return m;
+}
+
 std::vector<std::uint8_t> encodeHello(const HelloMsg& m) {
     SaveWriter w = header(MsgType::Hello);
     w.u32(m.protocol);
     w.u64(m.rulesHash);
-    w.str(m.name.substr(0, 32));
+    w.str(opend2k::clipUtf8(m.name, 32));
     return std::move(w.data());
 }
 
@@ -42,8 +91,26 @@ HelloMsg decodeHello(std::span<const std::uint8_t> d) {
     HelloMsg m;
     m.protocol = r.u32();
     m.rulesHash = r.u64();
-    m.name = r.str();
-    if (m.name.size() > 32) m.name.resize(32);
+    m.name = opend2k::clipUtf8(r.str(), 32);
+    return m;
+}
+
+std::vector<std::uint8_t> encodeRejoin(const RejoinMsg& m) {
+    SaveWriter w = header(MsgType::Rejoin);
+    w.u32(m.hello.protocol);
+    w.u64(m.hello.rulesHash);
+    w.str(opend2k::clipUtf8(m.hello.name, 32));
+    w.u32(m.round);
+    return std::move(w.data());
+}
+
+RejoinMsg decodeRejoin(std::span<const std::uint8_t> d) {
+    SaveReader r = body(d, MsgType::Rejoin);
+    RejoinMsg m;
+    m.hello.protocol = r.u32();
+    m.hello.rulesHash = r.u64();
+    m.hello.name = opend2k::clipUtf8(r.str(), 32);
+    m.round = r.u32();
     return m;
 }
 

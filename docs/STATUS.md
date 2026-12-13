@@ -41,7 +41,7 @@ vehicle-death / Death Hand / devastator explosions around the tile; changes the 
 `--menu-screenshot out.bmp --menu-page NAME` (render one menu page and exit; pages: main, campaign, house-confirm,
 campaign-map[-a|-h|-o], campaign-map-save, campaign-map-load (Save.uil / Load.uil over the map), briefing-original, quit-campaign, score, score-lost, score-counting,
 missions[-a|-h|-o], briefing, custom, emperor, emperor-briefing-N, skirmish, options, graphics[-original|-enhanced|-3d|-custom|-custom-end], datadir, load, and the original pages credits,
-skirmish-score, difficulty, select-mission, custom-missions, mptype, settings, game-options, sound, no-saves; options-controls, options-rules; pause, pause-options, pause-options-controls, pause-options-rules, pause-options-graphics,
+skirmish-score, difficulty, select-mission, custom-missions, mptype, settings, game-options, sound, no-saves; options-controls, options-controls-end (its last rows), options-rules; pause, pause-options, pause-options-controls, pause-options-rules, pause-options-graphics,
 pause-save, pause-load, pause-delete, pause-abort, pause-restart, pause-briefing, pause-replay — the pause pages
 need `--map` or `--load`; with `--graphics original` main/skirmish/options/load and the pause pages are the
 original ones), `--load N` (start straight into save slot N; with
@@ -78,17 +78,35 @@ offers **Choose installer (.exe)…**: the app unpacks the installer itself (no 
 Windows editors are skipped) and uses its `data` folder. A finished copy has a `.d2k-extracted`
 marker and is reused when the same installer is chosen again; an interrupted one (`*.partial`) is
 redone. Data discovery also falls back to the newest finished copy there. The Gruntmods **cutscene
-installers** (`Dune_2000_<Language>_Cutscene_Installer_1.1_Silent.exe` from files.gruntmods.com,
-433–557 MB, 43 VQA movies) can be chosen the same way, whatever the data source: their movies go
+installers** (`Dune_2000_<Language>_Cutscene_Installer_1.1_Silent.exe`, 433–557 MB, 43 VQA movies) can be chosen the same way, whatever the data source: their movies go
 into `~/Library/Application Support/OpenD2K/Dune 2000/Movies/`.
-**Get the free Gruntmods Edition** (desktop data-folder page, 0.0.4; `platform/downloads_watch.*`): opens
-gruntmods.com/dune_2000_gruntmods_edition/ in the browser (Gruntmods' rule: link to their page, no in-app download,
-no mirrors - OpenD2K has no HTTP code for game files). Without game data, or after that button was pressed, the page
+**No download links** (0.0.6, owner 2026-12-06 after morfidon's question in GitHub #68): the game, README and docs
+no longer link to or recommend a download of the game or the cutscenes (0.0.4-0.0.5 had "Get the free Gruntmods
+Edition" / "Get cutscenes" buttons); the formats stay supported. OpenD2K has no HTTP code for game files.
+**Downloads watch** (desktop data-folder page, 0.0.4; `platform/downloads_watch.*`): without game data the page
 lists the Downloads folder every 2 s (macOS ~/Downloads; Windows the Downloads known folder; Linux XDG_DOWNLOAD_DIR /
 user-dirs.dirs, else ~/Downloads; none on iOS / Android) for `Dune 2000 Gruntmods Edition*.exe` (also with `_`)
 and shows **Found: <name> - Unpack** for the newest finished one (no `.crdownload` / `.part` / `.download` sibling,
 untouched for 2 s, size unchanged since the last check). `D2K_DOWNLOADS_DIR=<folder>` overrides the folder and
 always enables the check (tests; `-` = none). macOS may ask once for access to the Downloads folder.
+**Receive files over Wi-Fi** (data-folder page, every platform, 0.0.6; owner idea 2026-12-06; docs/wifi-receive.md,
+`platform/wifi_receive.*`, `platform/menu_wifi.cpp`): a page with a QR code + the address (`http://<LAN ip>:8080/t/<token>/`)
+of a small upload page served while the page is open. The phone's camera app (or any browser on the same Wi-Fi) opens
+it and sends the player's own installer `.exe`, CD `.iso`, PS1 `.cue` + `.bin`, loose `.vqa` or `.sav` files; they are
+streamed to `<pref>/Received/` and handed to the importers above (saves into an empty slot, never over one), with the
+status on both screens and download links for the save slots. Random one-time token per opening (404 otherwise), 4 GB
+per file, free-space check, one upload at a time. Apple TV / Android TV open the page by themselves while no game data
+is set up. Buttons: Open data folder / **Receive files over Wi-Fi** / Back (devices: Wi-Fi + Back). Tests:
+`D2K_TEST_WIFI_ONLY=1 ./build/game_test`, `./build/d2k --wifi-receive-selftest`; screenshots `--menu-page wifi[-receiving|
+-unpacking|-done|-error|-noaddress|-data]`.
+**Send to another device** (data-folder page, phones / tablets / desktops, not TVs, 0.0.6; docs/wifi-receive.md
+"Send to another device", `platform/wifi_send.*`, `platform/qr_scan.*`, `platform/menu_wifi_send.cpp`): the camera (SDL3
+camera API; desktops only after "Use camera") reads the receiving OpenD2K's QR code (quirc, ISC, `third_party/quirc`), or
+the address is typed; only `http://<private IPv4>[:port]/t/<token>/` is accepted and the receiver must answer
+`<token>/hello` as OpenD2K. Then a confirm step (game data N files / cutscenes / saves, each switchable) and the send
+with progress + Cancel: saves and cutscenes through the receive page's upload, the data folder file by file through the
+receiver's data endpoints (staged in `<GameData>/Wi-Fi.partial`, checked, moved to `<GameData>/Wi-Fi` and loaded).
+Screenshots `--menu-page wifi-send[-confirm|-sending|-done|-error]`.
 **Original CD / ISO…** (data-folder page, 0.0.4; `platform/cd_import.*`, `formats/iso9660.*`, `formats/is3.*`):
 "if you own the original CD" - the 1998 PC CD as an image (`.iso`, or a raw `.bin` / its `.cue`), or on desktop the
 mounted CD or a copy of its files (pick its `SETUP.EXE`; **Choose folder…** on a CD folder does the same). Its
@@ -118,6 +136,11 @@ Settings (data folder, graphics mode, fullscreen, volumes, scroll speed, last sk
 `saves/SAVE0.SAV` … `SAVE9.SAV`. Windows: `%APPDATA%\OpenD2K\Dune 2000\settings.ini`; Linux:
 `~/.local/share/OpenD2K/Dune 2000/settings.ini`; portable builds: `OpenD2K Data/settings.ini` next to the exe.
 
+**3D fallback notice** (Windows, 0.0.6; sebastiannowak8443, YouTube, Windows 7): when the 3D renderer cannot be made,
+`Session` names the way out instead of "not available on this GPU": 3D needs Vulkan or Direct3D 12 (Windows 7 / 8.1:
+update the driver, Graphics API: Vulkan); with Graphics API: Direct3D 11 it says to pick Vulkan / Auto and restart.
+Other platforms keep the short notice.
+
 **Safe start mode** (GitHub issue #7; `App::decideSafeMode`): `starting.marker` is written in the pref folder before the
 window / GPU device is created and removed after ~5 s of drawn frames or a clean exit. Found at the next start (crash /
 kill during start), or Shift held at start, or `--safe-mode`: that run starts windowed, Graphics API auto, 3D -> Enhanced,
@@ -126,7 +149,14 @@ in memory only: settings.ini is not rewritten until the player changes a setting
 Options → Graphics → Display "Resolution (fullscreen)" (Desktop / 75 / 67 / 50 %, settings.ini `fullscreenScale`): the
 whole drawing is made at that share of the desktop pixels (SDL logical presentation, `App::applyRenderScale`) and scaled
 up linearly; the UI is laid out for the smaller size and every internal target (3D scene, haze, bloom, HDR canvas)
-follows it. `D2K_FORCE_RENDER_SCALE=NN` applies a scale in a window (tests). Windowed edge scrolling: the pointer in the
+follows it. `D2K_FORCE_RENDER_SCALE=NN` applies a scale in a window (tests). **Render: Half** on Windows / X11
+(GitHub #7, JacksonAllan): SDL ignores `SDL_WINDOW_HIGH_PIXEL_DENSITY` there (the window is always in real pixels, the
+desktop scaling is only the display scale), so Half goes through the same logical presentation at 1 / display scale
+(`platform/draw_scale.hpp`; multiplied with the fullscreen scale, at least 25 %). **3D resolution** Auto never drops below
+half of the window's REAL pixels (`Resolution3D::floorFor(renderScaleFactor())`: fullscreen 50 % keeps the 3D pass at 100 %
+of the drawing) and goes back up after three steps down that bought no gain. **3D upscale** Smooth / Sharp (Options →
+Graphics → Quality, settings.ini `upscale3d`, `--upscale3d`; `render3d/upscale_mode.hpp`): Sharp = nearest sampling of the
+3D picture when the view is a whole multiple of it (50 %), linear otherwise. Windowed edge scrolling: the pointer in the
 3 px inner band of the focused window scrolls (not outside it); with Original controls a right click deselects on
 button RELEASE only when it was not a drag (a right-drag pan keeps the selection). The "Drag keeps selection" option (Options and the in-game options, shown with Original controls only; settings.ini `rightDragKeepsSelection`, default On, On in every preset) turns that off: Off deselects on the PRESS as in the 1998 game. Large render targets are logged
 (`Target <what> WxH (MB)`, failures once) next to `Window: ... drawable WxH` lines in opend2k.log.
@@ -243,11 +273,27 @@ Cheats button (when the Cheats option is on).
   events count inverted when the two are enemies (the same when allied/neutral); you also lose with nothing left
   and win when no hostile side is left. Chosen per start (nothing saved in settings), kept in save games; such a
   game does not advance campaign / community progress. `--map X --play-as N` starts as side N.
+- **Your house** (not original; docs/play-as.md "Your house"; Luca, Discord): play a mission with another great house
+  (Enhanced briefing "Your house", Original custom / community pages "House: <house>") or a whole campaign (the
+  campaign's PLAY_<HOUSE> page: "Play as: <house>"). An enemy with that house takes yours; the mission's house-only
+  units become yours (Deviator -> Sonic Tank / Devastator, Raider <-> Trike, Fremen <-> Saboteur, palaces). Saved
+  (v19); `--your-house atreides|harkonnen|ordos`.
 - **Skirmish**: map list (`maps/MultiplayerMaps.ini`) with a map preview, your house, 1–7 computer
   opponents (limited by the map), starting credits, tech level 1–7, AI difficulty, starting units, your colour (the
   original Practice page's six: Settings::skirmishColour = gNetPlayerColour, a COLOURS.BIN row; the AIs draw theirs
   with the original's colour loop, and units / buildings / radar / 3D models are drawn in the side's colour -
   `render/side_colour.hpp`, the original's side -> colour table 0x5175d8).
+  **Team skirmish** (not original; CTLN7, Discord; 0.0.6): the Players table under the map list gives your team and,
+  per computer player, house (Random = the original's draw), colour (Auto = drawn), team (- or 1-4; equal teams are
+  allies) and AI difficulty (the "AI difficulty" row is the default). Allies never target each other; the game is won
+  when no enemy team is left (the original skirmish rule over the team diplomacy). Start is disabled while every
+  computer player is on your team. Settings.ini `skirmishTeam` / `skirmishAiSlots`; `--menu-page skirmish-team`.
+  Graphics: Original's Practice page is unchanged (no teams there, it stays the original page).
+  **The Emperor** (not original; 0.0.6): "Emperor (OpenD2K)" as your house or a computer player's: the Harkonnen tree with
+  the Imperial heavy factory and the Imperial palace with its **Sardaukar drop** (charged like the Fremen; click it, pick a
+  cell, a carryall brings 5 Sardaukar), the Sardaukar; Guild favour (starport 25 % cheaper, frigate 30 % sooner) and
+  Imperial tribute (350 credits a minute with a palace); no Devastator, no Harkonnen palace / Death Hand (docs/play-as.md
+  "The Emperor in skirmish").
   Stock MP maps with a forced tileset use it (2Play11 BLOXTREE, 2Play12 BLOXBASE, 6Play3 BLOXWAST,
   the Christmas maps BLOXXMAS — converted from the 8-bit .R8 through bin/Palette.bin like LoadTileset 0x462d10).
 - **Options** (Enhanced front end; `--menu-page options[-general|-controls|-rules]`, `graphics*`): four tabs inside the panel -
@@ -257,9 +303,12 @@ Cheats button (when the Cheats option is on).
     music volume, skirmish music, sound volume, game speed (original GameSpeed 0..100, default 75 = 20 ticks/s; 95+ = 60
     ticks/s), announcer | frame time, the Art pack and Updates buttons, game data folder, settings folder (main menu only).
     In game: game speed, announcer | frame time, music volume, sound volume, skirmish music.
+  - *Menu music* (not original; TAK02, Discord): the Enhanced front end keeps options.aud playing across all pages (no restart);
+    score page = score.aud; Graphics: Original = the original's pages (music only on the main menu / settings pages).
   - *Controls*: mouse controls (Original / Modern) | attack-move, scroll speed (original ScrollRate 4..40, default 20), scroll
     wheel / trackpad, tactical pause | drag keeps selection (Original controls), smooth unit motion | smooth camera,
-    production queue (Original / Extended) | factory rally points, upgrade reminder, minimap without radar.
+    production queue (Original / Extended) | factory rally points, upgrade reminder, minimap without radar, and
+    **Key bindings** (the page below; `--menu-page keys[-capture|-conflict|-wasd]`; also in the in-game options).
   - *Game rules* (what a new game uses; unit movement, unit limit, starport retries and top row are fixed when it starts,
     the order limit and cheats apply at once): unit movement (new games), unit limit (new games), order limit, starport
     retries, build on the top row, cheats.
@@ -330,7 +379,7 @@ menu has **Movies** to rewatch any of them.
   for `mve_lost`.
 
 ## Languages
-English / Français / Deutsch / Español / Русский (PS1) / Русский (перевод) / Русский (AI) — one pick switches text, fonts, the
+English / Français / Deutsch / Español / Русский / Русский (PS1) / Русский (перевод) / Українська / 简体中文 — one pick switches text, fonts, the
 sidebar art (ui_<lng>.r16), speech and cutscenes (docs/languages.md). Enhanced Options → *Language* plus the
 Advanced rows *Text | Voices* and *Cutscenes* (each from any language); Original Settings → *Language* (our
 page D2K_LANGUAGE, `--menu-page language`). A change reloads the front end; a running battle keeps its language.
@@ -341,15 +390,25 @@ page D2K_LANGUAGE, `--menu-page language`). A change reloads the front end; a ru
   (*Translation folder…*, settings.ini `translationDir`, `--translation DIR`). The 96 Gruntmods-only keys stay English.
 - Русский (PS1): speech and movies from the Russian PS1 disc image (`ps1Image`). 201 PC speech files map to PS1
   slots (docs/ps1-assets.md). Lines the disc lacks come from the Stream dub, else English. Text as Русский (перевод).
-- Русский (AI, оригинальные голоса): the Russian text as Русский (перевод) (Fargus + fixes), speech from OpenD2K's
-  AI voice set (251 lines; Russian voices created with AI, similar to the original — an unofficial fan work), the
-  Stream dub's Russian cutscenes. How to get it (0.0.3+): **Options → Art pack → Extras → Russian AI voices →
-  Download** (about 4 MB, CC BY-NC-SA 4.0 from 0.0.4); it installs into `<pref path>/Voices/ru-ai/GAMESFX/*.AUD` (macOS:
-  `~/Library/Application Support/OpenD2K/Dune 2000/`), then pick the language. The pack has voices only: without
-  the Russian translation folder the text stays English. Without the voices the entry is dimmed with the hint. Lines the set lacks play in
-  English (never the Stream dub); SFX stay the game's. Other folder: settings.ini `aiVoicesDir`, `--ai-voices DIR`.
-- Command line: `--language en|fr|de|es|ru-ps1|ru-pc|ru-ai`, `--text-language` / `--voices-language` /
+- Русский (`ru`; was Русский (AI), `ru-ai`, still accepted): always offered (0.0.6) — OpenD2K's own Russian text, shipped
+  with the game (also in Graphics: Original, with OpenD2K's own Cyrillic glyphs); speech from OpenD2K's AI voice set
+  when installed (251 lines; Russian voices created with AI, similar to the original — an unofficial fan work), else
+  English; the Stream dub's Russian cutscenes when the translation folder is there, else English. The voices (0.0.3+):
+  **Options → Art pack → Extras → Russian AI voices → Download** (about 4 MB, CC BY-NC-SA 4.0 from 0.0.4); they install
+  into `<pref path>/Voices/ru-ai/GAMESFX/*.AUD` (macOS: `~/Library/Application Support/OpenD2K/Dune 2000/`). Lines the
+  set lacks play in English (never the Stream dub); SFX stay the game's. Other folder: settings.ini `aiVoicesDir`,
+  `--ai-voices DIR`.
+- Command line: `--language en|fr|de|es|ru-ps1|ru-pc|ru-ai|uk|zh-CN`, `--text-language` / `--voices-language` /
   `--movies-language CODE`, `--translation DIR`, `--ai-voices DIR`. `--sound-test` logs where each speech sample comes from.
+- Russian repacks (0.0.6): a data folder whose own Text.UIB is Russian in CP1251 (some repacks replace the English one)
+  is detected at data load and always decoded as CP1251, drawn with Cyrillic glyphs (the repack's fonts when they have
+  them), so nothing is mojibake whatever language is chosen; without a language pick our own UI text turns Russian too.
+  A main-menu prompt (once per data folder until "Don't show again") offers *Download and switch to Russian*: the Russian
+  AI voices download, then Русский. docs/languages.md "Russian repacks"; `--menu-page ru-repack`.
+- First-run controls question (0.0.6; Slon, Discord): a new player (no settings.ini) gets a modal over the main menu once the
+  welcome page is done (before the Russian repack prompt): Classic (1998) or Modern RTS, writes Settings::controls (keys follow
+  it, keys.base stays Auto) and `controlsChosen=1`. Existing settings.ini = chosen; changing Mouse controls in Options also
+  sets it; skipped on touch / TV. Default highlight: Classic with Graphics: Original, else Modern. `--menu-page first-controls`.
 - Code pages per source: the language's string table is drawn in its code page (CP1251 Russian / CP1252); text
   from community files (mission .ini names / briefings / [Text], their own TextUib, intel .txt, MultiplayerMaps.ini,
   Players/*.ini) is Latin unless the file is UTF-8 or Russian, and is converted where it is loaded (the catalog keeps
@@ -434,7 +493,8 @@ screen points (like a system cursor; not scaled by the window or the zoom). On t
     groups at `--at` for screenshots; `D2K_INFANTRY_SCALE` overrides the setting).
   - modern procedural chrome at native resolution (no original UI bitmaps) in Dune 2000's palette: a
     dark brushed-bronze / leather column with a sand-amber edge (a faint house-colour glow), volumetric buttons with vector icons (hover / pressed / active / disabled), a
-    segmented tab control, modern credits / power / timer readouts, a power meter, icon bezels with the
+    segmented tab control, modern credits / power / timer readouts (OPTIONS beside them since 0.0.6, opening on release;
+    sebastiannowak8443, YouTube: it was clicked by accident at the top-left), a power meter, icon bezels with the
     AI-upscaled icons when an art pack is installed, "radar offline" screen; text in the embedded Play
     font (OFL; Cyrillic) with our labels translated (EN/FR/DE/ES/RU); Settings "UI scale" (Auto /
     100..300 %, `--ui-scale`). Spice pips: harvester load (green / black), refinery / silo storage.
@@ -447,6 +507,11 @@ screen points (like a system cursor; not scaled by the window or the zoom). On t
     community pages), the Enhanced pause menu / in-game options / save-load slots, the cheat menu and
     the end-of-game prompt use the same Play font and are translated too (EN/FR/DE/ES/RU, our strings
     only; game texts stay the game's). The original .uil pages keep the original bitmap fonts.
+- **Zoom-out limit** (not original; Options → Graphics → Interface / in-game options; settings.ini `zoomLimit`,
+  `--zoom-limit`; Nixon, Polf-h7t, TAK02): **Free** (no limit; the Enhanced / 3D presets), **Wider** (1.5 times the
+  1998 view across, ~22 x 18 cells; the 3D Classic preset) or **Original** (the 1998 battlefield's area, ~15 x 12 cells).
+  The same amount of map on any screen; in 3D the camera's ground footprint is capped and it cannot tilt as far
+  (55 / 45 degrees). Camera only (docs/enhanced-graphics.md / docs/3d-mode.md "Zoom-out limit").
 - **Art packs and modern effects** (Enhanced only; `docs/enhanced-graphics.md`): replacement images at any
   resolution from `artpacks/<pack>/` (frames by DATA.R16 index, terrain tiles per tileset, optional
   house-colour and shadow masks, falling back to the upscaled original; mip-mapped), and render-side
@@ -526,6 +591,20 @@ screen points (like a system cursor; not scaled by the window or the zoom). On t
   **Saturation** -50..+50, **Gamma** 0.80 - 1.40, **Reset picture** and a grey-step / colour test pattern; the
   last colour step of the frame, live; defaults = unchanged. Original: never applied (byte-identical).
   `--display B,C,G,S` (e.g. `--display 0,-25,110,0`). The SDR tone map's highlight shoulder is softer (knee 0.6).
+- **Stereo** (not original; off by default, not part of a preset, independent of the graphics mode; safe mode turns it
+  off): Options → Graphics → Display (every tab) and the pause menu's Graphics tab: **Stereo** Off / Side by side
+  (full / half / true aspect) / Top-bottom (full / half), then **Eye separation**, **Convergence** and **Swap eyes**
+  (the first two also on the "Adjust on the battlefield" bar, live). Two pictures in one output frame for a VR
+  headset's theatre view or a stereo player, a 3D TV or projector, or free viewing. The 3D view is rendered from two
+  eye cameras (parallel, off-axis; the models collected once for both eyes, each eye skips what it cannot see); the UI,
+  menus, movies and the 2D views are flat in both eyes; mouse and touch map from the eye picture they are in. Eye
+  separation 0..400 % (it absorbed the first step's World scale: old files migrate). settings.ini `stereo3d`
+  off|sbs-full|sbs|sbs-aspect|tb-full|tb (sbs / tb = the half formats), `stereoSeparation`, `stereoConvergence`,
+  `stereoSwap`; `--stereo <same names>`, `--stereo-separation`, `--stereo-convergence`, `--stereo-swap [on|off]`.
+  Architecture by rodion-dolin (GitHub #75 / #76). docs/3d-mode.md "Stereo (side by side / top-bottom)".
+- **Confine mouse** (not original; off by default; Options → Controls; settings.ini `mouseConfine`): keeps the pointer
+  in the window while the game has the focus; with stereo in the eye picture it is in (edge scrolling at that
+  picture's edges). Not on touch devices.
 - **Adjust on the battlefield** (live adjust mode; not original; 0.0.4): the in-game options (Enhanced and 3D) have a
   button beside Back that hides the menu and shows the paused battlefield undimmed with a compact bar at the bottom:
   Brightness, Contrast, Gamma, Saturation (hidden on Direct3D 12, where the adjustment pass is unavailable), the
@@ -562,6 +641,13 @@ too; the PS1 disc's building/vehicle models or the built-in "new" model pack can
 Original sprites; settings.ini `infantry3d`, `--infantry3d models|sprites`; GitHub issue #6, render only): Original
 sprites draws the soldiers as the original sprites standing in the 3D scene (as the PS1 models do), vehicles and
 buildings staying models; rings, bars, picking and Infantry size follow (docs/3d-models.md "Infantry: original sprites").
+With **Models** and **Smooth motion**, compatible soldiers walk or run at the pace of the unit and adjust each
+foot to the terrain. Switching Smooth motion off brings back the pack's normal frame-map animation. See
+[3D infantry movement](3d-models.md#3d-infantry-movement).
+**Emperor barracks** (0.0.6, render only): a barracks owned by the Emperor (house 3) draws the gate lion - a lion of
+dusty gold with the soldiers' gate in its chest, a broken and burning damaged model below half health - in 3D (Reimagined
+models pack, `EMPEROR_BARRACKS*.glb`) and Enhanced 2D (redesign pack frames 1003340-42 + life frames, models.ini
+`[EMPEROR_BARRACKS]` anchors incl. `fx_fire`); without the files it is the Harkonnen barracks (docs/3d-models.md "Emperor barracks").
 **Ground detail** (Reimagined only; Options → Graphics → 3D: Off / Sparse / Dense, default Dense; settings.ini
 `groundDetail`, `--ground-detail`): render-only ground clutter from the ground clutter pack
 (`artpacks/ground-clutter/clutter`, Poly Haven CC0 scans + procedural pieces, `tools/models/clutter_kit.py`) - boulders,
@@ -683,7 +769,11 @@ Auto = Phone on an iPhone or a short side under 500 points, `--phone-layout` for
 fills the screen; a slim semi-transparent top bar (menu, click-mode chip, credits, power bar, mission timer, a
 quick-build strip of the 5-6 most-built units with pins, the palace / air-strike slot, radar and hide-UI buttons),
 a small see-through radar top-left (only with a working radar), the full sidebar as a right-edge drawer, small
-command buttons bottom-left (with the Pause / Resume button when Tactical pause is on); the HUD fades when idle. *HUD size* Tiny / Small / Normal (`phoneUiSize`).
+command buttons bottom-left (with the Pause / Resume button when Tactical pause is on, and the context buttons:
+**Attack-move** with own armed units selected (not tied to Options → Attack-move, which only guards the desktop A key;
+multiplayer: the lobby rule), **Rally point** / **Clear rally** with one own factory selected; tap
+Attack-move / Rally point to arm it, the next tap on the map is the order; also on the tablet bar and, wrapped onto two
+rows if needed, over Graphics: Original's battlefield; foxtrot2novmbr, ModDB); the HUD fades when idle. *HUD size* Tiny / Small / Normal (`phoneUiSize`).
 Details, gestures and screenshot flags: docs/ios.md "Phone layout".
 
 ## Controls
@@ -694,8 +784,9 @@ Original controls: a right click on the battlefield deselects. With **Drag keeps
 | Input | Original | Modern |
 |---|---|---|
 | Left click own unit | select it (Shift: add/remove); click a selected MCV (Devastator, thumper, saboteur) again: deploy (cursor: deploy / can't deploy) | select it; click a selected MCV / Devastator / thumper / saboteur again: deploy (same cursors; issue #4) |
-| Double-click own unit | — (as a click) | every own unit of that type on screen; Shift: every one on the map, added (PR #42) |
-| Left drag | box-select own units (replaces the selection; Shift adds) | box-select (Shift adds) |
+| Double-click own unit | — (as a click) | every own unit of that type on screen, or within 5 / 10 / 15 cells of it (Options → Controls → *Double-click selects*); Shift: every one on the map, added (PR #42) |
+| Left drag | box-select own units (replaces the selection; Shift adds) | box-select (Shift adds); *Box select harvesters* Off: harvesters / MCVs are left out of a box that has other units |
+| Right drag | scroll the map (*Drag scrolling*: Grab = the map follows the pointer; Push = scroll toward the drag, faster farther out, C&C style) | the same |
 | Left click with units selected | ground: move; enemy unit/building: attack; own refinery (harvesters): dock; repair pad (vehicles): repair | select |
 | Left click own building | select it; again on a selected factory: make primary. With harvesters selected a click on an own refinery docks them (Enter cursor), with a vehicle selected a click on an own repair pad sends it to be repaired | select it (the right click below docks / repairs) |
 | Ctrl + left click | force attack (any unit or building, else the ground) | — |
@@ -703,7 +794,7 @@ Original controls: a right click on the battlefield deselects. With **Drag keeps
 | Left click with a turret selected (no units) | enemy unit/building in reach: the turret fires at it (Ctrl: also own/allied ones); no attack-ground | select |
 | Right click | deselect all | smart order for units or a selected turret: attack enemy under cursor, else move; own refinery (harvesters) / repair pad (vehicles): dock / repair (Enter cursor); Ctrl force attack, Alt force move (plain Move cursor over friendly units) |
 
-**Battlefield keys** (one table: `src/platform/keybindings.cpp`; physical keys, so they work on any layout; not while typing a chat line or on the Cheats page; Ctrl / Cmd / Alt + key is never a hotkey). The "1998" keys are the original game's own (the community patch's hotkeys-func.c lists the same defaults; main loop 0x445e90). The planned Controls menu (ROADMAP 0.0.5) rebinds this table.
+**Battlefield keys** (one table: `src/platform/keybindings.cpp`; physical keys, so they work on any layout; not while typing a chat line or on the Cheats page; Ctrl / Cmd / Alt + key is never a hotkey). The "1998" keys are the original game's own (the community patch's hotkeys-func.c lists the same defaults; main loop 0x445e90). The keys below are the defaults; Options → Controls → **Key bindings** changes them (next paragraph).
 
 | Key | Action | 1998 | Notes |
 |---|---|---|---|
@@ -726,7 +817,7 @@ Original controls: a right click on the battlefield deselects. With **Drag keeps
 | , / . | 3D: turn the camera left / right | no | all controls (the only turn keys with Original controls: E is "select all") |
 | End | 3D: reset the camera (north up, default tilt) | no | all controls; Home does it with Modern controls |
 | Page Up / Page Down | 3D: tilt | no | |
-| 1..9, 0 / Ctrl+1..9, 0 | recall / assign control group (the same key twice: centre, Smooth camera) | yes | |
+| 1..9, 0 / Ctrl+1..9, 0 | recall / assign control group (the same key twice: centre, Smooth camera) | yes | the physical digit row (also on AZERTY, where it types other characters) |
 | Shift+1..9, 0 | Modern controls: add that control group to the selection (Options → Controls; GitHub #21) | no | |
 | Esc | cancel (attack-move, placement) / in-game menu | yes | |
 | Space / Pause | tactical pause (Options → Tactical pause; network game: pause request) | no | |
@@ -735,6 +826,27 @@ Original controls: a right click on the battlefield deselects. With **Drag keeps
 | Enter | network game: chat line (Enter sends, Esc cancels; every key goes into the line) | no | |
 | Ctrl+Shift+C | cheats page (Cheats on) | no | |
 | F9 | hot-seat multiplayer: next player's view | no | |
+| M / media "next track" key | next music track (also the in-game options' Next track button; a "Music: name" note for 3 s; rebindable: Options → Controls → Key bindings → Next music track) | no | |
+
+**Key bindings** (not original; GitHub #41, JosephD2K YouTube, a ModDB guest's WASD request; Options → Controls →
+Key bindings, in the Enhanced main menu and the Enhanced in-game options; `--menu-page pause-keys --map ...`;
+`src/platform/key_bindings_page.*`):
+one row per battlefield action from the table above (orders, interface keys incl. tactical pause / classic view / F9,
+camera scroll, 3D camera, control groups 1-10), two keys each. Click a key (or Enter on it), press the new key
+(Shift+key allowed for press actions; held camera keys, groups, attack-move and pause ignore Shift; Ctrl / Alt / Cmd
+combinations are refused), Esc cancels, Backspace / Delete clears the key. A key already used where both actions can
+react (battlefield, 3D camera, groups; checked for the mouse controls in use) asks: **Swap** (the other action gets this
+action's old key), **Clear the other**, **Keep both** (the rows stay red, a hover tells the clash), Cancel. **Key preset**:
+Default (no changes: each mouse scheme's own keys as in the table), Original / Modern (that scheme's keys whatever the
+mouse controls), **WASD** (W A S D scroll, the arrows too; Stop moves to Z, Deploy to F, Attack-move to C), Custom
+(shown once a key is changed; changed actions are marked *). **Reset to defaults** clears everything. Saved in
+settings.ini: `keys.base=original|modern` and `key.<id>=<key>[|<key>]` lines (SDL key names, e.g. `key.stop=Z`,
+`key.setPrimary=Shift+P`, empty = no key) for the changed actions only; nothing saved = exactly the built-in table, an
+unknown id or key name is skipped. A changed action uses its keys in both mouse schemes. Fixed: Esc, Tab as the
+network player board, Ctrl+Shift+C, the replay viewer's keys. The option row labels "Attack-move (A)", "Tactical pause
+(Space)" and "Classic view key (Tab)" keep naming the default key. **Graphics: Original's** original OPTIONS / SETTINGS
+and in-game pages have no free row, so the page is only in the Enhanced menus (switch to Enhanced, change the keys,
+switch back: the keys apply in every graphics mode). The action list is built for a later Gamepad column (0.0.6, docs/superpowers/specs/2026-12-06-gamepad-design.md).
 
 Not done yet: the original's F9 - F12 view bookmarks (taken by hot-seat F9 here), A = ally request (online games), +/- music. Conflict decisions (issue #4): with **Original controls** the original's keys win (E, P, Home) and the 3D camera moves to , . End; **Modern controls** keep Q / E, Home and P (menu) and add the original keys that do not clash (primary = Shift+P).
 
@@ -743,7 +855,7 @@ Both schemes:
 | Input | Action |
 |---|---|
 | Right drag, arrow keys (screen edges in fullscreen) | scroll the map |
-| Mouse wheel | zoom (over the map; Enhanced 2D 0.25x - 4x, 3D 0.3x - 6x) / scroll the build lists (over the sidebar) |
+| Mouse wheel | zoom (over the map; Enhanced 2D 0.25x - 4x, 3D 0.3x - 6x; **Zoom-out limit** in Options -> Graphics: Free / Wider / Original caps how much map the view shows, see the Enhanced section) / scroll the build lists (over the sidebar) |
 | Two-finger scroll (trackpad) | **Options → Scroll wheel / trackpad** (Auto default / Trackpad / Mouse; settings.ini `scrollDevice`). Trackpad (or Auto when the events look like a trackpad's): scrolling **pans** the map smoothly (precise fractional deltas, the OS "natural scrolling" direction as SDL reports it, scaled by Scroll speed), also with Graphics: Original; **pinch** zooms around the cursor (SDL_EVENT_PINCH_*); **hold the right button and scroll vertically** to zoom (counts as a drag: no deselect / order on release). Mouse: the wheel zooms as before. Auto classifies each wheel event (`src/render/scroll_input.*`, game_test `testScrollClassifier`): a fractional x / y is strong trackpad evidence, a horizontal component weak evidence, whole steps spaced apart strong mouse evidence (whole numbers inside a running trackpad gesture are ignored); a score with hysteresis (flips at +2 / -2), pinch always means trackpad; changes are logged at debug level. Touch devices are unaffected. |
 | **Alt+Enter** (macOS also **Ctrl+Cmd+F**) | fullscreen on / off (not original; desktop only; in menus, in game and during movies; the same setting as Options → Graphics → Display "Fullscreen", saved; the shortcut never reaches a game hotkey) |
 | Minimap click/drag | jump the camera |
@@ -759,16 +871,58 @@ Both schemes:
 | **Attack-move** (not original; Options → Attack-move (A): On in the Enhanced / 3D presets, Off in Original; Graphics: Original players set `attackMove=1` in settings.ini — the original option pages have no free row) | **Both schemes**: press **A** once (the attack cursor shows the armed mode), then left click; press **A** again, Esc, a right click, deselecting all units or opening a menu cancels it; or hold **A** + left click (Modern also: hold **A** + right click). Also on the minimap / radar. The cursor shows the attack ring while A is active; the order ring is orange (Enhanced / 3D; Original: the usual puff). The selected units (Order limit applies) walk to the cell; every check tick (each 8th tick per unit) an armed ground unit looks for the nearest enemy unit in weapon range (the original FindNearestEnemy), else whoever just shot it (within 8 tiles), else an enemy turret / building in range, and attacks it with the original attack states (chasing at most 8 tiles from where the fight began); when it is dead or out of reach the unit walks on; at the cell it guards. An enemy under the cursor is simply attacked. Unarmed units (harvesters, MCV, engineers) and aircraft just move. The original has nothing like it: its moving units only fire while waiting for a blocked cell (re/notes/combat.md §1). `src/game/attack_move.cpp` (queued orders, saved state) |
 | **Smooth camera** (not original; Options → Smooth camera: On in the Enhanced / 3D presets, Off in Original — the original scrolling stays exact; settings.ini `smoothCamera`, `--smooth-camera on/off`) | Render / input only (`src/render/camera_smooth.*`, `Session::applyCameraSmoothing`; the simulation never sees it). **Scrolling**: arrow keys / screen edges speed up and slow down over ~0.18 s (exponential, same top speed as Scroll speed). **Right drag** (iPad: one-finger pan) moves the map 1:1; let go while moving and it coasts (70 % of the speed, 0.15 s time constant, capped), let go after resting (>60 ms) and it stops. Momentum stops at the map edges (no push / overshoot). **Wheel zoom** (2D): the wanted zoom changes at once, the shown zoom glides there in ~0.14 s, re-anchored at the cursor every frame so the ground point under it stays put; a pinch still follows the fingers 1:1. **Minimap click / drag** (2D): a ~0.2 s glide when the target is within 1.5 views, else a cut. **Control group key pressed twice** (within 0.4 s): centres the view on the group (glide when near). **3D**: Q/E turn and Page Up/Down tilt rates ease in / out; zoom, jumps and turns were already eased by the 3D camera (`render3d::Camera3D`, ~0.06-0.09 s). **Units** (Enhanced / 3D, with Smooth unit motion): the drawn positions of ground units follow the tick interpolation through a 0.04 s exponential, so vehicles ease into and out of motion instead of starting / stopping at full speed in one tick (they trail the simulation by speed × 0.04 s, never lead it; jumps > 1.5 tiles snap). Turning is eased by the Modern effects (32 facings → continuous, shortest arc; `Effects::UnitVisual`). Clicks / box selection / 3D picking use the drawn positions (`MotionInterpolator::applyDrawn` / `toSim`), so what is on screen is what gets picked. Every step is the exact exponential for its dt: the same motion at 60 / 120 / 144 Hz (game_test `testCameraSmooth`). Debug: `D2K_DEMO_INPUT` (scripted wheel / keys / drags / minimap clicks) and `D2K_CAMERA_LOG=file.csv` (per-frame camera). |
 | **Smooth driving** (not original; Options → Graphics, next to Vehicle animation: On in the Enhanced / 3D presets, Off in Original; needs Smooth unit motion; ignored with Graphics: Original; settings.ini `smoothDriving`, `--smooth-driving on/off`) | Render only (`src/render/smooth_drive.*`, called from `MotionInterpolator::apply`; the simulation never sees it - world hash and Original screenshots identical). The original drives tile centre to tile centre in 8 directions, stops and turns in place at corners of 90° or more, and its facings / turrets jump between 32 steps. **Path**: corners of a route (45 / 90 / 135°) are drawn as a quadratic Bezier through the corner tile's centre (radius ≤ 14 px, ≤ ~6 px from the corner; the drawn position stays ≤ 8 px from the simulated one, game_test `testSmoothDrive`). The corner ahead comes from the unit's own route (`Route[RouteSteps-1]`, `BlockTo` while turning); one only learned after the vehicle already drove up to the corner (a new move order at a waypoint, a new 13-cell route chunk) is not curved - it pivots there as the original. **Turning in place**: the turn's progress (its facing, interpolated between steps with the turn delay counter) moves the vehicle along the middle of the curve, so it creeps round while pivoting instead of stop-turn-go. **Speed**: eases down into a corner and up out of it (Hermite time warps of the curve), on top of the Smooth camera start / stop ease. **Body**: faces the curve's tangent / the leg it drives (not the sim's lagging facing when it turns while driving), else the sim facing between its steps; never faster than 1.5x the sim's turn rate. **Turret**: the sim's turret facing interpolated between its 32 steps at exactly the sim's rate (`TurretTurnDelay`), independent of the drawn body; fixed barrels follow the drawn body. **Lean**: Vehicle animation: Modern rolls the hull out of the curves it now really drives (~3° in a tile-radius corner) and dips the nose as it brakes into a corner. **3D**: wheel / sprocket / idler nodes turn with the distance driven, a low bob over rock (docs/3d-mode.md "Smooth driving in 3D"). A prediction that turns out wrong (re-planned route) is blended out over ~0.1 s. Picking uses the drawn positions (as Smooth camera). Not done: infantry (sub-cell spots, 8-frame sprites). Recordings: `d2k-compare/smooth-tanks/` (private review notes); demo `D2K_VFX_DEMO=route --vfx-demo --at 30 40` on H5V1; debug `D2K_DRIVE_LOG=file.csv` (per frame drawn position / facings of side 0's first units), `D2K_DRIVE_DEBUG=<unit index>` (path state on stderr). **Wheels and tracks** (3D, both model packs): the wheels turn and the track links run by the distance driven, the two sides counter-running in turns (docs/3d-models.md "Wheels and tracks"; recordings `d2k-compare/wheels-tracks/` (private review notes)). |
+| **Infantry turns** (Enhanced or 3D) | Options → Game rules or the skirmish lobby. **Original** by default. **On the move** starts walking or crawling during a turn. Applies to new games and all sides. Existing games use their saved rule and multiplayer uses the host's choice. Independent of Smooth motion and Unit movement. `infantryTurns=original\|moving`, `--infantry-turns original\|moving`. See [timing](modern-movement.md#infantry-turns). |
 | **Unit movement: Modern** (not original; a game rule chosen per game: skirmish lobby row, Options → Unit movement (new games) for campaign / custom missions; the Enhanced / 3D presets set Modern, the Original preset Original (owner 2026-11-16); saved with the game; settings.ini `unitMovement`, `--movement original|modern`) | Ground vehicles drive free-angle string-pulled A* paths (straight lines at any angle), turn while driving at the original turn rate (tracked pivot for sharp turns, wheeled arc), accelerate / brake towards the original terrain speed (same time per tile of Chebyshev distance as the original at any heading), stop exactly on the goal tile's centre. No tile reservation: a vehicle owns the cell under its centre with the original cell bits, brakes for / follows the vehicle ahead, slides past clipped corners, asks idle friends to make room, re-plans round blockers. A group move order spreads the vehicles over their own tiles round the target; a taken goal tile near the end becomes the nearest free one. Attack states chase, brake to a stop when in range and fire with the original rules; the turret aims at the target while the hull drives. Harvester cycles, repair pads, carryalls, deploy, rally points, attack-move, AI orders unchanged. Infantry / aircraft / worms: original movement. Original stays bit-exact (simtest hash unchanged). `src/game/modern_move.cpp`, docs/modern-movement.md; recordings `d2k-compare/modern-movement/` (private review notes). |
-| **Starport: retry blocked deliveries** (not original; per-game rule, PR #44 by morfidon: skirmish lobby row, Options row with a hover description, multiplayer lobby rule; Original preset off, Enhanced / 3D presets on; settings.ini `starportRetry`; saved with the game) | When the frigate's landing tile is blocked or the unit limit is reached, it keeps the paid cargo aboard and delivers each unit as soon as it can (unloading beside the port if every pad tile stays occupied) instead of cancelling after 0x51 tries; a frigate that cannot spawn retries every 64 ticks. Off = the original behaviour, bit-exact. `World::carryallDrop` / `updateDeliveries` (economy.cpp). |
-| **AI: Modern** (not original; per-game rule: skirmish lobby row "AI", multiplayer lobby rule, Options -> Game rules "AI (new games)" for campaigns; off in every preset, the original AI stays the default; settings.ini `modernAi`; saved with the game, save v15/v16) | The computer players gather each wave at a rally point outside their own base in rows (infantry in front, light vehicles, heavy tanks, siege / missile tanks at the back) until it has Easy 15 / Normal 30 / Hard 50 units (or less after a time-out / when the army stops growing), march together in short legs along a drivable route to a staging point near the target base just outside its turret range, wait there until the whole wave has arrived, then attack all at once with attack-move; they move the staging point away from a stronger enemy army parked there (or wait at home) (fight what is in range, walk on; each wave decides by the game RNG whether it hunts harvesters); survivors regroup; a wave that meets an enemy army 1.3x its strength (1.6x in the assault) falls back. Base building, economy and defence stay the original AI. Off = the original AI, bit-exact (simtest hashes unchanged). `src/game/ai_modern.cpp`, re/notes/ai.md §8. |
+| **Retry blocked deliveries** (was "Starport: retry blocked deliveries"; frigates and, from 0.0.6, carryalls; not original; per-game rule, PR #44 by morfidon: skirmish lobby row, Options row with a hover description, multiplayer lobby rule; Original preset off, Enhanced / 3D presets on; settings.ini `starportRetry`; saved with the game) | When the frigate's landing tile is blocked or the unit limit is reached, it keeps the paid cargo aboard and delivers each unit as soon as it can (unloading beside the port if every pad tile stays occupied) instead of cancelling after 0x51 tries; a frigate that cannot spawn retries every 64 ticks. Off = the original behaviour, bit-exact. `World::carryallDrop` / `updateDeliveries` (economy.cpp). |
+| **AI: Modern** (not original; per-game rule: skirmish lobby row "AI", multiplayer lobby rule, Options -> Game rules "AI (new games)" for campaigns; Modern in the Enhanced / 3D presets since 2026-12-09 (the owner, after strategyfun and MrChaser's co-op stream), Original in the Original preset, Custom keeps the choice; settings.ini `modernAi` + `modernAiRev` (a file from before moves to Modern once in Enhanced / 3D); saved with the game, save v15/v16) | The computer players gather each wave at a rally point outside their own base in rows (infantry in front, light vehicles, heavy tanks, siege / missile tanks at the back) until it has Easy 15 / Normal 30 / Hard 50 units (or less after a time-out / when the army stops growing), march together in short legs along a drivable route to a staging point near the target base just outside its turret range, wait there until the whole wave has arrived, then attack all at once with attack-move; they move the staging point away from a stronger enemy army parked there (or wait at home) (fight what is in range, walk on; each wave decides by the game RNG whether it hunts harvesters); survivors regroup; a wave that meets an enemy army 1.3x its strength (1.6x in the assault) falls back. Base building, economy and defence stay the original AI. Off = the original AI, bit-exact (simtest hashes unchanged). `src/game/ai_modern.cpp`, re/notes/ai.md §8. |
+| **Team skirmish / per-AI difficulty** (not original; CTLN7, Discord; Enhanced skirmish lobby Players table, multiplayer lobby computer rows; save v17, kMpProtocol 20) | You + computer allies vs computer enemies offline: per computer player house, colour, team and AI difficulty in both lobbies; the multiplayer lobby starts a Versus game with the host alone when the players form two sides that fight (`lobbyBlocker` / `lobbyHasEnemies`). The difficulty is per side in the simulation (`World::sideDifficulty`: skirmish starting credits 7000 / 10500 / 14000, ActivateAI's Hard bonus, AI: Modern wave sizes, the Easy delivery skip), -1 = the lobby-wide level, so every original setup is bit-exact (simtest hashes unchanged); saved in a tail only when a side has its own level. A chosen house still draws the original's RNG value first. `SkirmishSetup::aiHouses / aiColors / aiDifficulties / playerTeam`, `World::applyTeams`; game_test `testTeamSkirmish` (`D2K_TEST_TEAM_ONLY=1`); `--menu-page lobby-team`. |
 | **Build on the top row of the map** (not original; per-game rule, issue #28 by atesin: skirmish lobby row, Options row with a hover description, multiplayer lobby rule; Original preset off, Enhanced / 3D on; settings.ini `buildTopRow`) | Buildings and concrete may be placed on map row 0, as FunkyFr3sh's community patch (buildable-top-row-of-map) does for the player's placement and ModelAddConcrete. The AI's own placement search and MCV deployment still refuse row 0 (the patch leaves them). Off = the original (cursor clamped to row 1). `canPlaceBuilding` (production.cpp), `addConcrete` (spawn.cpp). |
+| **Wall repair** (not original; per-game rule, Wolfblade / TAK02 on Discord: Options -> Game rules row with a hover description, skirmish lobby row, multiplayer lobby rule `mp_rules::kWallRepair`; Original preset off, Enhanced / 3D on; settings.ini `wallRepair`) | Repair mode works on own walls (the original's walls lack the repairable flag 0x200) at the original building repair rate (Model_RepairBuildings: `((cost * BuildingRepairValue) >> 1) / maxHP` credits, min 1, per BuildingRepairValue HP), and a finished wall placed on an own damaged wall restores it to full health (C&C style; the built wall is used up). The AI's repair pass includes its walls while the rule is on. Off = the original, bit-exact. `World::repairable` / `damagedWallAt` / `placeBuilding` (production.cpp); save v20 (rules tail bit 8). Check shots: `D2K_WALL_DEMO="30[,repair]"`. |
+| **Starport order limit** (not original; per-game rule, Duke Falcon on forum.dune2k.com: Options -> Game rules row with a hover description, skirmish lobby row, multiplayer lobby rule = `mp_rules` bits 11..13 (`starportLimitOf` / `withStarportLimit`, `--mp-rules starport-limit=10`); Original (6) in every preset; settings.ini `starportOrderLimit` 6/10/15/20/0) | Units per starport order: the original 6 (ModelStarportPick 0x456fd0) or 10 / 15 / 20 / Unlimited (0 = 40: 8 types x 5, one frigate; a full 40-unit cargo list has no 0xff end, `carryallDrop` stops at 40). The AI's BuyUnitsFromStarport takes all 8 types above 6 and `starportPick` refuses its picks past the limit; 6 = the original, bit-exact. `World::starportOrderLimit` / `starportOrderCap`; save v21 (rules tail bit 16 + a byte, only when not 6). The Enhanced panel shows picked / limit. Check shots: `D2K_STARPORT_DEMO="limit,picks" --sidebar-page starport --ticks 2`. |
+| **Last enemy units** (not original; per-game rule, strategyfun and MrChaser, YouTube co-op stream; the owner: Options -> Game rules row with a hover description, skirmish lobby row, multiplayer / co-op lobby rule `mp_rules::kIgnoreLastHarvesters` (bit 14, `--mp-rules ignore-harvesters`); Original preset Original, Enhanced / 3D Ignore harvesters; settings.ini `ignoreLastHarvesters`) | evaluateExists (EvaluateIfBuildingsOrUnitsExistForSide 0x455290): with the rule, a computer side with no buildings is not counted in gUnitsExist through unarmed ground vehicles (primaryWeapon -1, not infantry, not the MCV), so the .MIS Units Destroyed condition and the skirmish end see it as gone. Human sides keep the original counting (a lone human harvester stays). The skirmish flags (_persideflags_6B8258) are computed as the original. Off = bit-exact. `World::ignoreLastHarvesters` / `countsAsLastUnit`; save v22 (rules tail bit 32, only when on). game_test `testLastEnemyUnits`; campaign sweep `D2K_TEST_LASTENEMIES_SWEEP=<ticks> ./build/game_test`. |
+| **Worms eat thumpers** (not original; per-game rule, X3M, Discord #general 2026-12-05: Options -> Game rules row with a hover description, skirmish lobby row, multiplayer / co-op lobby rule `mp_rules::kWormsEatThumpers` (bit 15, `--mp-rules worms-eat-thumpers`); Original preset Original, Enhanced / 3D On; settings.ini `wormsEatThumpers`) | The original draws a worm to a thumpering thumper on sand (Worm_FindNearestThumper 0x44d500) but state 27 eats only non-infantry, so the worm sits at the thumper forever. With the rule, a worm that arrives on or next to a working thumper waits `World::kWormThumperDelay` (60) ticks in state 28 (the thumper it waits for is marked in rememberX / Y), then swallows it through the vehicle meal (`World::wormSwallow`: lost counters, explosions, WORMATTACK for the owner, meals++; no corpse) and goes on. Off = bit-exact (simtest hashes unchanged). Save v23 (rules tail bit 64, only when on; SaveMeta bit 128), kMpProtocol 26. game_test `testWormsEatThumpers` (`D2K_TEST_RULES_ONLY=1`). |
+| **Co-op enemy strength** (not original; co-op lobby rule "Enemy strength" Normal / Co-op (scaled) / Hard co-op, the owner 2026-12-09 after strategyfun and MrChaser's co-op stream: `mp_rules` bits 16..17 (`enemyStrengthOf` / `withEnemyStrength`), `--mp-rules enemy-strength=normal\|coop\|hard`; the lobby row only in co-op lobbies, the rules summary "Enemy strength"; Options -> Game rules "Co-op enemy strength" = the host's default, Co-op in every preset; settings.ini `coopEnemyStrength`) | At the start (`applyMpCampaign` for co-op missions, the skirmish constructor for co-op skirmish: `SkirmishSetup::coopSkirmish` = several humans on one side) `World::coopScaleEnemies(level, ownBase)`: Own base (Normal or Co-op) credits x1.5, UnitBuildRate / EmergencyBuildRate intervals x2/3, AttackBuildingStrength +25 % (as before); one-base modes with Co-op x1.25, intervals x3/4, +15 %; Hard co-op (every mode) x1.75, x1/2, +30 %. Co-op / Hard co-op also `coopCopyStartingUnits`: every non-human side hostile to a human side, sides 0..7 in unit update order, Co-op one copy of every second unit of a type (ceil(1.5 N)), Hard one of each, on `nearestFreeTile` (radius 4) around the original, with its facing and guard state; no aircraft / worms / MCVs / harvesters; no RNG. Co-op missions: .MIS Reinforcement / Starport Delivery / Unit Spawn (vanilla and extended) for such a side get `coopScaledWave` (1.5x / 2x, rounded up per type; a delivery over 39 units splits into a second one). Normal = the old behaviour; versus / single player untouched (simtest hashes unchanged). kMpProtocol 27; nothing new saved (the level is in `MpState::rules`). game_test `testCoopEnemyStrength`, `testCoopSkirmishEnemyStrength` (`D2K_TEST_COOP_ONLY=1`). |
+| **Free harvester when none left** (not original; per-game rule, Module and TAK02, Discord #suggestions 2026-12-09: Options -> Game rules row "Free harvester" with a hover description, skirmish lobby row, multiplayer / co-op lobby rule `mp_rules::kFreeHarvester` (bit 18, `--mp-rules free-harvester`); Original preset Original, Enhanced / 3D On; settings.ini `freeHarvester`) | `World::freeHarvesterCheck` (coop.cpp, from `checkEvents`): side s is looked at on ticks with (gameTicks & 7) == s; while it owns a standing refinery, has no harvester alive and none in an active delivery (`harvesterOnItsWay`), the first look starts its wait (`freeHarvesterSince_`), a look `World::kFreeHarvesterDelay` (400) ticks later sends one harvester by carryall to the first refinery's dock (as ModelAddBuilding's free harvester). A campaign side whose mission script has its own harvester replacement event (`scriptedHarvesterPeriod`) is left to the script. With the rule on it replaces `coopHarvesterReplacement`. Off = bit-exact. Save v24 (rules tail bit 128 + the per-side wait ticks, only when on; SaveMeta: a second meta rules byte, bit 1), kMpProtocol 27. game_test `testFreeHarvester` (`D2K_TEST_RULES_ONLY=1`). |
+| **Show last enemies** (not original; presentation only, strategyfun and MrChaser, YouTube co-op stream; the owner: Options -> Controls; on in Enhanced / 3D, off in the Original preset; settings.ini `showLastEnemies`) | When a computer side hostile to the player has no buildings (walls do not count) and at most 5 ground units (harvesters included; flyers and worms not), they pulse on the minimap (Enhanced, phone, and the Original radar, also in the Navigate box without a radar) and edge markers over the battlefield point at each group (units within 8 cells; the marker points at the nearest one and shows the count); visible ones get a pulsing ring. Never for human sides (multiplayer opponents). `World::lastEnemyUnits` (read-only), `Session::drawLastEnemyMarkers` / `drawLastEnemyBlips`. Check shots: `D2K_LAST_ENEMIES_DEMO=3 D2K_LAST_ENEMIES_PHASE=0.6 --map 2PLAY1.MAP --skirmish --ticks 60 --screenshot out.bmp`. |
+| **Unit ready announcement** (not original; Slovnoslon, YouTube 2026-12-08: Options -> Controls / in-game options; Every unit (default, original) / When the order is complete; settings.ini `unitReadySpeech` every\|order) | Speech only: every UNITREADY sound event carries the unit type (`SoundEvent::unitType`, `World::unitReadyMentat`); with "When the order is complete" `Session::playSoundEvents` drops it while `World::unitOrderComplete` says the factory group still has a unit in production or an extended-queue run left (an infinite run never completes). The simulation and its hashes are unchanged. |
+| **Double-click selects type** (not original; Slovnoslon, YouTube 2026-12-08: Options -> Controls row shown with the Original mouse controls, off by default; settings.ini `doubleClickOriginal`) | The Modern double-click type selection (`Session::selectVisibleUnitsOfTypeAt`, PR #42) also with the Original mouse controls: the first click selects the unit the original way, the second (SDL clicks = 2) adds its type (the *Double-click selects* range, Shift = whole map). When the double-click hits no own unit the selection is restored, so a double-click on the ground / an enemy stays the original second order. Touch and gamepad keep their own double tap. |
+| **Saved game from the host** (not original; multiplayer lobby, crc4430 GitHub #67; uses "Send missing files automatically") | A joiner without the host's resumed `.d2kmp` gets it in the lobby ("Get save from host" or automatically): one-file offer keyed by the save's content hash over the in-lobby transfer, checked (16 MB cap, size, FNV-1a, decodes, same content hash) and stored in the joiner's saves/mp under a sanitised name; joiners with the save skip it. `net/save_transfer.*`, `NetConnect::requestSave`; docs/multiplayer.md section 14 "Saved games"; game_test `testSaveTransfer`, `--mp-selftest`, `--menu-page lobby-save-offer`. |
 | **Building placement: Assemble** (not original; Options → Graphics → 3D: Rise from rock / Drop-in / Assemble; Assemble in the Enhanced / 3D presets since 2026-11-16 - an old settings.ini with the preset's `dropin` moves to it; settings.ini `buildingPlacement` rise\|dropin\|assemble, `--building-placement`) | Graphics: 3D with building models (also the Reimagined models): during the original build-up time (same counter, render only) a placed building is built up from the ground part by part, after the Defcon Zero reference: a glowing survey outline + dust on the footprint, then the model's pieces (6-22 parts found from its connected triangle islands) bottom-up - the foundation and big blocks extrude behind a glowing cut, roof units are lowered in, side modules slide out of the core, masts swing up on a hinge, small units telescope out of the roof; sparks along the cuts, a weld flash + spark burst + dust where each part seats, the lamps come on at the end; selling plays it backwards. Buildings standing at the start / in a loaded save are drawn finished. docs/3d-mode.md "Assemble build-up". |
 | **Building placement: Drop-in** (Options → Graphics → 3D; `--building-placement dropin`) | Graphics: 3D with building models: during the original build-up time (same counter, render only) a placed building comes down folded, lands with a dust ring, pebbles and a thud (S_BUILDCONC), unfolds bottom-up and switches its lamps on; the construction yard unfolds from the ground; selling plays it backwards. docs/3d-mode.md "Drop-in build-up". |
 | **Tactical pause** (not original; Options → Tactical pause (Space): On in the Enhanced / 3D presets, Off in Original; settings.ini `tacticalPause`; Graphics: Original players set `tacticalPause=1` — the original option pages have no free row) | **Space** (or the **Pause** key; both mouse schemes) stops the battle; again resumes. Touch: a **Pause / Resume** button next to the command buttons (tablet: labelled; phone: a pause / play glyph). While paused nothing ticks (the game clock, the interpolation and the effect / day-night clocks hold; the camera, zoom, 3D turn / tilt and minimap still move), but every normal input works: select, box select, move / attack / smart orders, attack-move, rally points, sidebar build / queue / cancel, building placement, sell / repair, upgrades, starport. The orders wait in the world's order queue (`World::orders_`, saved with the game) and run on the first tick after the resume, exactly as if given at that tick (game_test `testTacticalPauseOrders`); the sidebar shows their effect after the resume. A "PAUSED" plate at the top of the battlefield (all looks). The Esc / P menu opens over it and closing the menu returns to the tactical pause. Single-player only (all games today); it ends by itself when the setting is turned off or the game ends. With the setting off nothing changes (Space stays unbound). `Session::toggleTacticalPause` (`src/platform/session.cpp`) |
 | **Announcer** (not original; Options / in-game options → Announcer: Original / Modern; Modern in the Enhanced / 3D presets, Original in Original; settings.ini `announcer=original|modern`; Graphics: Original players set it in settings.ini — the original option pages have no free row) | Original = the 1998 speech queue exactly (4 waiting lines per ring; a full ring drops the NEW line, so a BUILDREADY can be lost in a fight). Modern: BUILDREADY / UNITREADY / DEATHREADY / NEWOPTIONS are never dropped (they replace the newest waiting repeated warning - UNDERATTACK, HARVATTACK, UNITLOST, BUILDINGLOST, WORMATTACK, LOWPOWER, LOWMONEY, SILOSNEEDED - or wait for a free slot) and a line already waiting is not queued twice; throttles and lines are the original's. Presentation only (per viewer, no effect on the simulation or the lockstep hash). `game::SoundSystem` (re/notes/audio.md §8, game_test `testSpeechPolicy`) |
 | **Minimap without radar** (not original; Options / in-game options → Minimap without radar: Auto / Original / Navigate; default **Auto** = Navigate in Enhanced / 3D graphics or on touch platforms, Original when Graphics is Original on desktop (live: switching graphics applies at once; `Settings::minimapNavigates()`, `Session::minimapNavigate()`); not part of the graphics presets; settings.ini `minimapWithoutRadar=auto|original|navigate` (+ `minimapRev=1`: a saved "original" from before the marker became Auto once), `--minimap-without-radar auto|original|navigate`) | What the radar box does while the radar is off (no outpost or power < 100 %, `World::radarActive`). **Original**: the 1998 behaviour — the house logo (Enhanced: "RADAR OFFLINE") fades in and clicks there do nothing. **Navigate** (like the PS1 version): the box stays **black with only the camera rectangle** — no terrain, buildings or units, nothing revealed — and a left click / drag (touch: tap / drag) moves the camera (Enhanced / 3D minimap, the classic sidebar's radar (black instead of the logo), the phone HUD radar, which stays shown). Radar **orders** stay radar-only: with units selected a left click (Original controls / attack-move) only moves the camera, a Modern right click does nothing (Original controls: right = deselect, as before), and the cursor stays the arrow (no radar-move ring). Camera / UI only: the simulation never sees it. `Session::minimapLive` / `radarOn`, `Minimap::rebuild(blank)`, `ClassicSidebar::navigateWithoutRadar`, `PhoneHud::Params::radarNavigate` |
 | Rally point (not original; Options → Factory rally points, default On) | select one own factory (barracks, light/heavy factory, high-tech, WOR, starport) with no units selected, then **Original**: Alt+left click on the ground (plain left/right clicks keep their original meaning — right click still deselects); **Modern**: right click on the ground. The same click on the factory itself clears it. The selected factory shows a flag and a dashed line. Units leaving it (and frigate deliveries to that starport) drive there once out; harvesters only follow a point on spice (`src/game/rally.cpp`, orders + saved state) |
+
+### Gamepad / TV remote (0.0.6; docs/gamepad.md)
+A controller works in battle and in every menu (`src/platform/gamepad.*`: synthetic mouse events + Session calls, no new
+orders, no save / protocol change). The last device used wins: a button or a stick beyond 25 % makes the gamepad active
+(OS pointer hidden, sidebar half transparent in Enhanced and Original), a mouse moving > 4 px or clicking takes over.
+A follows the Original click (select / smart order) whatever the mouse scheme. Buttons: Options -> Controls -> Key
+bindings, Gamepad column (presets Default / PS1-style; settings.ini `pad.preset`, `pad.<action>`, `tvMode`).
+
+| Input (Default preset) | Map | Build panel (Y) | Menus |
+|---|---|---|---|
+| Left stick | cursor (accelerates, slower over units, edge push scrolls) | move the highlight (radar: move the view) | cursor (A clicks there) |
+| Right stick | scroll (L3: x2) | scroll | scroll the list under the cursor |
+| D-pad | groups 1-4: tap select, tap again centre, hold 0.5 s assign | move the highlight (end of a list: scroll) | arrow keys (focus) |
+| A | click; held + move = box; twice = all of that type on screen | left click (+1 / pick); held: repeat | Enter |
+| B | cancel placement / attack-move / click mode, else deselect | close | Esc |
+| X | cursor mode normal -> repair -> sell | Extended: Ctrl + right (one fewer); Original: right (hold / cancel) | - |
+| Y | open the panel | close | - |
+| LB | held: command ring (Guard, Scatter, Attack-move, Stop, Deploy, Force fire, Force move, Repeat build) | previous tab (Original: building strip) | Page Up |
+| RB | held: precision (1/3 speed) | next tab (Original: unit strip); RB + A = right click (build forever) | Page Down |
+| LT / RT | zoom out / in (Enhanced / 3D) | - | - |
+| Start | in-game menu; held 0.6 s: tactical pause | in-game menu | Esc |
+| Back / View | sidebar solid / translucent | - | - |
+| R3 | +1 of the last picked type | - | - |
+
+TV mode (Auto / Off / On; Auto = Android TV, or fullscreen wider than 1600 px with a gamepad): the Enhanced panel 1.25x,
+a 1.5x cursor, larger hints; the Steam Deck (`SteamDeck` env) gets the larger cursor. Air mouse (Android TV,
+`SDL_IsTV`; `D2K_AIRMOUSE=1` to try elsewhere): OK held 0.5 s without moving = the ring, Back deselects / cancels before
+it opens the menu (all platforms: AC_BACK). Android: leanback (not required), LEANBACK_LAUNCHER, `res/drawable-xhdpi/
+banner.png` (from our own icon art). Tests: `--gamepad-script FILE` (an SDL virtual gamepad in one-frame runs,
+`D2K_PAD_LOG=1`), game_test `testGamepadLogic`.
 
 ## Cheats
 Not part of the original. Open with **Ctrl+Shift+C** during a game or the **Cheats** button of the

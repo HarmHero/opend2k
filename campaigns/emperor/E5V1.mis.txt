@@ -133,6 +133,7 @@ condition h4_units  UnitsDestroyed side=4
 condition after1    Timer op=> ticks=1
 condition t6000     Timer op== ticks=6000
 condition race      Timer op== ticks=13500
+condition race_warn Timer op== ticks=12375                     # 45 s before the Baron's carryall
 condition den_seen  TileRevealed at=45,40 runs=1     # the den's east gate
 condition den_in    TileRevealed at=38,41 runs=1     # inside the walls
 condition smug_gone UnitsDestroyed side=5
@@ -214,8 +215,9 @@ event SetFlag        if smug_gone !den_ours !den_lost flag=den_ours value=1
 # sell out - the buildings go over to the Harkonnen camp, the carryall lands a garrison, and the
 # guards join the Baron as allies (they stay smugglers: Change Unit Owner kills infantry, as the
 # original does).
-# Ours by then: the same carryall lands an assault party on it instead (deploy guard: they fight
-# whatever stands around the landing - our den).
+# Ours by then: the same carryall lands an assault party instead - outside the walls, on the spice at the foot of
+# the western slope, and storms the den from there (strategyfun and MrChaser's co-op stream, 2026-12-09: landing it
+# inside the den, on top of our units, was unfair). A warning 45 s before gives time to man the west wall.
 event Reinforcement  if race !den_ours !den_lost side=1 at=38,41 deploy=guard units=trooper*3,light_infantry*2,quad
 event ChangeBuildingOwner if race !den_ours !den_lost side=5 to=1
 event Allegiance     if race !den_ours !den_lost side=5 target=1 stance=ally both=1
@@ -223,7 +225,8 @@ event Allegiance     if race !den_ours !den_lost side=5 target=4 stance=ally bot
 event Allegiance     if race !den_ours !den_lost side=5 target=3 stance=enemy both=1
 event ShowMessage    if race !den_ours !den_lost text=9020
 event SetFlag        if race !den_ours !den_lost flag=den_lost value=1
-event Reinforcement  if race den_ours side=1 at=38,41 deploy=guard units=combat_tank_h*2,trooper*3,quad
+event ShowMessage    if race_warn den_ours text=9023
+event Reinforcement  if race den_ours side=1 at=25,42 deploy=attack units=combat_tank_h*2,trooper*3,quad
 event ShowMessage    if race den_ours text=9021
 
 # The Guild's technician (owner 2026-11-26): at 6000 (4:00) exactly one engineer, dear, in the light

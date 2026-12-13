@@ -153,6 +153,10 @@ struct ExtEventRunner {
     World& w;
     ExtMission& x;
     std::array<std::uint8_t, 256> condResult{};
+    // Execute Block calls in progress: a block that calls itself (directly or around a ring) stops at kMaxBlockDepth
+    // instead of overflowing the stack.
+    static constexpr int kMaxBlockDepth = 64;
+    int blockDepth = 0;
 
     explicit ExtEventRunner(World& world) : w(world), x(world.ext_) {}
 
@@ -208,6 +212,26 @@ struct ExtEventRunner {
     }
 
     // ---------------------------------------------------------------- object field access
+    // After a raw property write: the fields the game uses as array indexes without a check (template type, the
+    // occupied tiles of a ground unit, sub-cells, slot references, sides) still in range.
+    bool refValid(int index, int side) const {
+        return index == kNoIndex || (index >= 0 && index < w.sides()[static_cast<std::size_t>(side & 7)].poolSize());
+    }
+    bool unitIndexesValid(const Unit& u) const {
+        if (u.type < 0 || u.type >= formats::kMaxUnitTypes) return false;
+        if (u.cellspotTo < 0 || u.cellspotTo > 4 || u.cellspotFrom < 0 || u.cellspotFrom > 4) return false;
+        // (Flyers enter from outside the map and carried units follow them: their tiles may be off it.)
+        if (!(u.flags & (unit_flags::kFlying | unit_flags::kCarried)) && (!w.inBounds(u.blockFromX, u.blockFromY) || !w.inBounds(u.blockToX, u.blockToY)))
+            return false;
+        if (u.enemySide < 0 || u.enemySide >= kMaxSides || (u.attackerSide != 0xFF && u.attackerSide >= kMaxSides)) return false;
+        return refValid(u.enemyIndex, u.enemySide) && refValid(u.attackerIndex, u.attackerSide) && refValid(u.refineryIndex, u.side) &&
+               refValid(u.repairPadIndex, u.side);
+    }
+    bool buildingIndexesValid(const Building& b) const {
+        if (b.enemySide < 0 || b.enemySide >= kMaxSides || (b.attackerSide != 0xFF && b.attackerSide >= kMaxSides)) return false;
+        return refValid(b.enemyIndex, b.enemySide) && refValid(b.attackerIndex, b.attackerSide);
+    }
+
     // Original struct offsets (D2kEditor game_structs.ini) mapped onto our fields. Returns false
     // for offsets that have no counterpart in our model (the write is then ignored).
     template <class F> static bool unitField(Unit& u, int type, int off, F&& f) {
@@ -1595,9 +1619,27 @@ void ExtEventRunner::addDelivery(int ex, int ey, int side, int amount, int tag, 
     d.tag = static_cast<std::uint8_t>(tag);
     d.entryEdge = -1;  // (not original field)
     amount = std::clamp(amount, 0, 39);
-    for (int n = 0; n < amount; ++n) d.units[static_cast<std::size_t>(n)] = list[n];
+    // Co-op "Enemy strength" (not original; World::coopScaledWave): a hostile computer side's wave is bigger; what does
+    // not fit the 39 places goes into a second delivery with the same values.
+    std::vector<std::uint8_t> wave;
+    if (w.coopWaveLevel() != mp_rules::kEnemyNormal && amount > 0) {
+        wave = w.coopScaledWave(side & 7, list, amount);
+        list = wave.data();
+        amount = static_cast<int>(std::min<std::size_t>(39, wave.size()));
+    }
+    for (int n = 0; n < amount; ++n) d.units[static_cast<std::size_t>(n)] = static_cast<std::uint8_t>(w.yourHouseUnit(side, list[n]));
     d.units[static_cast<std::size_t>(amount)] = 0xff;
     if (type == 2) s.starportFrigateBusy = true;
+    if (wave.size() > 39) {
+        int k2 = 0;
+        while (k2 < 10 && s.deliveries[k2].active) ++k2;
+        if (k2 >= 10) return;
+        Delivery& d2 = s.deliveries[k2];
+        d2 = d;
+        const int rest = static_cast<int>(std::min<std::size_t>(39, wave.size() - 39));
+        for (int n = 0; n < rest; ++n) d2.units[static_cast<std::size_t>(n)] = static_cast<std::uint8_t>(w.yourHouseUnit(side, wave[39 + static_cast<std::size_t>(n)]));
+        d2.units[static_cast<std::size_t>(rest)] = 0xff;
+    }
 }
 
 void ExtEventRunner::setCash(int side, int op, int value) {
@@ -1616,10 +1658,19 @@ void ExtEventRunner::setCash(int side, int op, int value) {
 }
 
 void ExtEventRunner::unitSpawn(int ex, int ey, int side, int amount, int facing, int tag, const std::uint8_t* list) {
-    for (int n = 0; n < amount && n < 25; ++n) {
+    amount = std::min(amount, 25);
+    std::vector<std::uint8_t> wave;  // co-op "Enemy strength" (not original; World::coopScaledWave)
+    if (w.coopWaveLevel() != mp_rules::kEnemyNormal && amount > 0) {
+        wave = w.coopScaledWave(side & 7, list, amount);
+        list = wave.data();
+        amount = static_cast<int>(wave.size());
+    }
+    for (int n = 0; n < amount; ++n) {
         int px = ex & 0xff, py = ey & 0xff;
-        if (T().units[list[n]].specialBehavior != behaviour::kSandworm) w.nearestFreeTile(px, py, 12);
-        const int idx = w.addUnit(side, list[n], px, py, px, py, 0, 0);
+        const int type = w.yourHouseUnit(side, list[n]);  // "Your house" (not original): else list[n]
+        if (type < 0 || type >= formats::kMaxUnitTypes) continue;  // (addUnit refuses it too; never read past units[])
+        if (T().units[type].specialBehavior != behaviour::kSandworm) w.nearestFreeTile(px, py, 12);
+        const int idx = w.addUnit(side, type, px, py, px, py, 0, 0);
         Unit* u = w.unit(side, idx);
         if (!u) continue;
         u->facing = u->facingTurret = u->facingTurretTarget = (facing << 2) & 0xff;
@@ -1644,6 +1695,7 @@ void ExtEventRunner::addUnit(int ex, int ey, int side, int props, int type, int 
         setVar(targetVar, -1);
         return;
     }
+    type = w.yourHouseUnit(side, type);  // "Your house" (not original): the same type otherwise
     Cell& c = w.cell(ex, ey);
     const auto& t = T().units[type];
     if (t.specialBehavior != behaviour::kSandworm && (c.flags & kVehicle)) {
@@ -1686,6 +1738,7 @@ void ExtEventRunner::addBuilding(int ex, int ey, int side, int props, int type, 
         setVar(targetVar, -1);
         return;
     }
+    type = w.yourHouseBuilding(side, type);  // "Your house" (not original): the same type otherwise
     bool initial = false, captured = false, concrete = false;
     switch (method) {
     case 1: concrete = true; break;
@@ -2088,7 +2141,7 @@ void ExtEventRunner::executeAction(int ei, int type, std::array<int, 4>& cx, std
     }
     case ET_CHANGE_MAP_BLOCK: {
         const int width = cx[1], height = cy[1];
-        if (width * height > 12) break;  // DebugFatal
+        if (static_cast<std::int64_t>(width) * height > 12) break;  // DebugFatal (64-bit: no wrap to a small product)
         for (int yy = 0; yy < height; ++yy)
             for (int xx = 0; xx < width; ++xx) changeMapTile(cx[0] + xx, cy[0] + yy, rd16(data + 1 + 2 * (yy * width + xx)), en);
         w.updateSpiceInRegion(std::max(cx[0] - 1, 0), std::max(cy[0] - 1, 0), std::min(cx[0] + width + 1, w.width_),
@@ -2234,7 +2287,12 @@ void ExtEventRunner::executeAction(int ei, int type, std::array<int, 4>& cx, std
         if (Unit* u = w.unit(side, obj)) u->flags = flagOperation(u->flags, val1, en);
         break;
     case ET_SET_UNIT_PROPERTY:
-        if (Unit* u = w.unit(side, obj)) unitField(*u, amount, item, setter(en, val1));
+        if (Unit* u = w.unit(side, obj)) {
+            // A raw field write: undone when it puts a value the game indexes with out of range.
+            const Unit before = *u;
+            unitField(*u, amount, item, setter(en, val1));
+            if (!unitIndexesValid(*u) && unitIndexesValid(before)) *u = before;
+        }
         break;
     case ET_SELECT_UNIT:
         if (Unit* u = w.unit(side, obj)) {
@@ -2286,7 +2344,11 @@ void ExtEventRunner::executeAction(int ei, int type, std::array<int, 4>& cx, std
         if (Building* b = w.building(side, obj)) b->flags = flagOperation(b->flags, val1, en);
         break;
     case ET_SET_BUILDING_PROPERTY:
-        if (Building* b = w.building(side, obj)) buildingField(*b, amount, item, setter(en, val1));
+        if (Building* b = w.building(side, obj)) {
+            const Building before = *b;
+            buildingField(*b, amount, item, setter(en, val1));
+            if (!buildingIndexesValid(*b) && buildingIndexesValid(before)) *b = before;
+        }
         break;
     case ET_SELECT_BUILDING:
         if (Building* b = w.building(side, obj)) {
@@ -2492,8 +2554,11 @@ void ExtEventRunner::executeAction(int ei, int type, std::array<int, 4>& cx, std
     case ET_CALLABLE_BLOCK_START: case ET_HOOK_BLOCK_START: break;  // skipped in the global list
     case ET_EXECUTE_BLOCK:
         if (val1 >= 0 && val1 < static_cast<int>(x.events.size()) &&
-            x.events[static_cast<std::size_t>(val1)][ev::kType] == ET_CALLABLE_BLOCK_START)
+            x.events[static_cast<std::size_t>(val1)][ev::kType] == ET_CALLABLE_BLOCK_START && blockDepth < kMaxBlockDepth) {
+            ++blockDepth;
             executeRange(val1 + 1, x.next[static_cast<std::size_t>(val1)] - 1, BlockType::Block);
+            --blockDepth;
+        }
         break;
     case ET_EXIT_FROM_BLOCK: ++x.exitCount; break;
     case ET_BREAK_LOOP: ++x.breakCount; break;

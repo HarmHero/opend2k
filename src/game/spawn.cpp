@@ -4,9 +4,11 @@
 // UpdateSpiceInRegion 0x44ec50. RNG is consumed exactly where the original does
 // (spice blooms, concrete tiles).
 
+#include "game/coop.hpp"
 #include "game/geometry.hpp"
 #include "game/spice_tables.hpp"
 #include "game/world.hpp"
+#include "game/your_house.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -169,6 +171,9 @@ void World::spawnMapObjects(const formats::MapFile& map, const formats::TileAtr&
         // Computer players: random house each, AI on.
         for (int p = humans; p < humans + S.aiPlayers && p < kMaxSides; ++p) {
             sides_[p].house = static_cast<int>(static_cast<std::uint32_t>(rng_.next()) % 3);
+            // A house chosen in the lobby (not original): the draw above still happens, so nothing else moves.
+            const std::size_t ai = static_cast<std::size_t>(p - humans);
+            if (ai < S.aiHouses.size() && skirmishHouseValid(S.aiHouses[ai])) sides_[p].house = S.aiHouses[ai];
             ai_[p].raw[0] = static_cast<std::uint8_t>(p);
             ai_[p].raw[1] = 1;
         }
@@ -223,6 +228,8 @@ void World::spawnMapObjects(const formats::MapFile& map, const formats::TileAtr&
                     int ux = std::clamp(sx + e.dx, 0, width_ - 1), uy = std::clamp(sy + e.dy, 0, height_ - 1);
                     const int house = sides_[p].house;
                     if (house >= 0 && house <= 2) type = myVersionOfUnit(T, static_cast<std::uint8_t>(e.unitGroup[house]), house);
+                    // The Emperor (not original): TECHPOS's Harkonnen column, the Emperor's versions (as the co-op partner).
+                    else if (house == kSkirmishEmperor) type = myVersionOfUnit(T, static_cast<std::uint8_t>(e.unitGroup[coopTechposColumn(house)]), house);
                     nearestFreeTile(ux, uy, 6);
                     if (type >= 0) addUnit(p, type, ux, uy, ux, uy, 0, 0);
                 }
@@ -244,9 +251,14 @@ void World::spawnMapObjects(const formats::MapFile& map, const formats::TileAtr&
     // Pass 2 (campaign: !NetworkGame && GameType != 1), queued objects in queue order.
     for (const auto& q : queue) {
         const int side = static_cast<int>((q.data >> 16) & 0xFF);
-        const int group = static_cast<int>(q.data & 0xFFFF);
+        int group = static_cast<int>(q.data & 0xFFFF);
         if (side >= kMaxSides) continue;
         const int house = sides_[side].house;
+        // "Your house" (not original): a changed side's house-only objects become its new house's.
+        if ((houseSwapped_ >> side) & 1) {
+            if (!(q.data & 0x80000000u)) group = yourHouseUnitGroup(T, group, house);
+            else if (group < 200 || group > 202) group = yourHouseBuildingGroup(T, group, house);
+        }
         if (!(q.data & 0x80000000u)) {
             const int type = myVersionOfUnit(T, group, house);
             if (type >= 0) addUnit(side, type, q.x, q.y, q.x, q.y, 0, 0);
@@ -478,7 +490,7 @@ void World::addConcrete(int side, int type, int x, int y, std::uint32_t mask) {
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 4; ++c, bit <<= 1) {
             const int cx = x + c, cy = y + r;
-            if (cx >= width_ || cy >= height_ || !(mask & bit)) continue;
+            if (cx < 0 || cy < 0 || cx >= width_ || cy >= height_ || !(mask & bit)) continue;
             if (isHuman(side)) revealBuildingType(side, type, cx, cy);  // FUN_0044e330
             Cell& cl = cell(cx, cy);
             const std::uint32_t f = cl.flags;

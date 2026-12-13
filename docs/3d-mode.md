@@ -950,8 +950,8 @@ Owner: "we should not allow original sprites to go to 3D mode, because they don'
   **Exception - community campaigns' own art** (docs/community-campaigns.md
   §8): a frame a mission's mods folder changed, or a type whose template / art it changed, has no model or
   redesign; it is a billboard of the campaign's own sprite (log: `billboard of the campaign's own sprite`).
-  Each such type is logged once: `3D fallback: unit 22 FR NON STEALTH: no
-  model, billboard of the redesigned art-pack frame (frame ...)`. After loading the models the session logs
+  Each such type logs a `3D fallback` line with its name, reason and frame.
+  After loading the models the session logs
   `3D coverage: N unit / building types without a model, M of them without a redesigned frame`
   (`D2K_3D_COVERAGE=1`: one line per type).
 - **No 3D art pack installed** (`Settings::modelPackInstalled()` false, e.g. a public build without the redesign
@@ -961,9 +961,9 @@ Owner: "we should not allow original sprites to go to 3D mode, because they don'
   `--graphics 3d` choice runs as Enhanced with the log line `Graphics: 3D needs the OpenD2K 3D art pack ... using
   Enhanced`. The built-in `assets/models` pack (13 procedural models, no frames) does not count; it can still be
   picked with `modelPack=new` while a full 3D art pack supplies the billboards.
-- Coverage with `opend2k-redesign` (2026-11-13, D2K_VFX_DEMO allbuildings x 3 houses, walls, exits, units):
-  every unit and building type has a model except **FR NON STEALTH** (the Fremen's non-stealth variant: a billboard
-  of its redesigned frame); concrete never becomes an object. With PS1 models: the infantry (light infantry,
+- With `opend2k-redesign`, every standard unit and building type has a model. **FR NON STEALTH**
+  shares the Fremen model when its own type and group both lack a model (2026-12-12).
+  Concrete never becomes an object. With PS1 models: the infantry (light infantry,
   trooper, engineer, thumper, Sardaukar, Fremen x 2, saboteur, grenadier, MP Sardaukar), the Fremen barracks and the
   three walls are billboards (walls: flat decals) of the original sprites (since 2026-11-25; before: redesigned
   frames).
@@ -2577,6 +2577,37 @@ out, it folds and lifts off). Timeline over the progress p (`render/building_dro
 - The 3D picture with Rise is not bit-identical to before: the changed model vertex shader compiles a little
   differently (a few hundred shadow-edge pixels differ); Original / Enhanced screenshots are byte-identical.
 
+### Rise from rock (Building placement: Rise from rock, 2026-12-10)
+
+Graphics: 3D with building models, Settings "Building placement" Rise from rock (`buildingPlacement=rise`, the Original
+preset's choice). TAK02 (Discord): "pls make 'rise from rock' actually rise from rock like in D2k" - before, the 3D Rise
+was a cut plane rising through a standing model (cyan scan lines above it, a warm band below), which read as a hologram,
+not as a building coming out of the ground. Now the model itself rises, like the 1998 build-up frames.
+
+Driven by the original's build-up counter like Drop-in / Assemble (`render::buildupProgress`, smoothed between ticks):
+the duration is exact, the pose a pure function of the counter, selling plays it backwards (it sinks back into the rock).
+Timeline over the progress p (`render/building_rise.hpp`):
+
+| p | what |
+|---|------|
+| 0 .. 0.10 | the ground heaves: a dark patch of broken rock over the footprint, cracks running out of it, grit and puffs kicked up |
+| 0.10 .. 0.92 | the model rises from fully buried (its height + 1.5 px below its foundation) to standing, eased at both ends, with a small rumble (sub-pixel horizontal shake); dust rolls out round the base, small rocks fall off the walls coming up (each kicks a puff where it lands), earth heaps round the edge |
+| 0.92 | seated: a last soft ring of dust |
+| 0.86 .. 1 | the lamps (scene lights, emissive surfaces) fade in; the rock dust on the walls and the ground marks clear |
+
+- The clip: `ModelRenderer::buildingPlacement` lowers the body (so anchors and effects follow it); `model_fs` /
+  `model_pbr_fs` (MSL and HLSL) discard what is below the building's ground (`walkMode.z < 0` = Rise: y = the clip
+  height, -z = the rock dust band's height, w = its share). The walls just above the ground carry rock dust with a broken
+  top edge; the inside of the model seen through the cut is drawn as rock.
+- Shadows: the projected shadow and the sun shadow map undo the lowering and squash the model to the share out of the
+  ground (`Draw::riseSink`, `buildK`); the projected shadow fades in with it.
+- Effects: `render/effects_rise.cpp` (`Effects::setRise`, `RiseSource` = the model renderer); scene lights fade the
+  lamps in through `buildingDropIn` (the same curve as Drop-in).
+- Walls rise too; concrete slabs keep the cut plane; buildings without a model keep their billboard build-up.
+- Checking it: `D2K_BUILDUP=<p> ./build/d2k --map H5V1.MAP --graphics 3d --models3d new --effects modern --reveal
+  --zoom 3 --camera-tilt 50 --at 59 15 --building-placement rise --screenshot out.bmp` (the Ordos base); the particles
+  need a few frames (`--record DIR --frames 40`).
+
 ### Assemble build-up (Building placement: Assemble, 2026-11-16)
 
 Not original, render only, Graphics: 3D with building models (the art pack's and, with Reimagined, the
@@ -2661,6 +2692,20 @@ wheel, middle drag, Page Up / Down) is an offset on top, Home resets the offset,
 tilt stays within kMinTilt..kMaxTilt (0..66 degrees) and the Camera3D tilt easing smooths the changes. Everything (picking,
 minimap footprint, scroll clamp) uses the camera's shown pose, so they match. An explicit `--camera-tilt`, `previewCamera` and
 camera-move scripts (`tilt=`) are absolute (no curve), so demo screenshots and clips stay reproducible. Render only.
+
+**Zoom-out limit** (Settings::zoomLimit, Options -> Graphics, settings.ini `zoomLimit`, `--zoom-limit free|wider|original`;
+Nixon / Polf-h7t / TAK02; the 2D side and the areas: docs/enhanced-graphics.md "Zoom-out limit"; `render/zoom_limit.hpp`):
+in 3D the capped area is the camera's ground FOOTPRINT. The camera's right vector is level, so the footprint is a
+trapezoid: with tilt t from vertical, half field of view a (15 degrees) and distance d (= viewH / zoom / (2 tan a)), the
+near / far edges are 2 aspect tan(a) d cos(t) cos(a) / cos(t -/+ a) wide and lie d cos(t) (tan(t + a) - tan(t - a))
+apart (`groundFootprintFactor`, in units of (viewH / zoom)^2; straight down it is the 2D view's area; the yaw only turns
+it). `Session::zoomLimitMin()` finds the zoom whose footprint fits at the tilt the camera would show there (Tilt with
+zoom lowers the camera as it zooms in, so it steps up from the zoom-out end until it settles; the manual tilt and
+`constrainPose` included). Tilting towards the horizon therefore brings the camera closer. With a limit on the shown
+tilt is also capped (Nixon's "tighten the viewing angle"): Wider 55 degrees, Original 45 degrees from vertical
+(`zoomLimitMaxTilt`; Free keeps kMaxTilt, 66; the default tilt is 35, Tilt with zoom's zoomed-in end 62), applied to the
+manual tilt clamp and to the pose. The 3D Classic preset sets Wider (the original look in 3D), Enhanced / 3D Free.
+The minimap footprint is the camera's, so it matches. Render only.
 
 The session keeps its 2D camera (`cam_`: top-left + zoom) as the source of truth for the look-at
 point (the view centre) and zoom, so the minimap, `--at`, mission "change viewport" events, saves,
@@ -2763,6 +2808,12 @@ README.md. The GPU was the whole cost (CPU 1-2 ms a frame). What it was and what
   never while the window is unfocused / minimized and throttled on purpose), and after steady frames probes
   a step back up (waiting longer after each failed probe).
   One-frame runs keep the cap (reproducible). Render resolution (the whole window: Full / Half) is untouched.
+  Since GitHub #7 (JacksonAllan, Vulkan + fullscreen 50 % stepping down to a blurry quarter of the screen): Auto's floor
+  is half of the window's REAL pixels (`floorFor(outputShare)`, outputShare = `renderScaleFactor()`, the fullscreen
+  scale / Render: Half on Windows), so an already halved drawing keeps the 3D pass at 100 %; and a run of three steps
+  down without a 3 % gain in frame time (frames limited by the present / vsync, not by the pixels) is taken back and
+  held 20 s (doubling to 2 min). **3D upscale** (`upscale3d` smooth|sharp, `render3d/upscale_mode.hpp`): Sharp samples
+  the scene picture with nearest filtering when the view is a whole multiple of it on both axes (50 %, 25 %).
 - Quality High stays the 3D preset's default: MSAA 2x saves ~15 % at the same resolution, but Auto's lower
   share costs less in sharpness than the jaggies of 2x on the models.
 
@@ -2896,3 +2947,177 @@ places a repair pad, a refinery, a damaged tank and a harvester, then for 9 came
 click and Modern right click) sends synthetic SDL mouse events through `Session::handleEvent` over a grid of screen points on each
 building (its 3D model included) and checks the order is queued and the cursor is Enter; finally real docking is run. Exit code 0 =
 pass. A unit drawn in front of a cell takes the click (as in the original), so it is not counted as a failure.
+
+## Stereo (side by side / top-bottom)
+
+Requested by PKgamer425 (GitHub #31, discussion #26), rodion-dolin (discussion #26: plays on a Quest 3) and JinXter
+(Discord "VR mode (diorama view of Arrakis)"). This architecture is **rodion-dolin's** (OpenD2K/opend2k PR #75, the
+per-view depth reuse and the once-per-frame model sort from #76), ported onto dev on 2026-12-10 in place of dev's first
+stereo step (2026-12-06: a Graphics -> 3D option, one UI layer over two session-level eye renders). The port kept the
+first step's settings key and values, folded its World scale into Eye separation, and took in the review points of
+2026-12-08 / 12-10 (eye-relative mouse and touch, per-eye model visibility, mouse confinement).
+
+An optional stereo output: two pictures in one output frame, side by side or top-bottom, for a VR headset's theatre /
+desktop view or a video player with a stereo mode, a 3D TV or projector, or free viewing. Off by default, not part of
+a graphics preset, independent of the graphics mode; safe mode turns it off. Only the 3D view has depth: it is rendered
+from two eye cameras - geometric stereo, every eye a real render of the scene, not a depth-buffer reprojection. The UI,
+the menus, the movies, the Original / Enhanced 2D views and the 3D view's Classic view (Tab) are flat: the same
+picture in both eyes, at screen depth.
+
+### Settings
+
+Options -> Graphics, the **Display** group (every tab), and the pause menu's Graphics tab: **Stereo** Off (default) /
+Side by side (full) / Side by side (half) / Side by side (true aspect) / Top-bottom (full) / Top-bottom (half); while
+it is on **Eye separation**, **Convergence** (outside 3D noted "3D only", still editable) and **Swap eyes**. Eye
+separation and Convergence are also on the "Adjust on the battlefield" bar (3D, stereo on), applied live.
+
+| Control | Default | Range | settings.ini | Command line |
+|---|---:|---:|---|---|
+| Format | off | 6 formats | `stereo3d` off / sbs-full / sbs / sbs-aspect / tb-full / tb | `--stereo` (the same names) |
+| Eye separation | 50 % | 0..400 % | `stereoSeparation` | `--stereo-separation N` |
+| Convergence | 100 % | 50..200 % | `stereoConvergence` | `--stereo-convergence N` |
+| Swap eyes | off | on / off | `stereoSwap` | `--stereo-swap` (bare = on), `--stereo-swap on\|off` |
+
+`sbs` / `tb` are the half (squeezed) formats - the names of the first stereo step (0.0.6-test1: `sbs`, `sbs-aspect`,
+`tb`) keep their meaning; the preview builds' `sbs-half` / `tb-half` (and their `stereo=` key) are read too. The first
+step's **World scale** divided the same eye distance as Eye separation, so it was folded in: a settings.ini with
+`stereoWorldScale` loads as `stereoSeparation * 100 / stereoWorldScale` (clamped to 0..400; the key is not written
+again), and `--stereo-scale` is gone. `--stereo-swap` alone no longer swallows the next flag.
+
+### Formats
+
+The game lays out every screen in one **logical frame** (`platform/pointer.hpp` `logicalFrameOverride`) and the output
+of W x H pixels holds two pictures of it (`platform/stereo_layout.hpp`):
+
+| Format | Logical frame | Each eye in the output | For |
+|---|---|---|---|
+| Side by side (full), `sbs-full` | W/2 x H | a half of the width, at its own pixels | viewers that take a full-width side-by-side frame |
+| Side by side (half), `sbs` | W x H | the whole frame squeezed into a half of the width | 3D TVs / projectors and VR theatre screens in SBS mode: they stretch each half back |
+| Side by side (true aspect), `sbs-aspect` | W x H | the whole frame at W/2 x H/2, its true aspect, centred in a half, black above / below | free viewing on a monitor (Swap eyes: cross-eye) |
+| Top-bottom (full), `tb-full` | W x H/2 | a half of the height, at its own pixels; left eye on top | viewers that take a full-height top-bottom frame |
+| Top-bottom (half), `tb` | W x H | the whole frame squeezed into a half of the height; left eye on top | 3D TVs / projectors in TB mode |
+
+In the full formats the logical frame is half the output, so the UI is laid out for that smaller screen (a 1920 x
+1080 output: 960 x 1080 per eye side by side). **Swap eyes** puts the right eye's picture in the first place (left /
+top).
+
+### Eye cameras
+
+`render3d/camera3d.hpp` `Camera3D::stereoEye(side, separation, convergence)` makes each eye from the
+centre camera: parallel view axes (no toe-in, so no vertical parallax), the eye moved `-B/2` (left) / `+B/2` (right)
+along the camera's right vector, and an off-axis frustum.
+
+- **B = 0.06 x D x Eye separation**, D = the camera distance derived from the zoom (`viewH / zoom / 2 /
+  tan(fov / 2)`). Default 50 % = 3 % of D. B follows the zoom (the depth feels the same at every zoom) and does not
+  depend on the frame's aspect (the full, half and true-aspect formats give the same eyes in world units). Linear: 100 %
+  is twice the default depth. **0 % = a flat picture in the stereo format** (both eyes the centre camera, bit for bit).
+- **Convergence** puts the zero-parallax (screen-depth) plane at **C = Convergence x D** (100 % = the ground at the
+  view's centre; nearer things - the bottom of a tilted view, aircraft - come out, the far ground goes behind) by the
+  projections' shift alone: the eyes stay where they are and the parallax between any two points (their relative depth)
+  stays; every point's parallax moves by the same amount. Independent of Eye separation.
+- The matrices (`Camera3D::eyeCamera(offset, C)`, offset = +-B/2): the view matrix changes only its x translation
+  (`view(0,3) -= offset`: exact, no look-at rebuilt from rounded vectors); the projection gets
+  `proj(0,2) = -proj(0,0) x offset / C` (C not nearer than 5 % of D), so a point on the centre axis at depth C lands on
+  NDC x = 0 in both eyes. `ray()` adds the same shift, `ndcShiftX()` exposes it to the screen-space passes. Each eye's
+  parallax at infinity is `proj(0,0) x B / 2 / C` in NDC x (`farParallax`).
+
+### Frame: shared preparation, per-view rendering
+
+`Renderer3D::render` is split in two (`render3d/renderer3d.hpp`); mono is `prepareFrame` + one `drawView` with the
+centre camera.
+
+- **`prepareFrame`, once per drawn frame:** everything that steps with the frame time or is the frame's own state - the
+  terrain, the camera's easing (the centre camera), the collected objects and their sorted vertices, the particles,
+  wrecks, flyers, the shroud's fade, the models' clocks, the lights (picked and faded with the centre camera), the
+  storm's clock, lightning, gusts and its eased mask - the frame's uploads and the sun shadow map (the same shadows in
+  every view). The culls to the centre camera (rocks, clutter, models, billboards, decals, tracks, lights, the shadow
+  fit) keep both eyes' parallax margin: an eye sees a point at view depth d shifted by `p x viewW / 2 x |1 - C / d|`
+  view px (p = the parallax at infinity), at most `p x max(1, 2 x Convergence - 1)` in NDC x for everything at least
+  half the camera distance away, so neither eye loses anything at its edges. The result is kept in `FrameState` for the
+  views.
+- **`drawView(world, options, camera, slot)`, once per view:** the passes seen from that camera - its depth pre-passes
+  (ambient occlusion, the storm), the scene, the particles' half-size pass, the storm, the submit and the picture into
+  (0, 0, viewW, viewH) of the current render target with its tone map / bloom / grade / refraction / sun glare. `slot`
+  is the scene target (0 or 1): the SDL_Renderer reads it only when it submits, so the two eyes of a frame take one slot
+  each (a slot drawn again in the same frame first waits for the renderer: correct, but a stall). The first view
+  records into `prepareFrame`'s command buffer.
+- **The session's stereo frame** (`Session`, the 3D branch): `prepareFrame` once with the eyes' separation and
+  convergence; the eye cameras from `camera().stereoEye`; then per eye, into that eye's layer: `drawView` (slot =
+  the eye), the overlays under a `Renderer3D::ViewScope` with the eye's camera (health bars, group badges: they have
+  parallax) and the effects' screen post. The world-anchored markers (order markers, co-op partner markers and pings,
+  the placement footprint, the allies' footprints and pings, the 3D rally point, "Show last enemies") are drawn per eye
+  the same way.
+- **Models: one shared list, skipped per view.** `ModelRenderer::prepare` collects, poses and sorts the model draws once
+  per frame with the centre camera; its screen culls are widened horizontally by the eyes' parallax margin
+  (`ModelFrame::cullMarginX` = `cullMarginPx_`), so the list holds every model either eye may see, however large the
+  separation. Each eye's `ModelRenderer::draw` (`ModelFrame::viewCull`, camera = that eye) skips the draws whose origin
+  lies beyond its own view by more than the margin their collect cull used (`Draw::cullReach`). The sun shadow map
+  (shared by the views) draws the whole list. Mono: margin 0, nothing skipped. Picking, `screenToGround` and the minimap's
+  view footprint use the centre camera.
+- **Off-axis shift in the screen-space passes:** the passes that rebuild view rays from the screen take the view's
+  `ndcShiftX` - the ambient occlusion, the sandstorm (its rays and puffs; its temporal history is kept per slot, so each
+  eye reprojects its own previous picture) and the sun glare's lens axis. HLSL (SPIR-V, DXIL) and MSL alike; with no
+  shift (mono) they add exactly nothing.
+
+### Compositing
+
+`platform/stereo.{hpp,cpp}` `StereoOutput`. Each frame `App::beginStereo` sets the layout for the output's drawing size:
+the logical frame's size, and the **flat layer** at that size (half float when the frame goes through the EDR / display
+adjustment canvas, else 8-bit) as the frame's screen target. With Off, or if a layer cannot be made, the frame is mono.
+
+- Everything flat (menus, movies, the 2D views, the 3D Classic view) is drawn into the flat layer.
+- The 3D view (`Session`) draws the world per eye into the **eye layers** (`eye(0)`, `eye(1)`) and the rest of the frame
+  (sidebar, top bar, minimap, menus, tooltips, messages, touch buttons, the game-drawn cursor) once into the **UI
+  layer**, cleared transparent (8-bit when the layers are half float: SDL's GPU renderer samples only 8-bit RGBA with
+  its alpha, and the UI never goes above SDR white). If the eye layers cannot be made, the 3D view is drawn flat.
+- `App::composeStereo` -> `StereoOutput::compose`, once per frame, into the frame's real target (the canvas or the
+  window): cleared black (the bars of true aspect, an odd size), then at each eye's rect the eye layer with the UI layer
+  over it (premultiplied alpha: SDL's BLEND onto a transparent target leaves premultiplied colour, so the UI looks as
+  if drawn straight over the world), or the flat layer in both places. Then `App::resolveFrame` applies the display
+  adjustments / the EDR decode to the composed frame; an EDR screenshot composes before it reads the canvas.
+
+### Input
+
+**Eye-relative** (`platform/pointer.hpp` `eventToFrame`, `windowPointToFrame`): a position maps from the eye picture it
+lies in - the left / right half for the side-by-side formats (true aspect: the letterboxed picture in that half), the
+top / bottom half for top-bottom - onto the one logical frame both eyes show. The game draws its cursor into the flat /
+UI layer (`App::drawCursor`), so it appears exactly under the real pointer in either eye, and a click or a **tap** on
+a button lands on what that eye shows (touch: `TouchControls::handleEvent` maps the finger the same way). Motion deltas
+and wheel / scroll units scale by the eye's factor (`windowToFrame`: as mono for the full formats, twice along the
+squeezed axis for the half ones); warps (`framePointToWindow`) go into the eye the pointer is in. The safe area is the
+whole logical frame while stereo is on. Crossing the middle, the pointer jumps from one picture's edge to the other's
+(rodion-dolin compared a continuous whole-window mapping: no jump, but half the horizontal sensitivity in Full SBS).
+The system cursor is hidden. The gamepad's virtual cursor lives in frame pixels like everything else and picks with
+the centre camera. Cursor depth (the cursor sits at screen depth, so it can look doubled while the eyes fuse a unit
+behind the screen plane) is not addressed yet.
+
+**Confine mouse** (Options -> Controls, off by default, settings.ini `mouseConfine`; `App::updateMouseConfine`): a
+general feature - while the game has the focus `SDL_SetWindowMouseRect` holds the pointer in the window, with stereo in
+the eye picture it is in; edge scrolling then works at that picture's edges (`screenEdges`). Released when the window
+loses the focus; never on touch devices or in one-frame runs.
+
+### Use
+
+- *3D TV / projector:* Side by side (half) or Top-bottom (half), the display switched to its SBS / TB 3D mode.
+- *VR headset:* tested in practice with **SteamVR Theater** and **Desktop+** (the game's window shown in
+  side-by-side stereo). In general, a theatre / desktop view or a player with a side-by-side mode (Side by side (half)
+  for viewers that stretch each half, Side by side (full) for full-width ones). The Android build does not request Horizon OS stereo
+  surface composition, so on a Meta Quest the stereo picture needs such a viewer (rodion-dolin has native Horizon OS
+  stereo output working in his branch; a PR is announced).
+  - *Meta Quest 3 (Horizon OS):* a normal Android app shows its window mono. Horizon OS "stereo surface composition"
+    (developers.meta.com/horizon/documentation/android-apps/stereo-surface-composition) shows one surface as
+    side-by-side / top-bottom stereo, but the app must ask for it: the manifest declares `uses-metavr-sdk` and the app
+    calls `SurfaceViewExt.setStereoComposition` on its SurfaceView (SDL's `SDLSurface`), which needs Meta's SDK jar. Not
+    wired up yet (it cannot be built or tested here; the manifest is unchanged): the next step on the Legion, guarded to
+    Quest devices. Meta's guide is inconsistent about the expected buffer width for side by side (W x H per eye in a
+    2W buffer vs a W buffer) - check on the device. Until then: the Quest browser / a PC-VR stream with an SBS player.
+- *Monitor, free viewing:* Side by side (true aspect); with Swap eyes for cross-eye viewing.
+- *Depth:* Eye separation sets how strong the depth is (0 % = flat), Convergence where the screen plane lies; both live
+  on the "Adjust on the battlefield" bar (Eye separation up to 400 % for a strong miniature / diorama look).
+
+Checks: `game_test` (`testStereoCamera`, `testStereoDepthControls`, `testStereoLayouts`): a reference model of the eyes (the formulas above,
+projected by hand) against `Camera3D::stereoEye`, B independent of the aspect and proportional to the camera distance,
+separation linear and 0 = the centre camera, convergence leaves the eyes bit for bit and shifts every parallax
+uniformly; the layouts, the setting names (old and new) and the World scale migration. `D2K_STEREO_VIEWS="separation,convergence,prefix"`: every frame is
+prepared for a stereo pair and also drawn into offscreen targets saved as `<prefix>L.bmp`, `R.bmp` and `C.bmp` (left
+eye, right eye, centre camera; separation 0: all three equal, bit for bit).

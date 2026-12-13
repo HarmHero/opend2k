@@ -9,6 +9,8 @@ set and the pipeline; see tools/models/infantry_check/README.md).
                                      DIR/models/unit/LIGHT_INF.house.png  the uniform's shade map (with the bake)
                                      DIR/models.ini                       [LIGHT_INF] scale
                                (default artpacks/models-infantry; --model-pack / render_pack --models take DIR)
+        [--field-gear]          alternate field uniforms (use --out for a separate model pack)
+        [--head-base FILE]     fitted faces, headwear, gloves and poses (Human Base Meshes 1.4.1 .blend)
         [--no-bake]            plain colours instead of the baked atlas and shade map (fast iteration)
         [--bake-size 1024]
         [--turntable DIR]      review renders of the model in its rest pose (house colour previewed as Atreides blue)
@@ -738,12 +740,16 @@ def blender_main():
     log = V2.log
 
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    opt = dict(out=None, bake=True, bake_size=1024, turntable=None, samples=64, proxy=None)
+    opt = dict(out=None, field_gear=False, head_base=None, bake=True, bake_size=1024, turntable=None, samples=64, proxy=None)
     i = 0
     while i < len(argv):
         a = argv[i]
         if a == "--out":
             opt["out"] = argv[i + 1]; i += 1
+        elif a == "--field-gear":
+            opt["field_gear"] = True
+        elif a == "--head-base":
+            opt["head_base"] = argv[i + 1]; i += 1
         elif a == "--no-bake":
             opt["bake"] = False
         elif a == "--bake-size":
@@ -758,7 +764,25 @@ def blender_main():
             raise SystemExit("unknown option " + a)
         i += 1
     if opt["out"] is None and opt["turntable"] is None:
+        if opt["field_gear"]:
+            raise SystemExit("--field-gear needs a separate --out DIR or --turntable DIR")
         opt["out"] = os.path.join(os.path.dirname(os.path.dirname(HERE)), "artpacks", "models-infantry")
+
+    faces = None
+    if opt["head_base"]:
+        if not opt["field_gear"]:
+            raise SystemExit("--head-base needs --field-gear")
+        import infantry_faces as faces
+    model_parts = parts()
+    plain = PLAIN
+    if opt["field_gear"]:
+        import infantry_field as gear
+        model_parts = gear.outfit(KEY, D, B, model_parts, faces)
+        plain += gear.PLAIN
+        for name, (color, metal, rough, surface) in gear.MATERIALS.items():
+            COL[name] = color
+            SPEC[name] = metal, rough, surface
+            FILM[name] = color
 
     V3.COL.update(COL)
     V3.SPEC.update(SPEC)
@@ -776,9 +800,17 @@ def blender_main():
     t0 = time.time()
 
     # ---- parts -> meshes in the rest pose (the neutral stand), px -> tiles
-    rest = SKEL.rest()
+    rig = SKEL
+    if faces:
+        import infantry_actor
+        import infantry_gloves
+        rig = infantry_actor.FieldRig(SKEL, KEY)
+        gloves = gear.Uniform(KEY, D, B)
+        infantry_gloves.gloves(gloves, infantry_gloves.load_hand(bpy, opt["head_base"]))
+        model_parts.extend(gloves.parts)
+    rest = rig.rest()
     body_objs, fx_objs, flash_objs, skin_objs = [], [], [], []
-    for k, part in enumerate(parts()):
+    for k, part in enumerate(model_parts):
         v, f = K.part_mesh(part)
         m = rest[part["bone"]]
         v = (v @ m[:3, :3].T + m[:3, 3]) * PX
@@ -799,18 +831,36 @@ def blender_main():
             else:
                 me.materials.append(V3.mat("HOUSE"))
             o["d2k_shade"] = part.get("shade", HOUSE_SHADE[mat])
-        elif fx or mat in PLAIN:       # fx parts and the skin keep plain materials (the atlas holds the gear only)
+        elif fx or mat in plain:       # fx parts and the skin keep plain materials (the atlas holds the gear only)
             me.materials.append(fx_material(bpy, mat))
             o["d2k_shade"] = 1.0
         else:
             me.materials.append(V3.mat(mat))
             o["d2k_shade"] = 1.0
+        if "panels" in part:
+            fabrics, patches = part["panels"]
+            for fabric in fabrics:
+                me.materials.append(V3.mat(fabric))
+            me.polygons.foreach_set("material_index", patches)
         vg = o.vertex_groups.new(name=part["bone"])
         vg.add(list(range(len(me.vertices))), 1.0, "REPLACE")
-        V2.smooth_by_angle(o, 75 if mat in PLAIN else 40)
-        (flash_objs if part["bone"] == "flash" else fx_objs if fx else skin_objs if mat in PLAIN else body_objs).append(o)
+        V2.smooth_by_angle(o, part.get("smooth", 75 if mat in plain else 40))
+        (flash_objs if part["bone"] == "flash" else fx_objs if fx else skin_objs if mat in plain else body_objs).append(o)
     for o in body_objs + fx_objs + flash_objs + skin_objs:
         part_colours(o, bpy)
+    surfaces = {}
+    if faces:
+        frame = rest["head"] @ np.diag((D["head"], D["head"], D["head"], 1))
+    if faces and KEY != "SARDAUKAR":
+        # The closed helmet hides the whole face. Keep its controls for the
+        # shared skeleton, but spend the texture space on the visible armour.
+        head, eyes = faces.make_head(bpy, opt["head_base"], KEY, frame, PX)
+        if opt["bake"]:
+            surfaces = faces.skin_material(bpy, head, KEY)
+            body_objs.append(head)
+        else:
+            skin_objs.append(head)
+        skin_objs.append(eyes)
     body = V2.join(body_objs, "body")
     extra = ([V2.join(skin_objs, "skin")] if skin_objs else []) + ([V2.join(fx_objs, "fx")] if fx_objs else []) + \
         ([V2.join(flash_objs, "flash")] if flash_objs else [])
@@ -819,7 +869,7 @@ def blender_main():
     house_png = None
     if opt["bake"]:
         t1 = time.time()
-        V3.bake_and_merge([body], opt["bake_size"])
+        V3.bake_and_merge([body], opt["bake_size"], surfaces=surfaces)
         house_png = os.path.join(opt["out"], "models", "unit", KEY + ".house.png") if opt["out"] else \
             os.path.join(bpy.app.tempdir, "d2k_infantry_house.png")
         os.makedirs(os.path.dirname(house_png), exist_ok=True)
@@ -838,8 +888,8 @@ def blender_main():
         mm.translation = mm.translation * PX
         return mm
 
-    rest_m = {n: to_tiles(rest[n]) for n in SKEL.bones}
-    for n in SKEL.bones:
+    rest_m = {n: to_tiles(rest[n]) for n in rig.bones}
+    for n in rig.bones:
         eb = arm_data.edit_bones.new(n)
         eb.head = (0, 0, 0)
         eb.tail = (0, 2.0 * PX, 0)
@@ -848,8 +898,11 @@ def blender_main():
         r = r @ Matrix.Diagonal((1 / sc.x, 1 / sc.y, 1 / sc.z, 1.0))      # edit bones carry no scale
         eb.matrix = r
         rest_m[n] = r
-        if SKEL.parent[n]:
-            eb.parent = arm_data.edit_bones[SKEL.parent[n]]
+        if rig.parent[n]:
+            eb.parent = arm_data.edit_bones[rig.parent[n]]
+    if faces:
+        import infantry_facial_rig
+        infantry_facial_rig.controls(arm_data, faces.eye_frame(frame), PX)
     bpy.ops.object.mode_set(mode="OBJECT")
     for o in [body] + extra:
         o.parent = arm
@@ -869,10 +922,11 @@ def blender_main():
         arm.animation_data.action = act
         prev_q = {}
         for idx in sorted(anims[name]):
-            pose = SKEL.solve(anims[name][idx]["pose"])
-            pm = {n: to_tiles(pose[n]) for n in SKEL.bones}
-            for n in SKEL.bones:
-                par = SKEL.parent[n]
+            spec = anims[name][idx]
+            pose = rig.frame(spec, anims[name][0]) if faces else SKEL.solve(spec["pose"])
+            pm = {n: to_tiles(pose[n]) for n in rig.bones}
+            for n in rig.bones:
+                par = rig.parent[n]
                 rl = (rest_m[par].inverted() @ rest_m[n]) if par else rest_m[n]
                 pl = (pm[par].inverted() @ pm[n]) if par else pm[n]
                 pb = arm.pose.bones[n]

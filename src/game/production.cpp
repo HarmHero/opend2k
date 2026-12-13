@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 
 namespace d2k::game {
 
@@ -21,10 +24,7 @@ inline int px16(std::int32_t v) { return v / 65536; }
 inline int div32(int v) { return v / 32; }
 constexpr float kInvBuildDone = 1.0f / 23040.0f;  // 4.340278e-05 @0x4c93b8 (1/0x5a00 as float)
 
-bool isSpecialWeapon(int beh) {  // palace / special units: built automatically, launched by order
-    return beh == behaviour::kOrnithopter || beh == behaviour::kDeathHand || beh == behaviour::kSaboteur ||
-           beh == behaviour::kFremen;
-}
+bool isSpecialWeapon(int beh) { return isPalacePower(beh); }  // palace / special units: built automatically, launched by order
 std::uint8_t gid(const formats::TemplatesBin& T, int i) { return static_cast<std::uint8_t>(T.groupIds[i]); }
 
 // The Imperial palace: Emperor-only, a stock tech level of -1 (never buildable), needs a research centre and an Imperial yard.
@@ -33,6 +33,54 @@ bool isImperialPalaceTemplate(const formats::BuildingTemplate& t) {
            t.prereq2OwnerHouse == (1u << 3) && t.specialBehavior == 0;
 }
 }  // namespace
+
+// =======================================================================================
+// The Sardaukar drop (not original; owner 2026-12-10, docs/play-as.md "Sardaukar drop")
+
+// The skirmish / multiplayer Emperor's palace power, as a palace "unit" like the Fremen: a template appended to this
+// world's own copy of the templates (the Sardaukar's art and icon, its own unit group, needs the Imperial palace, costs
+// nothing, charges at kSardaukarDropBuildSpeed). Nothing changes when the data has no free unit / group slot, no
+// Sardaukar or no Imperial palace.
+void World::addSardaukarDropTemplate() {
+    const formats::Templates& base = *rules_.templates;
+    const auto& B = base.bin;
+    if (B.unitCount >= formats::kMaxUnitTypes || B.unitGroupCount >= formats::kMaxUnitTypes) return;
+    int sard = -1, palaceGroup = -1;
+    for (int i = 0; i < B.unitCount; ++i)
+        if (B.units[i].specialBehavior == behaviour::kSardaukar && (B.units[i].ownerHouse & (1u << kSkirmishEmperor)) && !B.units[i].multiplayerOnly)
+            sard = i;
+    for (int i = 0; i < B.buildingCount; ++i)
+        if (isImperialPalaceTemplate(B.buildings[i])) palaceGroup = B.buildings[i].buildingGroup;
+    if (sard < 0 || palaceGroup < 0) return;
+    auto t = std::make_shared<formats::Templates>(base);
+    auto& T = t->bin;
+    const int idx = T.unitCount, group = T.unitGroupCount;
+    formats::UnitTemplate& u = T.units[idx];
+    u = T.units[sard];
+    u.ownerHouse = static_cast<std::uint8_t>(1u << kSkirmishEmperor);
+    u.unitGroup = static_cast<std::uint8_t>(group);
+    u.cost = 0;
+    u.buildSpeed = kSardaukarDropBuildSpeed;
+    u.techLevel = 0;  // (the Imperial palace itself needs the palaces' tech level)
+    u.availableInStarport = 0;
+    u.prereq1UpgradesNeeded = 0;
+    u.prereq1BuildingGroup = palaceGroup;
+    u.prereq1OwnerHouse = static_cast<std::uint8_t>(1u << kSkirmishEmperor);
+    u.prereq2BuildingGroup = -1;
+    u.specialBehavior = static_cast<std::uint8_t>(behaviour::kSardaukarDrop);
+    u.multiplayerOnly = 0;
+    std::memset(T.unitNames[idx], 0, sizeof T.unitNames[idx]);
+    std::memset(T.unitGroupNames[group], 0, sizeof T.unitGroupNames[group]);
+    std::snprintf(T.unitNames[idx], sizeof T.unitNames[idx], "SARDAUKAR DROP");
+    std::snprintf(T.unitGroupNames[group], sizeof T.unitGroupNames[group], "SARDAUKAR_DROP");
+    T.unitCount = static_cast<std::uint8_t>(idx + 1);
+    T.unitGroupCount = static_cast<std::uint8_t>(group + 1);
+    for (auto& h : t->unitHouseVersion[group]) h = idx;
+    ownTemplates_ = t;
+    rules_.templates = ownTemplates_.get();
+    sardaukarDropType_ = idx;
+    sardaukarIconType_ = sard;
+}
 
 // =======================================================================================
 // Costs and speeds
@@ -186,8 +234,10 @@ void World::updateIcons(int side) {
     auto upgradesOf = [&](int g) { return g >= 0 && g < formats::kMaxBuildingTypes ? s.upgrades[g] : 0; };
     auto housesOf = [&](int g) { return g >= 0 && g < formats::kMaxBuildingTypes ? houses[g] : 0; };
     // Not original (docs/multiplayer.md section 11): an Emperor co-op partner (own base) may build the Imperial palace at the
-    // tech level the three houses' palaces need; its stock tech level -1 is read as 255, so nobody else ever can.
-    const bool imperialPartner = s.house == 3 && coopPartner() == side;
+    // tech level the three houses' palaces need; its stock tech level -1 is read as 255, so nobody else ever can. The same for
+    // an Emperor player in a skirmish / multiplayer game (docs/play-as.md "The Emperor in skirmish": only OpenD2K's lobby
+    // gives a skirmish side house 3; campaign missions keep the data's rule).
+    const bool imperialPartner = s.house == 3 && (coopPartner() == side || skirmish);
     const auto palaceTech = [&]() {  // the palaces of the three houses: the same prerequisites, a positive tech level (7)
         std::uint8_t best = 255;
         for (int i = 0; i < T.buildingCount; ++i) {
@@ -207,6 +257,9 @@ void World::updateIcons(int side) {
             bool ok = t.prereq1BuildingGroup != -1 && (t.prereq1OwnerHouse & housesOf(t.prereq1BuildingGroup)) != 0;
             const bool imperialPalace = imperialPartner && isImperialPalaceTemplate(t);
             if (tech < (imperialPalace ? palaceTech() : static_cast<std::uint8_t>(t.techLevelBuild))) ok = false;
+            // Not original (owner 2026-12-10, docs/play-as.md "The Emperor in skirmish"): a skirmish / multiplayer Emperor
+            // never builds the Harkonnen palace (no Death Hand; its palace is the Imperial one). Campaign missions keep the data.
+            if (s.house == kSkirmishEmperor && skirmish && t.buildingGroup == gid(T, group_ids::kHarkonnenPalace)) ok = false;
             if (upgradesOf(t.prereq1BuildingGroup) < t.prereq1UpgradesNeeded) ok = false;
             if (t.prereq2BuildingGroup != -1) {
                 if ((t.prereq2OwnerHouse & housesOf(t.prereq2BuildingGroup)) == 0) ok = false;
@@ -229,6 +282,7 @@ void World::updateIcons(int side) {
         }
         if (t.prereq2BuildingGroup != -1 && housesOf(t.prereq2BuildingGroup) == 0) ok = false;
         if (tech < static_cast<std::uint8_t>(t.techLevel)) ok = false;
+        if (t.specialBehavior == behaviour::kSardaukarDrop && (s.house != kSkirmishEmperor || !skirmish)) ok = false;  // (a captured palace: not)
         if (t.multiplayerOnly) {
             // UpdateIcons 0x46c0b0: the flag only disables the unit in the campaign (!NetworkGame && GameType != 1);
             // the Thumper (special behaviour 14) additionally needs sandworms on (gNetWorms).
@@ -308,7 +362,8 @@ Building* World::findUnitExitBuilding(int type, int side, int& sx, int& sy, int&
     else if (g == gid(T, group_ids::kAtreidesPalace)) idx = P(8) != kNoIndex ? P(8) : P(9) != kNoIndex ? P(9) : P(10);
     else if (g == gid(T, group_ids::kHarkonnenPalace)) idx = P(9) != kNoIndex ? P(9) : P(8) != kNoIndex ? P(8) : P(10);
     else if (g == gid(T, group_ids::kOrdosPalace)) idx = P(10) != kNoIndex ? P(10) : P(9) != kNoIndex ? P(9) : P(8);
-    else return nullptr;  // DebugFatal "Unit expects to arrive from unknown building"
+    else if (type != sardaukarDropType_ || type < 0) return nullptr;  // DebugFatal "Unit expects to arrive from unknown building"
+    // (not original: the Sardaukar drop charges at any Imperial palace of the side, found below)
     auto exits = [&](Building& b) {
         const auto& bt = buildingTemplate(b);
         const int x = div32(px16(b.posX)), y = div32(px16(b.posY) - bt.artHeight);
@@ -335,6 +390,7 @@ Building* World::findUnitExitBuilding(int type, int side, int& sx, int& sy, int&
 
 // ModelBuildUnitPick 0x455510 (order 0x27).
 void World::unitPick(int side, int type) {
+    if (type < 0 || type >= formats::kMaxUnitTypes) return;  // (an order from a mission script or a peer)
     const auto& T = rules_.templates->bin;
     Side& s = sides_[side];
     const int beh = T.units[type].specialBehavior;
@@ -548,6 +604,7 @@ void World::updateAutoQueue(int side) {
 
 // ModelBuildBuildingPick 0x455fc0 (order 0x24). Quirk: with an item on hold, any pick resumes it.
 void World::buildingPick(int side, int type) {
+    if (type < 0 || type >= formats::kMaxBuildingTypes) return;  // (an order from a mission script or a peer)
     Side& s = sides_[side];
     ProductionSlot& q = s.buildingQueue;
     if (q.type < 0) {
@@ -633,6 +690,7 @@ bool World::footprintFree(int type, int x, int y) const {
 
 // ProcessOrder case 0x26 (place the finished building).
 void World::placeBuilding(int side, int type, int x, int y) {
+    if (type < 0 || type >= formats::kMaxBuildingTypes) return;  // (-1: nothing picked)
     const auto& t = rules_.templates->bin.buildings[type];
     Side& s = sides_[side];
     s.buildingQueue.placing = false;
@@ -644,7 +702,32 @@ void World::placeBuilding(int side, int type, int x, int y) {
         s.buildingQueue.type = -1;
         addBuilding(side, type, x, y, false, false, false);
         playNamedFor(side, "S_BUILDUP", 0, x, y);
+    } else if (t.specialBehavior == building_behaviour::kWall) {
+        // "Wall repair" (not original): a finished wall placed on an own damaged wall replaces it - the segment
+        // standing there gets full health (the wall linking stays as it is) and the built wall is used up.
+        const int wi = damagedWallAt(side, x, y);
+        if (wi == kNoIndex) return;
+        Building& wb = s.buildings[static_cast<std::size_t>(wi)];
+        s.buildingQueue.type = -1;
+        wb.health = static_cast<std::int32_t>(buildingTemplate(wb).hitPoints);
+        wb.flags &= ~building_flags::kRepairing;
+        playNamedFor(side, "S_BUILDUP", 0, x, y);
     }
+}
+
+bool World::repairable(const Building& b) const {
+    const auto& t = buildingTemplate(b);
+    return (t.flags & building_flags::kSelectable) || (wallRepair_ && t.specialBehavior == building_behaviour::kWall);
+}
+
+int World::damagedWallAt(int side, int tileX, int tileY) const {
+    if (!wallRepair_) return kNoIndex;
+    int bs = -1, bi = -1;
+    const Building* b = buildingAt(tileX, tileY, bs, bi);
+    if (!b || bs != (side & 7) || b->state == 17 || (b->flags & (building_flags::kSelling | building_flags::kSold))) return kNoIndex;
+    const auto& t = buildingTemplate(*b);
+    if (t.specialBehavior != building_behaviour::kWall || b->health >= static_cast<std::int32_t>(t.hitPoints)) return kNoIndex;
+    return bi;
 }
 
 // SetBuildingAsPrimary 0x44b1f0 (order 0x20).
@@ -764,12 +847,14 @@ void World::updateProduction() {
                 q.progress = kBuildDone;
                 if (beh == behaviour::kDeathHand) {
                     mentat(side, "DEATHREADY", true);
+                } else if (beh == behaviour::kSardaukarDrop) {
+                    mentat(side, "UNITREADY", true);  // (not original: no line of its own; "Unit ready")
                 } else if (!isSpecialWeapon(beh)) {
                     // (special weapons only queue a text message: AirStrikeReady / SaboteurReady / FremenReady)
                     if (Building* exit = findUnitExitBuilding(q.type, side, sx, sy, tx, ty, true)) {
                         rallyUnitLeft(side, addUnit(side, q.type, sx, sy, tx, ty, 0, 0), *exit);  // (rally: not original)
+                        unitReadyMentat(side, q.type);
                         q.type = -1;
-                        mentat(side, "UNITREADY", true);
                     }
                     fac->flags &= ~building_flags::kAnimPermanent;
                 }
@@ -777,8 +862,8 @@ void World::updateProduction() {
                 fac->flags &= ~building_flags::kAnimPermanent;
             } else if (Building* exit = isSpecialWeapon(beh) ? nullptr : findUnitExitBuilding(q.type, side, sx, sy, tx, ty, true)) {
                 rallyUnitLeft(side, addUnit(side, q.type, sx, sy, tx, ty, 0, 0), *exit);  // the exit was blocked before
+                unitReadyMentat(side, q.type);
                 q.type = -1;
-                mentat(side, "UNITREADY", true);
             }
         }
         ProductionSlot& uq = s.upgradeQueue;
@@ -948,8 +1033,9 @@ std::vector<BuildOption> World::buildableBuildings(int side) const {
 std::vector<BuildOption> World::buildableUnits(int side) const {
     std::vector<BuildOption> r;
     const auto& T = *rules_.templates;
-    for (int t : sides_[side & 7].unitIcons)
-        r.push_back({t, T.bin.units[t].unitGroup, static_cast<int>(unitCost(t, side)), T.firstUnitIconFrame + t, 0});
+    for (int t : sides_[side & 7].unitIcons)  // (the Sardaukar drop shows the Sardaukar's icon)
+        r.push_back({t, T.bin.units[t].unitGroup, static_cast<int>(unitCost(t, side)),
+                     T.firstUnitIconFrame + (t == sardaukarDropType_ && sardaukarIconType_ >= 0 ? sardaukarIconType_ : t), 0});
     return r;
 }
 
@@ -1061,6 +1147,8 @@ bool World::canPlaceBuilding(int side, int type, int x, int y, std::array<bool, 
             if (cx < width_ && cy < height_) {
                 const std::uint32_t f = cell(cx, cy).flags;
                 ok = (f & (kOccupied | kCrate)) == 0 && (f & kBuildOn) && near && (cy >= 1 || buildTopRow_) && (!concrete || !(f & kConcrete));
+                // "Wall repair" (not original): a wall may go onto an own damaged wall (placeBuilding restores it).
+                if (!ok && wallRepair_ && t.specialBehavior == building_behaviour::kWall && near && damagedWallAt(side, cx, cy) != kNoIndex) ok = true;
             }
             if (tileOk) (*tileOk)[static_cast<std::size_t>(r * 4 + c)] = ok;
             all = all && ok;
@@ -1149,6 +1237,18 @@ AutoQueueState World::autoQueueFor(int side, int unitType) const {
     return st;
 }
 
+bool World::unitOrderComplete(int side, int unitType) const {
+    if (unitType < 0 || unitType >= formats::kMaxUnitTypes) return true;
+    const Side& s = sides_[side & 7];
+    const auto& T = rules_.templates->bin;
+    const int g = T.units[unitType].prereq1BuildingGroup;
+    for (const auto& q : s.unitQueue)
+        if (q.type >= 0 && q.type < formats::kMaxUnitTypes && T.units[q.type].prereq1BuildingGroup == g) return false;
+    for (const auto& e : s.autoQueue)
+        if (e.type >= 0 && e.type < formats::kMaxUnitTypes && T.units[e.type].prereq1BuildingGroup == g) return false;
+    return true;
+}
+
 bool World::orderUpgrade(int side, int group) {
     if (!canSideUpgradeGroup(side, group)) return false;
     orders_.push_back({Order::UpgradePick, side, kNoIndex, group, 0});
@@ -1197,7 +1297,7 @@ bool World::orderRepairBuilding(int side, int buildingIndex) {
     const Building* b = building(side, buildingIndex);
     if (!b) return false;
     const auto& t = buildingTemplate(*b);
-    if (!(t.flags & building_flags::kSelectable)) return false;
+    if (!repairable(*b)) return false;  // (the template's repairable flag; "Wall repair": own walls too)
     // The click handler only starts repairs below full health; stopping is always allowed.
     if (!(b->flags & building_flags::kRepairing) && b->health >= static_cast<std::int32_t>(t.hitPoints)) return false;
     orders_.push_back({Order::RepairBuilding, side, buildingIndex, 0, 0});

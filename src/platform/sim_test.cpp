@@ -6,6 +6,16 @@
 #include <string>
 
 #include "game/save_check.hpp"
+#include "net/file_transfer.hpp"
+#include "net/lobby_memory.hpp"
+#include "net/loopback.hpp"
+#include "net/save_transfer.hpp"
+#include "platform/mp_files.hpp"
+#include "platform/mp_start.hpp"
+#include "formats/io.hpp"
+
+#include <filesystem>
+#include "platform/settings.hpp"
 #include "render/motion.hpp"
 
 #include <SDL3/SDL.h>
@@ -16,6 +26,7 @@
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <vector>
 
 namespace d2k::platform {
@@ -290,7 +301,17 @@ bool runProductionTest(const GameData& g) {
 bool runSaveTest(const GameData& g) {
     using namespace d2k::game;
     const int side = g.playerSide;
-    auto make = [&]() { return std::make_unique<World>(g.map, g.mission, g.tileAtr, g.tileData, rulesOf(g), side); };
+    // (--your-house: the round trip of a game whose houses were changed; -1 = the plain constructor's world)
+    const int yourHouse = g.start.skirmish ? -1 : g.start.yourHouse;
+    auto make = [&]() { return std::make_unique<World>(g.map, g.mission, g.tileAtr, g.tileData, rulesOf(g), side, -1, 1, yourHouse); };
+    if (yourHouse >= 0) {
+        const auto w = make();
+        std::string houses;
+        for (int s = 0; s < kMaxSides; ++s)
+            houses += std::string(s ? ", " : "") + std::to_string(s) + "=" + houseName(w->sides()[std::size_t(s)].house);
+        SDL_Log("simtest: your house %s: changed sides mask %02x, houses %s", houseName(yourHouse), unsigned(w->houseSwapped()),
+                houses.c_str());
+    }
     const RoundTripReport r =
         saveRoundTrip(make, 2000, 2000, [side](World& w, std::uint32_t step) { scriptedOrders(w, side, step); });
     SDL_Log("simtest: save/load round trip (side %d, 2000 + 2000 ticks): %s%s - world %zu bytes, file %zu bytes, "
@@ -629,7 +650,7 @@ int runBalanceProbe(const GameData& g, const ProbeOptions& o) {
     // a hostile ground unit within kRushSight tiles fights it (also when it was walking to a
     // building); otherwise, when idle, it goes for the nearest hostile building that is not a wall
     // (the nearest hostile unit anywhere once no building is left).
-    constexpr long kRushSight = 6;
+    constexpr std::int64_t kRushSight = 6;
     auto rush = [&] {
         const Side& P = world.sides()[me];
         for (int i = P.firstUnit; i != -1; i = P.nextObject(i)) {
@@ -638,14 +659,14 @@ int runBalanceProbe(const GameData& g, const ProbeOptions& o) {
             const bool idle = u.state == UnitState::Idle || u.state == UnitState::Guarding;
             if (!idle && u.state != UnitState::AttackingBuilding && u.state != UnitState::Moving) continue;
             int us = -1, ui = -1, bs = -1, bi = -1;
-            long bestUnit = 1L << 40, bestBuilding = 1L << 40;
+            std::int64_t bestUnit = std::int64_t(1) << 40, bestBuilding = std::int64_t(1) << 40;
             for (int s = 0; s < kMaxSides; ++s) {
                 if (relation(s) != 1) continue;
                 const Side& S = world.sides()[s];
                 for (int b = S.firstBuilding; b != -1; b = S.nextObject(b)) {
                     const Building& bd = S.buildings[b];
                     if (bd.state == 17 || T.buildings[bd.type].specialBehavior == building_behaviour::kWall) continue;
-                    const long dx = bd.tileX - u.blockFromX, dy = bd.tileY - u.blockFromY;
+                    const std::int64_t dx = bd.tileX - u.blockFromX, dy = bd.tileY - u.blockFromY;
                     if (dx * dx + dy * dy < bestBuilding) { bestBuilding = dx * dx + dy * dy; bs = s; bi = b; }
                 }
                 for (int e = S.firstUnit; e != -1; e = S.nextObject(e)) {
@@ -653,7 +674,7 @@ int runBalanceProbe(const GameData& g, const ProbeOptions& o) {
                     if (eu.state == UnitState::Dead || (eu.flags & unit_flags::kExcluded) ||
                         T.units[eu.type].specialBehavior == behaviour::kSandworm)
                         continue;
-                    const long dx = eu.blockFromX - u.blockFromX, dy = eu.blockFromY - u.blockFromY;
+                    const std::int64_t dx = eu.blockFromX - u.blockFromX, dy = eu.blockFromY - u.blockFromY;
                     if (dx * dx + dy * dy < bestUnit) { bestUnit = dx * dx + dy * dy; us = s; ui = e; }
                 }
             }
@@ -710,10 +731,10 @@ int runBalanceProbe(const GameData& g, const ProbeOptions& o) {
         bool wantsBuilding = false;
         if (q.active && q.ready) {
             int bx = -1, by = -1;
-            long best = 1L << 40;
+            std::int64_t best = std::int64_t(1) << 40;
             for (int y = std::max(0, ay - 14); y < std::min(world.height(), ay + 15); ++y)
                 for (int x = std::max(0, ax - 14); x < std::min(world.width(), ax + 15); ++x) {
-                    const long d = long(x - ax) * (x - ax) + long(y - ay) * (y - ay);
+                    const std::int64_t d = std::int64_t(x - ax) * (x - ax) + std::int64_t(y - ay) * (y - ay);
                     if (d < best && world.canPlaceBuilding(me, q.type, x, y)) { best = d; bx = x; by = y; }
                 }
             if (bx >= 0 && world.orderPlaceBuilding(me, q.type, bx, by)) ++builtBuildings;
@@ -777,11 +798,11 @@ int runBalanceProbe(const GameData& g, const ProbeOptions& o) {
             if (!armed(u) || (u.flags & unit_flags::kExcluded)) continue;
             if (u.state != UnitState::Idle && u.state != UnitState::Guarding) continue;
             int best = -1;
-            long bestD = 1L << 40;
+            std::int64_t bestD = std::int64_t(1) << 40;
             for (int e = S.firstUnit; e != -1; e = S.nextObject(e)) {
                 const Unit& eu = S.units[e];
                 if (eu.state == UnitState::Dead || (eu.flags & unit_flags::kExcluded)) continue;
-                const long dx = eu.blockFromX - u.blockFromX, dy = eu.blockFromY - u.blockFromY;
+                const std::int64_t dx = eu.blockFromX - u.blockFromX, dy = eu.blockFromY - u.blockFromY;
                 if (dx * dx + dy * dy < bestD) { bestD = dx * dx + dy * dy; best = e; }
             }
             if (best >= 0) world.orderAttackUnit(me, i, strike, best);
@@ -1130,7 +1151,7 @@ void vfxDemoTick(game::World& world, int cx, int cy) {
             static int found = -2, fx = 0, fy = 0;
             if (found == -2) {
                 found = -1;
-                long best = -1;
+                std::int64_t best = -1;
                 for (int y = 6; y + 4 < world.height(); ++y)
                     for (int x = 7; x + 5 < world.width(); ++x) {
                         bool ok = true;
@@ -1140,7 +1161,7 @@ void vfxDemoTick(game::World& world, int cx, int cy) {
                                 ok = (f & d2k::game::cell_flags::kBuildOn) && !(f & (d2k::game::cell_flags::kOccupied | d2k::game::cell_flags::kBuilding));
                             }
                         if (!ok) continue;
-                        const long dx = x - world.width() / 2, dy = y - world.height() / 2, d = dx * dx + dy * dy;
+                        const std::int64_t dx = x - world.width() / 2, dy = y - world.height() / 2, d = dx * dx + dy * dy;
                         if (best < 0 || d < best) best = d, fx = x, fy = y, found = 1;
                     }
                 SDL_Log("base demo: auto site %s %d,%d (barracks at %d,%d)", found == 1 ? "found at" : "NOT found, using", fx, fy,
@@ -1982,9 +2003,16 @@ void vfxDemoTick(game::World& world, int cx, int cy) {
     // the BUILEXP.BIN smoke / flame events go on) - the building fire look check (render/effects_fire.cpp).
     if (demo == "fire") {
         const int me = world.mySide();
-        const int ax = cx / 32 - 7, ay = cy / 32 - 4;
+        // D2K_VFX_DEMO_DX / _DY=N: the rows N tiles east / south (close-ups: -12 puts the barracks under the camera).
+        const char* dxe = std::getenv("D2K_VFX_DEMO_DX");
+        const char* dye = std::getenv("D2K_VFX_DEMO_DY");
+        const int ax = cx / 32 - 7 + (dxe ? std::atoi(dxe) : 0), ay = cy / 32 - 4 + (dye ? std::atoi(dye) : 0);
         static std::vector<std::pair<int, int>> blds;  // (index, health percent)
         if (t == 1) {
+            // D2K_VFX_DEMO_HOUSE=IMPERIAL (or EMPEROR): the player's side becomes the Emperor house (3), so its barracks
+            // burn as the gate lion (EMPEROR_BARRACKS, docs/3d-models.md "Emperor barracks": its fx_fire points).
+            if (const char* h = std::getenv("D2K_VFX_DEMO_HOUSE"); h && (std::string(h) == "IMPERIAL" || std::string(h) == "EMPEROR"))
+                world.sides()[me].house = 3;
             struct B { const char* name; int dx; };
             static const B kRow[] = {{"HARKONNEN REFINERY", 0}, {"ATREIDES HEAVY FACTORY", 4}, {"ORDOS LIGHT FACTORY", 8},
                                      {"HARKONNEN BARRACKS", 12}};
@@ -2762,6 +2790,7 @@ int runMpSelfTest(const GameData& g) {
     run("different local settings", base, {0, 1}, [](World& w, int side, int player, std::uint32_t step) {
         if (player == 1) {
             w.setModernMovement(!(w.mpRules() & mp_rules::kModernMovement));
+            w.setInfantryTurns(!(w.mpRules() & mp_rules::kInfantryTurns));
             w.rallyPointsEnabled = !(w.mpRules() & mp_rules::kRallyPoints);
             w.setOrderUnitLimit(w.mpRules() & mp_rules::kUnlimitedOrders ? kOrderUnitsOriginal : 0);
             w.orderCheatAddCredits(side, 100000);  // cheats: dropped by every peer
@@ -2769,6 +2798,153 @@ int runMpSelfTest(const GameData& g) {
         mpScriptedOrders(w, side, step);
     }, 0, false);
     run("deliberate desync is caught", base, {0, 1}, own, 1234, true);
+    // A graphics preset never opts a player into the rule. Original suppresses the
+    // preference for new games, and returning to Enhanced or 3D restores it.
+    {
+        std::istringstream legacy("graphics=enhanced\nunitMovement=modern\n");
+        Settings settings = Settings::read(legacy);
+        bool pass = !settings.infantryTurns && !(lobbyRulesOf(settings) & mp_rules::kInfantryTurns);
+        for (auto preset : {Settings::GraphicsPreset::Enhanced, Settings::GraphicsPreset::ThreeD,
+                            Settings::GraphicsPreset::ThreeDClassic}) {
+            settings.applyPreset(preset);
+            pass &= !settings.newGameInfantryTurns();
+            settings.infantryTurns = true;
+            std::stringstream file;
+            settings.write(file);
+            auto copy = Settings::read(file);
+            pass &= copy.newGameInfantryTurns() && (lobbyRulesOf(copy) & mp_rules::kInfantryTurns);
+            copy.applyPreset(Settings::GraphicsPreset::Original);
+            pass &= !copy.newGameInfantryTurns() && !(lobbyRulesOf(copy) & mp_rules::kInfantryTurns);
+            copy.applyPreset(preset);
+            pass &= copy.newGameInfantryTurns();
+            settings.infantryTurns = false;
+        }
+        SDL_Log("mp-selftest: infantry turns through settings.ini and lobby defaults: %s", pass ? "ok" : "FAILED");
+        if (!pass) ++failures;
+    }
+    // The host's remembered lobby through settings.ini (docs/multiplayer.md section 15): written by Settings::write, read
+    // back by Settings::read, applied over the defaults; a line of a newer build and a damaged text change nothing else.
+    {
+        net::LobbySettings set;
+        set.map = "4PLAY2.MAP";
+        set.credits = 7000;
+        set.techLevel = 6;
+        set.worms = 3;
+        set.rules = mp_rules::kModernAi | mp_rules::kAttackMove | mp_rules::kFreeHarvester | mp_rules::kInfantryTurns;
+        set.dayNight = kDayNightDawn;
+        std::vector<net::LobbyPlayer> rows(2);
+        rows[0].team = 1;
+        rows[1].human = false, rows[1].house = 2, rows[1].color = 6, rows[1].team = 2, rows[1].difficulty = 2;
+        Settings out;
+        out.mpMode = 0;
+        out.mpLobbyVersus = net::encodeLobbyMemory(set, rows);
+        out.mpLobbyMission = "v=1;mission=A4V1.MAP;coop=1;rules=" + std::to_string((1u << 30) | mp_rules::kRallyPoints);
+        std::stringstream file;
+        out.write(file);
+        file << "mpLobbyFuture=whatever\n";
+        const Settings in = Settings::read(file);
+        net::LobbySettings got, mis;
+        const net::LobbyMemory m = net::applyLobbyMemory(in.mpLobby(0), got);
+        const net::LobbyMemory mm = net::applyLobbyMemory(in.mpLobby(2), mis);
+        const bool pass = in.mpLobbyVersus == out.mpLobbyVersus && in.mpLobbyCoop.empty() && m.map == "4PLAY2.MAP" && got.credits == 7000 &&
+                          got.techLevel == 6 && got.worms == 3 && got.rules == set.rules && got.dayNight == kDayNightDawn && m.team == 1 &&
+                          m.computers.size() == 1 && m.computers[0] == (net::LobbyMemoryAi{2, 6, 2, 2}) && mm.mission == "A4V1.MAP" &&
+                          mis.coopMode == CoopMode::Ally && mis.rules == mp_rules::kRallyPoints;
+        SDL_Log("mp-selftest: remembered lobby through settings.ini: %s (%zu bytes)", pass ? "ok" : "FAILED", out.mpLobbyVersus.size());
+        if (!pass) ++failures;
+    }
+    // The host's multiplayer save sent to a joiner over a lossy loopback (crc4430, GitHub #67): a real World after 600
+    // ticks of this map, saved as the game does, sent with the lobby's file transfer, checked and stored by the joiner
+    // in its own saves/mp, loaded there over a new World: the same sync hash. A host that sends another save under the
+    // lobby's hash is refused and nothing is written.
+    {
+        namespace fs = std::filesystem;
+        const SkirmishSetup setup = skirmishSetupOf(base, techPos);
+        Rules rules = rulesOf(g);
+        auto w = std::make_unique<World>(g.map, g.mission, g.tileAtr, g.tileData, rules, setup);
+        for (std::uint32_t t = 0; t < 600; ++t) {
+            if (t % 50 == 0) mpScriptedOrders(*w, 0, t / 50);
+            w->tick();
+        }
+        MpStart resume = base;
+        resume.startTick = w->gameTicks();
+        SaveMeta meta;
+        meta.name = "mp-selftest";
+        const auto bytes = encodeMpSave(resume, writeSaveFile(meta, *w));
+        const std::uint64_t h = decodeMpSave(bytes).contentHash;
+        resume.startTick += 1;
+        const auto other = encodeMpSave(resume, writeSaveFile(meta, *w));
+        const fs::path root = fs::temp_directory_path() / ("d2k_mp_selftest_save_" + std::to_string(h & 0xffff));
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        auto transfer = [&](const std::vector<std::uint8_t>& sent, const fs::path& dir, std::string& stored, std::string& error) {
+            net::LoopbackNetwork netw(5);
+            net::LinkConditions lossy;
+            lossy.loss = 0.15;
+            lossy.duplicate = 0.05;
+            lossy.minLatencyMs = 10;
+            lossy.maxLatencyMs = 60;
+            netw.setConditions(lossy);
+            net::LoopbackTransport th(netw), tc(netw);
+            const formats::TransferManifest offer = net::mpSaveOfferOf(h, mpSaveFileName(resume), sent);
+            std::uint64_t now = 1;
+            net::FileSender tx(th, tc.node(), 77, offer, [&](const formats::TransferEntry&, std::vector<std::uint8_t>& out) {
+                out = sent;
+                return true;
+            }, now);
+            std::vector<std::uint8_t> got;
+            std::string name;
+            net::FileReceiver::Hooks hk;
+            hk.plan = [&](const formats::TransferManifest& o, std::vector<bool>& want, std::string& refusal, bool& missing) {
+                missing = false;
+                if (!net::planMpSaveTransfer(o, h, want, refusal)) return false;
+                name = o.entries[0].dest.substr(std::string(net::kMpSaveDest).size());
+                return true;
+            };
+            hk.store = [&](const formats::TransferManifest& o, int i, const std::vector<std::uint8_t>& b, std::string& err) {
+                if (!net::checkMpSaveFile(o, i, b, h, err)) return false;
+                got = b;
+                return true;
+            };
+            hk.commit = [&](std::string& err) {
+                stored = net::storeMpSaveFile(dir.string(), name, got, h, err);
+                return !stored.empty();
+            };
+            net::FileReceiver rx(tc, th.node(), h, 77, hk, now);
+            for (int i = 0; i < 6000 && !(rx.finished() && tx.finished()); ++i) {
+                now += 5;
+                netw.setTime(now);
+                int from = 0;
+                std::vector<std::uint8_t> d;
+                while (th.receive(from, d))
+                    if (const auto type = net::messageType(d)) tx.onMessage(*type, d, now);
+                while (tc.receive(from, d))
+                    if (const auto type = net::messageType(d)) rx.onMessage(*type, d, now);
+                tx.poll(now);
+                rx.poll(now);
+            }
+            error = rx.error();
+            return rx.state() == net::FileReceiver::State::Done;
+        };
+        std::string stored, error, loadErr;
+        const bool sent = transfer(bytes, root / "join" / "mp", stored, error);
+        bool same = false;
+        if (sent) {
+            auto w2 = std::make_unique<World>(g.map, g.mission, g.tileAtr, g.tileData, rules, setup);
+            std::vector<std::uint8_t> section;
+            std::uint32_t version = 0;
+            same = loadMpSaveWorld(*w2, stored, section, version, loadErr) && worldSyncHash(*w2) == worldSyncHash(*w) &&
+                   w2->gameTicks() == w->gameTicks();
+        }
+        std::string stored2, error2;
+        const bool liarRefused = !transfer(other, root / "liar" / "mp", stored2, error2) && stored2.empty() && !fs::exists(root / "liar");
+        const bool pass = sent && same && liarRefused;
+        SDL_Log("mp-selftest: save sent to a joiner over a lossy loopback (%zu bytes, tick %u): %s%s%s; another save under its hash: %s", bytes.size(),
+                w->gameTicks(), pass ? "ok" : "FAILED", error.empty() && loadErr.empty() ? "" : " - ", (error + loadErr).c_str(),
+                liarRefused ? "refused" : "NOT refused");
+        if (!pass) ++failures;
+        fs::remove_all(root, ec);
+    }
     SDL_Log("mp-selftest: %s", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

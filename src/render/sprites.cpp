@@ -2,7 +2,9 @@
 #include "render/tex_upload.hpp"
 
 #include "render/art_pack.hpp"
+#include "render/building_frames.hpp"
 #include "render/frame_probe.hpp"
+#include "render/infantry_frames.hpp"
 #include "render/upscale.hpp"
 
 #include <SDL3/SDL.h>
@@ -486,7 +488,10 @@ void SpriteCache::stopAsync() {
     async_.reset();
 }
 
-void SpriteCache::setPrefetchGroups(std::vector<int> groupStarts) {
+void SpriteCache::setPrefetchGroups(std::vector<int> groupStarts, std::unordered_map<int, int> infantryStrides,
+                                    std::unordered_map<int, int> buildingDirections) {
+    infantryStrides_ = std::move(infantryStrides);
+    buildingDirections_ = std::move(buildingDirections);
     std::sort(groupStarts.begin(), groupStarts.end());
     groupStarts.erase(std::unique(groupStarts.begin(), groupStarts.end()), groupStarts.end());
     groupStarts_ = std::move(groupStarts);
@@ -678,21 +683,28 @@ const Sprite* SpriteCache::get(int frameIndex, int house, bool grey) {
     return s;
 }
 
-// A ready frame of the same art group, house and grey state near frameIndex (up to 8 frames away, nearest first).
+// A ready frame of the same art group, house and grey state.
 const Sprite* SpriteCache::standIn(int frameIndex, int house, bool grey) {
     auto g = std::upper_bound(groupStarts_.begin(), groupStarts_.end(), frameIndex);
     if (g == groupStarts_.begin()) return nullptr;
     const int first = *(g - 1);
     const int end = std::min(g == groupStarts_.end() ? frameCount() : *g, frameCount());
+    const auto building = buildingDirections_.find(first);
+    if (building != buildingDirections_.end() && (first == frameIndex || building->second <= 1)) return nullptr;
+    const auto ready = [&](int f) -> const Sprite* {
+        if (f < first || f >= end) return nullptr;
+        if (building != buildingDirections_.end() && !sameBuildingLayer(first, building->second, frameIndex, f)) return nullptr;
+        const long long k = (static_cast<long long>(f) * 16 + (house + 1)) * 2 + (grey ? 1 : 0);
+        auto it = cache_.find(k);
+        if (it == cache_.end() || !it->second.texture) return nullptr;
+        it->second.lastUsed = frame_;
+        return &it->second;
+    };
+    if (auto it = infantryStrides_.find(first); it != infantryStrides_.end())
+        return ready(infantryStandIn(first, it->second, frameIndex));
     for (int d = 1; d <= 8; ++d)
-        for (const int f : {frameIndex - d, frameIndex + d}) {
-            if (f < first || f >= end) continue;
-            const long long k = (static_cast<long long>(f) * 16 + (house + 1)) * 2 + (grey ? 1 : 0);
-            if (auto it = cache_.find(k); it != cache_.end() && it->second.texture) {
-                it->second.lastUsed = frame_;
-                return &it->second;
-            }
-        }
+        for (const int f : {frameIndex - d, frameIndex + d})
+            if (const Sprite* s = ready(f)) return s;
     return nullptr;
 }
 

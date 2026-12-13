@@ -18,7 +18,7 @@
 namespace d2k::game {
 
 // Version of the start description + order encoding; peers with another one cannot play together.
-inline constexpr std::uint32_t kMpProtocol = 19;  // 2: campaign co-op fields, pauses, leaver policy (Phase C); 3: co-op modes (own base);
+inline constexpr std::uint32_t kMpProtocol = 33;  // 2: campaign co-op fields, pauses, leaver policy (Phase C); 3: co-op modes (own base);
                                                 // 4: adaptive delay, pause configuration, resumed saves (startTick, absent players)
                                                 // 5: co-op briefing phase (LobbyState::briefPhase, LobbyPlayer::briefDone, LobbySettings::briefing)
                                                 // 6: content fingerprints in the lobby (LobbySettings::contentHash, LobbyPlayer::content / files), community maps and missions
@@ -40,6 +40,37 @@ inline constexpr std::uint32_t kMpProtocol = 19;  // 2: campaign co-op fields, p
                                                 // 17: AI: Modern v2 (forward staging, convoys, threat avoidance; save v16)
                                                 // 18: AI: Modern retreat sends damaged vehicles to a repair pad
                                                 // 19: AI: Modern assault starts on contact; idle members attack the nearest building
+                                                // 20: offline team skirmish: per computer player house / colour / AI difficulty (MpPlayer::aiHouse,
+                                                //     aiColor, difficulty; LobbyPlayer::difficulty); save v17 (per-side difficulty tail)
+                                                // 21: rule "retry blocked deliveries": a carryall delivery over an own building's exit
+                                                //     tile retargets to the nearest free tile; co-op harvester replacement at the real dock
+                                                // 22: player names, chat, room titles and lobby text are UTF-8 on the wire (clipped at a character
+                                                //     boundary), non-ASCII room passwords hashed as UTF-8 unless CP1252 (Simplified Chinese, PR #72)
+                                                // 23: lobby rule "Wall repair" (mp_rules::kWallRepair; save v20, rules tail bit 8 when on)
+                                                // 24: lobby rule "Starport order limit" (mp_rules bits 11..13, an index into
+                                                //     kStarportLimits; save v21, rules tail bit 16 + a byte when not 6)
+                                                // 25: lobby rule "Last enemy units: Ignore harvesters" (mp_rules bit 14;
+                                                //     save v22, rules tail bit 32 when on)
+                                                // 26: lobby rule "Worms eat thumpers" (mp_rules bit 15; save v23, rules
+                                                //     tail bit 64 when on)
+                                                // 27: lobby rules "Enemy strength" (co-op; mp_rules bits 16..17: Normal /
+                                                //     Co-op / Hard co-op, the computer players scaled at the start + bigger
+                                                //     scripted waves) and "Free harvester when none left" (bit 18; save
+                                                //     v24, rules tail bit 128 + the per-side wait ticks when on)
+                                                // 28: "Back to lobby" after a match: the REJOIN message (a player returns to the
+                                                //     same room), LobbyState::round on the wire (+1 per return to the lobby)
+                                                // 29: the Emperor (house 3) as a skirmish / multiplayer house for human and
+                                                //     computer rows (game::skirmishHouseValid; docs/play-as.md)
+                                                // 30: lobby rule "Transfers to allies" (mp_rules bits 19..20; the GiveUnits /
+                                                //     SendCredits orders) and the co-op awareness message (MsgType::Aware:
+                                                //     placement, pings, camera; outside the order stream)
+                                                // 31: a skirmish / multiplayer Emperor (house 3) no longer builds the Harkonnen
+                                                //     palace (no Death Hand; owner 2026-12-10); its Imperial palace has the
+                                                //     Sardaukar drop (a palace power, Order::SpecialWeapon behaviour 0xd0); its
+                                                //     Guild favour (starport prices / frigate delay) and Imperial tribute
+                                                // 32: "Infantry turns: On the move" (mp_rules bit 21)
+                                                // 33: bullet setup math wraps like the original (projectiles.cpp; the old int overflow
+                                                //     was undefined behaviour and built different bullets per compiler: a Mac / Windows desync)
 
 // One player's order in the stream. Issued while the world shows gameTicks() == T, it runs in
 // tick T + 1 + inputDelay on every peer. `player` is the issuing person (co-op shared command:
@@ -117,6 +148,9 @@ struct MpPlayer {
     bool absent = false;
     int pausesUsed = 0;
     std::uint32_t customRgb = 0;  // free colour 0x00RRGGBB (formats/colour_ramp.hpp); 0 = the preset `color`
+    // Protocol 20 (team skirmish): a computer player's house 0..2, colour 0..7 and AI difficulty 0..2 chosen in
+    // the lobby; -1 = the original's choice (house / colour drawn by the RNG, difficulty = MpStart::difficulty).
+    int aiHouse = -1, aiColor = -1, difficulty = -1;
 };
 
 // The pause rules of a multiplayer game (docs/multiplayer.md "Tactical pause"): the shared pause always stops
@@ -146,7 +180,7 @@ struct MpStart {
     std::uint32_t startingCredits = 5000;
     int unitCount = 10;
     int worms = 1;
-    int difficulty = 1;      // the computer players' difficulty (and the humans' cost/speed level)
+    int difficulty = 1;      // the computer players' default difficulty (MpPlayer::difficulty) and the humans' cost/speed level
     bool crates = false;
     std::uint32_t rules = 0;  // mp_rules bits (World::setMpRules); cheats are always off
     int gameSpeed = 100;      // Settings::gameSpeed of the host: ticks per second for everyone
@@ -200,7 +234,8 @@ MpStart decodeStart(std::span<const std::uint8_t> data);  // throws SaveError
 // The World construction parameters (World(map, mission, ..., SkirmishSetup)).
 SkirmishSetup skirmishSetupOf(const MpStart& s, const formats::TechPos* techPos);
 // A co-op campaign start on a world built with World(map, mis, ..., s.missionSide, -1, s.difficulty):
-// own base (player 2's side, MCV + TECHPOS escort, enemy scaling), the human sides (their computer
+// own base (player 2's side, MCV + TECHPOS escort), the enemy scaling (World::coopScaleEnemies by the lobby's Enemy
+// strength), the human sides (their computer
 // players off, own shroud planes revealed now) and the lobby rules.
 void applyMpCampaign(World& w, const MpStart& s, const formats::TechPos* techPos = nullptr);
 // (The lobby rules travel in SkirmishSetup::mpRules: the World applies them itself.)

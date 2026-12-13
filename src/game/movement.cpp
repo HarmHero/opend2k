@@ -8,6 +8,7 @@
 #include "game/tables.hpp"
 #include "game/world.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <utility>
 
@@ -19,6 +20,25 @@ using namespace unit_flags;
 namespace {
 // Infantry sub-cell pixel offsets inside a cell (MoveUnit table 0x4d7028 == 0x4c93e8).
 constexpr int kSpotOffset[5][2] = {{16, 21}, {23, 14}, {23, 26}, {7, 26}, {7, 14}};
+// A 32-way heading, but the path's bends are in eighths of a turn. Above 45 degrees,
+// take two half steps per extra eighth: a quarter turn costs one extra tick and
+// reversing costs three. The first turn accounts for a facing between directions.
+// The remaining angle encodes the rest of the short steps, including after a load.
+struct FootTurn {
+    int facing;
+    int extraTicks;
+    bool shortStep;
+};
+
+FootTurn footTurn(int facing, int dir, bool first) {
+    const int d = (dir - facing + 32) & 31;
+    const int angle = std::min(d, 32 - d);
+    const int extra = first ? std::max(0, (angle + 1) / 4 - 1) : 0;
+    const int left = extra ? 4 * extra + 2 : std::max(0, angle - 2);
+    const bool right = d < 16 || (d == 16 && dir < facing);  // same tie as rotateBody
+    return {(dir + (right ? -left : left) + 32) & 31, extra, first ? extra != 0 : angle > 4};
+}
+
 int animFirst(int t) { return kInfAnim[t & 15][0]; }
 int animLast(int t) { return kInfAnim[t & 15][1]; }
 }  // namespace
@@ -680,6 +700,8 @@ bool World::moveUnit(Unit& u) {
     const auto& t = unitTemplate(u);
     const int side = u.side, idx = u.index;
     const bool isInf = t.isInfantry != 0;
+    const bool turnMoving = infantryTurns_ && isInf;
+    const bool first = u.posSteps == 0;
     const bool notWorm = t.specialBehavior != behaviour::kSandworm;
 
     if (u.posSteps == 0) {
@@ -701,8 +723,8 @@ bool World::moveUnit(Unit& u) {
         }
         const int dir = getDir8(u.blockFromX, u.blockFromY, u.blockToX, u.blockToY);
         const int diff = (u.facing - dir + 32) & 31;
-        if (diff == 0) u.flags &= ~kTurningInPlace;
-        if (!((u.flags & kTurningInPlace) || (diff >= 7 && diff <= 24))) {
+        if (turnMoving || diff == 0) u.flags &= ~kTurningInPlace;
+        if (turnMoving || !((u.flags & kTurningInPlace) || (diff >= 7 && diff <= 24))) {
             if (!canUnitUseSquare(u.blockToX, u.blockToY, u, side, 0) || (u.flags & kRecheckRoute)) {
                 if (!(u.flags & kRecheckRoute)) {
                     u.posSteps = 0;
@@ -751,6 +773,12 @@ bool World::moveUnit(Unit& u) {
             const std::uint32_t steps = dist / u.speed;  // (DebugFatal if > 255)
             u.posSteps = static_cast<std::uint8_t>(steps);
             u.posStepsMax = static_cast<std::uint8_t>(u.posSteps >> 1);
+            // All the short steps come before halfway. Keep the original handover
+            // threshold so the old spot isn't released early during the turn.
+            if (turnMoving) {
+                const int extra = footTurn(u.facing, dir, true).extraTicks;
+                u.posSteps = static_cast<std::uint8_t>(std::min(255, int(u.posSteps) + extra));
+            }
             // Reserve BlockTo.
             if (!isInf && notWorm) {
                 to.flags = (to.flags & ~kOwnerMask) | static_cast<std::uint32_t>(side) | kVehicle;
@@ -768,18 +796,32 @@ bool World::moveUnit(Unit& u) {
     const int dir = atRest ? u.facing : getDir8(u.blockFromX, u.blockFromY, u.blockToX, u.blockToY);
     const int diff = (u.facing - dir + 32) & 31;
     if (diff == 0) u.flags &= ~kTurningInPlace;
-    const bool canMove = !(u.flags & kTurningInPlace) && (diff < 7 || diff > 24);
+    const bool canMove = turnMoving || (!(u.flags & kTurningInPlace) && (diff < 7 || diff > 24));
     if (!canMove) {
         if (u.flags & kStateChanged) u.flags = (u.flags & 0x3FFFFFFFu) | kRecheckRoute;
         u.flags |= kTurningInPlace;
     }
-    rotateBody(u, dir);
+    std::uint32_t speed = u.speed;
+    if (turnMoving) {
+        const auto turn = footTurn(u.facing, dir, first);
+        u.facing = turn.facing;
+        u.turnDelay = 0;
+        // Don't call rotateBody here. It returns the figure to standing on every
+        // change of heading and would keep restarting the walk or crawl strip.
+        if (turn.shortStep) {
+            // Alternating rounding preserves one full step for an odd fixed-point speed.
+            const bool second = ((dir - turn.facing) & 3) == 0;
+            speed = second ? speed - speed / 2 : speed / 2;
+        }
+    } else {
+        rotateBody(u, dir);
+    }
     if (t.primaryWeaponUseBarrel && (u.blockFromX != u.targetX || u.blockFromY != u.targetY))
         rotateTurret(u, getDir8(u.blockFromX, u.blockFromY, u.targetX, u.targetY));  // at the final target
     if (canMove) {
         u.flags &= 0x3FFFFFFFu;
         if (isInf) setInfantryAnim(u, 1);  // walk
-        const std::uint32_t s = u.speed, h = s >> 1;
+        const std::uint32_t s = speed, h = s >> 1;
         const int x = u.posX >> 16;
         if (x < static_cast<int>((static_cast<std::uint32_t>(u.stepTargetX) - h) >> 16)) u.posX += static_cast<std::int32_t>(s);
         else if (static_cast<int>((h + static_cast<std::uint32_t>(u.stepTargetX)) >> 16) < x) u.posX -= static_cast<std::int32_t>(s);

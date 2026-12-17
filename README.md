@@ -29,7 +29,7 @@ Ideas and questions: [Discussions](https://github.com/OpenD2K/opend2k/discussion
   offline team skirmish with computer allies.
 - **New optional rules** (worms eat thumpers, free harvester, starport limit, wall repair, Show last enemies),
   **key bindings**, **gamepad and TV controls**, **stereo 3D**, a new **sandworm**, and **Ukrainian, Simplified
-  Chinese and Dutch**. Apple TV: no package yet, but it builds from source with Xcode (CMake `-DCMAKE_SYSTEM_NAME=tvOS`); a ready package is planned for 0.0.7. Full list with every credit:
+  Chinese and Dutch**. iPhone, iPad and Apple TV: a public beta on TestFlight (see below). Full list with every credit:
   [CHANGELOG.md](CHANGELOG.md).
 
 ## Trailer
@@ -80,8 +80,8 @@ for comparison). Right: the same battle in OpenD2K's Enhanced 2D mode with the r
   lighting with lamps and headlights at night, HDR rendering and HDR displays, quality settings.
 - **Languages**: English, French, German and Spanish (from the game data), Russian (including PC and
   PlayStation voice options), and Simplified Chinese text (简体中文). [Language settings](docs/languages.md).
-- **Android, iPad and iPhone**: touch controls and a phone layout. Android: a sideloaded APK. iPad / iPhone:
-  an unsigned IPA to sideload, or built from source with your own Apple ID ([docs/ios.md](docs/ios.md)).
+- **Android, iPad and iPhone**: touch controls and a phone layout. Android: a sideloaded APK. iPad / iPhone / Apple TV:
+  the TestFlight public beta, an unsigned IPA to sideload, or built from source ([docs/ios.md](docs/ios.md)).
 
 ## Getting the game data
 
@@ -127,7 +127,11 @@ your browser or file manager to *install unknown apps* when Android asks (the AP
 In the game, **Choose installer (.exe)…** picks an installer you copied to the device (e.g. in Downloads). Updating: install the
 newer APK over the old one (settings, saves and the game data are kept).
 
-**iPad / iPhone (iPadOS / iOS 17+)**: no App Store version. Two ways:
+**iPad / iPhone (iPadOS / iOS 17+) and Apple TV (tvOS 17+)**:
+- **TestFlight (easiest)**: install Apple's free [TestFlight](https://apps.apple.com/app/testflight/id899247664) app,
+  then open **https://testflight.apple.com/join/tsKcZGvK** on the device and tap Accept, then Install. No re-signing;
+  new versions arrive through TestFlight. On Apple TV the data page offers **Receive files over Wi-Fi**: send the
+  game files from your phone or computer.
 - **Sideload the unsigned IPA** `OpenD2K-<version>-ios-unsigned.ipa`: sign and install it with
   [AltStore](https://altstore.io) / [SideStore](https://sidestore.io) or [Sideloadly](https://sideloadly.io) using a
   (free) Apple ID, or install it with [TrollStore](https://github.com/opa334/TrollStore) on the iOS versions it
@@ -135,7 +139,7 @@ newer APK over the old one (settings, saves and the game data are kept).
   refresh it; your data and saves stay), and at most 3 sideloaded apps can be active at a time.
 - **Build it from source** with Xcode and install it with your own Apple ID.
 
-Both: [docs/ios.md](docs/ios.md). Game data: copy your Dune 2000 installer `.exe` (or a `Dune 2000` game folder) into *Files → On My iPad / iPhone →
+All three: [docs/ios.md](docs/ios.md). Game data: copy your Dune 2000 installer `.exe` (or a `Dune 2000` game folder) into *Files → On My iPad / iPhone →
 OpenD2K* (or drag it onto OpenD2K in Finder's device "Files" tab), then tap **Unpack** on the data page.
 
 ### Where are my settings and saves?

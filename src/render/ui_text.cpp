@@ -115,9 +115,33 @@ constexpr Row kRows[] = {
     {"Guild favour: %d%% off, frigate %d%% sooner", "Faveur de la Guilde : -%d %%, frégate %d %% plus tôt",
      "Gunst der Gilde: %d %% billiger, Fregatte %d %% früher", "Favor de la Cofradía: %d %% menos, fragata %d %% antes",
      "Милость Гильдии: скидка %d%%, фрегат на %d%% раньше"},
-    {"Left: +1  Shift: +10  Right: repeat", "Gauche : +1  Maj : +10  Droit : répéter", "Links: +1  Umschalt: +10  Rechts: wiederholen",
-     "Izq.: +1  Mayús: +10  Der.: repetir", "ЛКМ: +1  Shift: +10  ПКМ: повтор"},
+    {"Click to resume", "Cliquer pour reprendre", "Klicken zum Fortsetzen",
+     "Clic para reanudar", "Нажмите, чтобы продолжить"},
+    {"Building %d%%", "Construction %d %%", "Bau %d %%",
+     "Construyendo %d %%", "Строится %d%%"},
+    {"%d waiting. Right-click clears these", "En attente (%d). Clic droit pour les retirer", "Wartend (%d). Rechtsklick entfernt alle",
+     "En espera (%d). Clic derecho quita todos", "В очереди (%d). ПКМ убирает все копии"},
+    {"Or use Ctrl+Shift+click", "Ou Ctrl+Maj+clic", "Oder Strg+Umschalt+Klick",
+     "O usa Ctrl+Mayús+clic", "Или Ctrl+Shift+ЛКМ"},
+    {"Credits reserved. Purchase or cancel for a refund.", "Crédits réservés. Achetez ou annulez pour être remboursé.", "Credits reserviert. Kaufen oder zur Erstattung abbrechen.",
+     "Créditos reservados. Compra o cancela para recuperarlos.", "Солярисы зарезервированы. Купите или отмените для возврата."},
+    {"%d waiting. Right-click removes one", "En attente (%d). Clic droit pour en retirer un", "Wartend (%d). Rechtsklick entfernt einen Auftrag",
+     "En espera (%d). Clic derecho quita uno", "В очереди (%d). ПКМ убирает один заказ"},
+    {"Columns", "Colonnes", "Spalten",
+     "Columnas", "Столбцы"},
+    {"Jump to this section", "Aller à cette section", "Zu diesem Abschnitt springen",
+     "Ir a esta sección", "Перейти к разделу"},
+    {"Click +1    Shift+click +10", "Clic +1    Maj+clic +10", "Klick +1    Umschalt+Klick +10",
+     "Clic +1    Mayús+clic +10", "ЛКМ +1    Shift+ЛКМ +10"},
+    {"%s+click adds to the infinite cycle", "%s+clic ajoute à la boucle infinie", "%s+Klick fügt zur Endlosschleife hinzu", "%s+clic añade al ciclo infinito", "%s+ЛКМ добавляет в бесконечный цикл"},
+    {"Cmd+right-click removes one", "Cmd+clic droit en retire un", "Cmd+Rechtsklick entfernt einen Auftrag", "Cmd+clic derecho quita uno", "Cmd+ПКМ убирает один заказ"},
+    {"Right-click cancels this type", "Clic droit annule tout ce type", "Rechtsklick storniert diesen Typ",
+     "Clic derecho cancela este tipo", "ПКМ отменяет все заказы этого типа"},
+    {"Ctrl+right-click removes one", "Ctrl+clic droit en retire un", "Strg+Rechtsklick entfernt eine Einheit",
+     "Ctrl+clic derecho quita uno", "Ctrl+ПКМ убирает один заказ"},
 // Per-area tables (one file each, so they can be edited independently).
+#include "render/ui_text_radar.inc"
+#include "render/ui_text_promises.inc"
 #include "render/ui_text_common.inc"
 #include "render/ui_text_menu.inc"
 #include "render/ui_text_options.inc"
@@ -129,6 +153,9 @@ constexpr Row kRows[] = {
 #include "render/ui_text_keys.inc"
 #include "render/ui_text_wifi.inc"
 #include "render/ui_text_messages.inc"
+#include "render/ui_text_launcher.inc"
+#include "render/ui_text_editor_core.inc"
+#include "render/ui_text_editor.inc"
 };
 
 // Ukrainian: {English, Ukrainian}, a table of its own (generated from the rows above; same keys).

@@ -54,8 +54,8 @@ public:
               const HazeLook* look = nullptr);
     // The mask itself, brought up to date (3D mode: sampled by the terrain / sprite shaders;
     // kTexelsPerCell texels per cell, alpha = darkness). nullptr if it could not be created.
-    SDL_Texture* mask(const game::World& w) {
-        sync(w);
+    SDL_Texture* mask(const game::World& w, bool sandstorm) {
+        sync(w, sandstorm);
         return tex_;
     }
 
@@ -105,7 +105,7 @@ public:
     static constexpr int kTexelsPerCell = ShroudField::kTexelsPerCell;
 
 private:
-    void sync(const game::World& w);
+    void sync(const game::World& w, bool sandstorm);
     void collectSources(const game::World& w);
 
     SDL_Renderer* r_;
@@ -120,6 +120,14 @@ private:
     bool fade_ = false;
     float pendingDt_ = 0;
     std::uint32_t lastTicks_ = 0;
+    // Fog of war (render/fog_view.hpp): per cell the fog shown (0..1, fading over kFogFadeSeconds), and the mask with
+    // it (red = sight memory for the storm, combined alpha for black). The texture then holds out_.
+    static constexpr float kFogFadeSeconds = 0.3f;
+    void composeFog(const std::uint32_t* field, std::vector<ShroudField::Rect>& dirty);
+    std::vector<float> fogShown_;
+    std::vector<std::uint32_t> out_;
+    bool sandstorm_ = false;
+    bool fogOn_ = false;  // the texture holds out_ (else the field's pixels)
 };
 
 }  // namespace d2k::render

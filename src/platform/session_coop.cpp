@@ -14,6 +14,8 @@
 #include "platform/session.hpp"
 #include "platform/ui.hpp"
 #include "render/classic_sidebar.hpp"
+#include "render/large_radar.hpp"
+#include "render/minimap.hpp"
 #include "render/command_panel.hpp"
 #include "render3d/renderer3d.hpp"
 #include "render/side_colour.hpp"
@@ -154,13 +156,14 @@ void Session::coopFrame() {
     if (command_) {
         const int give = transferTarget(false), credits = transferTarget(true);
         const int partner = give >= 0 ? give : credits;
-        command_->setCoop(give >= 0, credits >= 0, partner >= 0 ? sideOwnerName(partner) : std::string(), !selectedTransferable().empty());
+        command_->setCoop(give, credits, partner >= 0 ? sideOwnerName(partner) : std::string(), !selectedTransferable().empty());
+        if (!phone_ && !classicUi()) minimapArea_ = command_->radarRect();
     }
     if (!net_) {  // (a network game ages its notices in netEvents)
         netNotices_.erase(std::remove_if(netNotices_.begin(), netNotices_.end(), [&](const NetNotice& n) { return n.until < now; }),
                           netNotices_.end());
         while (netNotices_.size() > 8) netNotices_.erase(netNotices_.begin());
-        netPings_.erase(std::remove_if(netPings_.begin(), netPings_.end(), [&](const NetPing& p) { return now - p.since > 4000; }),
+        netPings_.erase(std::remove_if(netPings_.begin(), netPings_.end(), [&](const NetPing& p) { return now - p.since > ping::lifeMs; }),
                         netPings_.end());
     }
 }
@@ -220,7 +223,7 @@ void Session::updatePartners() {
     if (net_ && net_->session) {
         net::NetSession& ns = *net_->session;
         int ptype = -1, px = 0, py = 0;
-        if (placingType_ >= 0 && mouseX_ < viewW_ && mouseY_ >= 0) {
+        if (placingType_ >= 0 && inMapColumn(mouseX_, mouseY_) && mouseY_ >= 0) {
             ptype = placingType_;
             std::tie(px, py) = placementTile(mouseX_, mouseY_);
         }
@@ -282,13 +285,14 @@ bool Session::coopRadarPoint(float sx, float sy, float& wx, float& wy) const {
     return true;
 }
 
-// The ping key / Alt+click: a ping at world pixel (wx, wy) for the allies (at most one per second).
-void Session::coopPing(float wx, float wy) {
-    if (!net_ || !net_->session || !settings_.showPartnerAwareness) return;
-    net::NetSession& ns = *net_->session;
-    if (!ns.sendPing(int(wx), int(wy))) return;  // (the rate limit)
-    netPings_.push_back({wx, wy, ns.localPlayer(), SDL_GetTicks()});
-    uiSound("S_CHATMSG");
+void Session::coopPing(float wx, float wy, const net::PingMark& mark) {
+    if (!mapPingsAvailable()) return;
+    auto& ns = *net_->session;
+    if (!ns.sendPing(int(wx), int(wy), mark)) {
+        if (mark.kind != net::PingKind::Point) coopNotice(render::tr("Wait a moment before calling again"), 1200);
+        return;
+    }
+    showPing({wx, wy, ns.localPlayer(), SDL_GetTicks(), mark});
 }
 
 // The allies' placement footprints (map draw; the same projection as drawPlacement).
@@ -335,73 +339,58 @@ void Session::drawPartnerPlacements(Ui& ui, const game::World& world) {
     }
 }
 
-// Pings on the map: rings growing out of the point, the pinger's name (every graphics mode).
 void Session::drawPartnerPings(Ui& ui, const std::function<bool(float, float, float&, float&)>& toScreen, float zoom) {
-    if (netPings_.empty()) return;
-    Ui::ModernScope modern(ui, true);
-    const Uint64 now = SDL_GetTicks();
-    const float s = std::max(1.0f, Ui::bodyScaleFor(outW_, outH_));
-    constexpr float kLife = 4.0f;
-    SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
-    for (const NetPing& p : netPings_) {
-        float sx = 0, sy = 0;
-        if (!toScreen(p.x, p.y, sx, sy)) continue;
-        const float t = float(now - p.since) / 1000.0f;
-        const SDL_Color base = pingColour(p.player);
-        Colour c{base.r, base.g, base.b, 255};
-        for (int ring = 0; ring < 3; ++ring) {
-            const float phase = std::fmod(t + ring * 0.33f, 1.0f);
-            const float rad = (6 + 34 * phase) * std::max(0.6f, zoom);
-            c.a = static_cast<Uint8>(220 * (1 - phase) * std::clamp(kLife - t, 0.0f, 1.0f));
-            SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, c.a);
-            constexpr int kSeg = 40;
-            for (float rr : {rad, rad + 1.0f})
-                for (int i = 0; i < kSeg; ++i) {
-                    const float a0 = 6.2831853f * i / kSeg, a1 = 6.2831853f * (i + 1) / kSeg;
-                    SDL_RenderLine(r_, sx + rr * std::cos(a0), sy + rr * std::sin(a0), sx + rr * std::cos(a1), sy + rr * std::sin(a1));
-                }
-        }
-        c.a = static_cast<Uint8>(255 * std::clamp(kLife - t, 0.0f, 1.0f));
-        const SDL_FRect dot{sx - 3 * s, sy - 3 * s, 6 * s, 6 * s};
-        SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, c.a);
-        SDL_RenderFillRect(r_, &dot);
-        ui.text(pingName(p.player), sx, sy - 44 * std::max(0.6f, zoom) - ui.textHeight(s), c, s, Align::Centre);
-    }
+    drawPingMarks(&ui, toScreen, zoom);
 }
 
 // The minimap / radar: the allies' camera frames and pulsing pings.
 void Session::drawPartnerMinimap(const std::function<bool(float, float, float&, float&)>& toMinimap, float scale) {
-    if (!settings_.showPartnerAwareness) return;
+    if (!settings_.showPartnerAwareness || (partners_.empty() && netPings_.empty() && !ping_.drawing)) return;
     SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
-    for (const Partner& p : partners_) {
-        if (p.camW <= 0 || p.camH <= 0) continue;
-        float ax = 0, ay = 0, bx = 0, by = 0;
-        if (!toMinimap(p.camX, p.camY, ax, ay) || !toMinimap(p.camX + p.camW, p.camY + p.camH, bx, by)) continue;
-        const SDL_Color c = sideRgb(p.side);
-        SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, 230);
-        const SDL_FRect rc{std::min(ax, bx), std::min(ay, by), std::fabs(bx - ax), std::fabs(by - ay)};
-        SDL_RenderRect(r_, &rc);
+    auto paint = [&](const auto& project) {
+        for (const Partner& p : partners_) {
+            if (p.camW <= 0 || p.camH <= 0) continue;
+            float ax = 0, ay = 0, bx = 0, by = 0;
+            if (!project(p.camX, p.camY, ax, ay) || !project(p.camX + p.camW, p.camY + p.camH, bx, by)) continue;
+            const SDL_Color c = sideRgb(p.side);
+            SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, 230);
+            const SDL_FRect rc{std::min(ax, bx), std::min(ay, by), std::fabs(bx - ax), std::fabs(by - ay)};
+            SDL_RenderRect(r_, &rc);
+        }
+        drawPingMarks(nullptr, project, scale);
+    };
+    const auto* large = minimap_ ? minimap_->large() : nullptr;
+    if (!large) return paint(toMinimap);
+
+    // A route may cross the visible window with both ends outside. Project
+    // the whole path and clip it to terrain, including the partner's frame.
+    auto source = large->view.source();
+    auto dest = large->view.destination();
+    if (classicUi()) {
+        const auto& win = classic_->radarWindow();
+        const int x = std::max(0, win.x), y = std::max(0, win.y);
+        float sx, sy;
+        if (gameW_ <= 0 || !toMinimap(x * 32.f, y * 32.f, sx, sy)) return;
+        const double k = present_.w / gameW_;
+        source = {double(x), double(y), double(std::min(win.width, render::radar::kClassicSpan)),
+                  double(std::min(win.height, render::radar::kClassicSpan))};
+        dest = {sx, sy, k * source.w, k * source.h};
     }
-    const Uint64 now = SDL_GetTicks();
-    for (const NetPing& p : netPings_) {
-        float sx = 0, sy = 0;
-        if (!toMinimap(p.x, p.y, sx, sy)) continue;
-        const float t = float(now - p.since) / 1000.0f;
-        const float phase = std::fmod(t * 1.5f, 1.0f);
-        const SDL_Color c = pingColour(p.player);
-        SDL_SetRenderDrawColor(r_, c.r, c.g, c.b, Uint8(255 * (1 - phase * 0.7f)));
-        const float rad = (3 + 9 * phase) * scale;
-        constexpr int kSeg = 24;
-        for (float rr : {rad, rad + 1.0f})
-            for (int i = 0; i < kSeg; ++i) {
-                const float a0 = 6.2831853f * i / kSeg, a1 = 6.2831853f * (i + 1) / kSeg;
-                SDL_RenderLine(r_, sx + rr * std::cos(a0), sy + rr * std::sin(a0), sx + rr * std::cos(a1), sy + rr * std::sin(a1));
-            }
-        SDL_SetRenderDrawColor(r_, 255, 255, 255, 255);
-        const float d = std::max(1.0f, 1.5f * scale);
-        const SDL_FRect dot{sx - d, sy - d, 2 * d, 2 * d};
-        SDL_RenderFillRect(r_, &dot);
+    if (dest.w <= 0 || dest.h <= 0 || source.w <= 0 || source.h <= 0) return;
+    const int left = int(std::ceil(dest.x)), top = int(std::ceil(dest.y));
+    SDL_Rect clip{left, top, int(std::floor(dest.x + dest.w)) - left, int(std::floor(dest.y + dest.h)) - top}, old{};
+    const bool clipped = SDL_RenderClipEnabled(r_);
+    if (clipped) {
+        SDL_GetRenderClipRect(r_, &old);
+        if (!SDL_GetRectIntersection(&old, &clip, &clip)) return;
     }
+    if (clip.w <= 0 || clip.h <= 0 || !SDL_SetRenderClipRect(r_, &clip)) return;
+    paint([&](float x, float y, float& sx, float& sy) {
+        sx = float(dest.x + (x / 32. - source.x) * dest.w / source.w);
+        sy = float(dest.y + (y / 32. - source.y) * dest.h / source.h);
+        return true;
+    });
+    SDL_SetRenderClipRect(r_, clipped ? &old : nullptr);
 }
 
 // A ping's colour / name: the pinger's side colour (network: by player; the demo hook: by side).

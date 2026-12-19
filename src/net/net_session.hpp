@@ -25,6 +25,7 @@
 
 #include "game/lockstep.hpp"
 #include "game/replay.hpp"
+#include "net/map_ping.hpp"
 #include "net/transport.hpp"
 
 #include <cstdint>
@@ -68,6 +69,7 @@ struct NetEvent {
     std::string text;  // chat text, reason ("time" on Resumed: the pause reached its time limit here)
     int side = -1;     // Surrendered / AiTakeover: the side
     int x = 0, y = 0;  // Ping: map pixels; Paused / AiTakeover / Surrendered / PauseRequested / PauseDeclined: x = the tick
+    PingMark mark{};
 };
 
 // Stamped events, carried in a player's order batch for tick T (so every peer applies them in the same
@@ -104,6 +106,9 @@ public:
 
     void poll(std::uint64_t nowMs);
     void collect(game::World& w);
+    // Group repair must skip toggles in transit, including those from a
+    // shared commander that have already reached this client.
+    std::vector<int> pendingRepairs(int side, game::RepairGroup group) const;
     bool canTick(const game::World& w) const;
     void step(game::World& w);  // only when canTick
     void flush(std::uint64_t nowMs);
@@ -113,13 +118,13 @@ public:
     bool leaveDone(std::uint64_t nowMs) const;
     void sendChat(const std::string& text);
     // A map ping (Alt+click, the ping key): an AWARE event for the allies (sendAwarePing at the last poll / flush time).
-    bool sendPing(int px, int py);  // false: within a second of the last one
+    bool sendPing(int px, int py, const PingMark& mark = {});
 
     // Co-op awareness (docs/multiplayer.md section 17; presentation only): MsgType::Aware datagrams OUTSIDE the lockstep
     // order stream - never part of a batch, never acknowledged, never read by the simulation or the sync hash. Sent only
     // to the allied players (alliedPlayer): this player's building placement (type + tile, on change, at most 10 per
-    // second), its camera rectangle (at most 4 per second) and its pings (each sent again for about a second; at most
-    // one per second); a refresh every second keeps them alive. A ping that arrives is a NetEvent::Ping.
+    // second), its camera rectangle (at most 4 per second) and its pings (sent again for about a second).
+    // A ping that arrives is a NetEvent::Ping. Quick points and annotated pings have separate rate limits.
     struct PartnerView {
         bool known = false;
         std::uint64_t heardMs = 0;  // local clock of the last datagram
@@ -127,7 +132,7 @@ public:
         int camX = 0, camY = 0, camW = 0, camH = 0;  // world pixels (camW 0: unknown)
     };
     void setAwareness(int placeType, int placeX, int placeY, int camX, int camY, int camW, int camH);
-    bool sendAwarePing(int px, int py, std::uint64_t nowMs);  // false: within a second of the last one
+    bool sendAwarePing(int px, int py, std::uint64_t nowMs, const PingMark& mark = {});
     const PartnerView& partnerView(int player) const;
     bool alliedPlayer(int player) const;  // a human sharing this player's side, its lobby team, or a co-op mission
     std::uint64_t awareSent() const { return awareSent_; }
@@ -302,17 +307,18 @@ private:
     int placeType_ = -1, placeX_ = 0, placeY_ = 0, camX_ = 0, camY_ = 0, camW_ = 0, camH_ = 0;
     bool awareDirty_ = false, camDirty_ = false;
     std::uint16_t awareSeq_ = 0, nextPingId_ = 1;
-    std::uint64_t lastAwareSend_ = 0, lastCamSend_ = 0, lastPingMs_ = 0, lastNow_ = 0, awareSent_ = 0;
-    bool pinged_ = false;
+    std::uint64_t lastAwareSend_ = 0, lastCamSend_ = 0, lastNow_ = 0, awareSent_ = 0;
+    PingBudget pingBudget_;
     struct MyPing {
         std::uint16_t id;
         int x, y;
         std::uint64_t at;
+        PingMark mark{};
     };
     std::vector<MyPing> myPings_;
     std::vector<PartnerView> views_;            // per player
     std::vector<int> viewSeq_, viewPingId_;     // per player: the last datagram / ping id seen (-1: none)
-    std::vector<std::uint64_t> viewPingMs_;     // per player: when its last ping was shown (spam guard)
+    std::vector<PingBudget> viewPingBudget_;   // per sender
 };
 
 // Writes the report as files into `dir` (created): desync-<tick>-p<player>/{world.bin, orders.bin,

@@ -431,8 +431,15 @@ void InfantryMotion::feet(const Input& in, float L, Vec3 delta, float turnAngle,
     }
 }
 
+bool InfantryRig::effectPoint(const InfantryMotion& motion, std::uint32_t key, Vec3& out) const {
+    if (!hasTip_ || motion.previous_.empty() || motion.last_.key != key) return false;
+    out = point(motion.previous_.front(), tip_);
+    return true;
+}
+
 bool InfantryRig::load(const formats::Model3D& model) {
     low_.clear();
+    braced_.clear();
     const auto& sk = model.skeleton;
     const int stand = sk.find("stand.SE"), walk = sk.find("walk.SE");
     if (!sk.skinned || stand < 0 || walk < 0) return false;
@@ -520,6 +527,26 @@ bool InfantryRig::load(const formats::Model3D& model) {
     freeArms_ = std::none_of(model.body.tris.begin(), model.body.tris.end(), [&](const auto& v) {
         return v.weight[0] && v.joint[0] == carry_;
     });
+    // The light scale distinguishes the Trooper's one swell from the
+    // alternating three cues. Read it once, without relying on unit IDs.
+    pulseKey_ = -1;
+    const int fire = sk.find("fire.SE");
+    if (light_ >= 0 && fire >= 0) {
+        for (const auto& channel : sk.animations[fire].channels) {
+            if (channel.node != light_ || channel.path != 2 || channel.times.size() != 5) continue;
+            const auto& v = channel.values;
+            if (v.size() != 15) break;
+            if (pairedHands()) {
+                // All eight bearings share this local stance. Keep the flash
+                // tucked away until the simulation actually starts the clip.
+                posePalette(sk, fire, 0, braced_);
+                for (int j = 0; j < 12; ++j) braced_[16 * light_ + j] *= .0001f;
+            }
+            if (v[0] > v[3] && v[3] > std::max({v[6], v[9], v[12]})) pulseKey_ = 0;
+            if (v[0] < v[3] && v[3] < v[6] && v[6] > v[9] && v[9] > v[12]) pulseKey_ = 2;
+            break;
+        }
+    }
     const int low = sk.find("crawl.SE");
     if (low >= 0 && std::abs(sk.animations[low].duration * 24 - 2) < 0.001f)
         posePalette(sk, low, 1.0f / 24, low_);
@@ -561,12 +588,18 @@ bool InfantryRig::load(const formats::Model3D& model) {
     }
     // Project the real load once, before the loader releases its vertices.
     loadHalfSpan_ = 0;
+    shoulderLoad_ = hasTip_ = false;
     if (pairedHands()) {
         Mat4 ready;
         std::copy_n(&ready_[16 * carry_], 16, ready.m);
+        float front = 1e6f, rear = -1e6f;
+        shoulderRest_ = point(ready, origin(carry_));
+        shoulderLoad_ = shoulderRest_.y > std::max(limbs_[0].shoulder.y, limbs_[1].shoulder.y);
         Vec3 lo{1e6f, 1e6f, 1e6f}, hi{-1e6f, -1e6f, -1e6f};
         for (const auto& v : model.body.tris) {
             if (!v.weight[0] || v.joint[0] != carry_) continue;
+            front = std::min(front, v.pos[2]);
+            rear = std::max(rear, v.pos[2]);
             const Vec3 p = point(ready, {v.pos[0], v.pos[1], v.pos[2]});
             lo.x = std::min(lo.x, p.x);
             lo.z = std::min(lo.z, p.z);
@@ -576,6 +609,20 @@ bool InfantryRig::load(const formats::Model3D& model) {
         loadCentre_ = (lo + hi) * .5f;
         loadCentre_.y = (limbs_[0].hand.y + limbs_[1].hand.y) * .5f;
         loadHalfSpan_ = .5f * (hi.x - lo.x);
+        // The kit's long props point down -z in bind space. Centre the
+        // forward rim independently of triangle density and skin pose.
+        if (light_ >= 0 && rear - front > .35f * leg_) {
+            Vec3 a{1e6f, 1e6f, front}, b{-1e6f, -1e6f, front};
+            for (const auto& v : model.body.tris) {
+                if (!v.weight[0] || v.joint[0] != carry_ || v.pos[2] > front + .02f * leg_) continue;
+                a.x = std::min(a.x, v.pos[0]);
+                a.y = std::min(a.y, v.pos[1]);
+                b.x = std::max(b.x, v.pos[0]);
+                b.y = std::max(b.y, v.pos[1]);
+            }
+            tip_ = (a + b) * .5f;
+            hasTip_ = true;
+        }
     }
     // Keep the sole outline before the loader drops the CPU mesh. This
     // includes the curved toe and the narrower strip under the heel.
@@ -685,7 +732,9 @@ void InfantryRig::crawl(const InfantryMotion& motion, const Ground& ground, std:
     put(head_, joint(neck, neck, 0.16f * draw + 0.19f * motion.turn_, -0.75f * pitch, -0.65f * bank) * reach * rest(head_));
     // Both forearms and the carried object rotate together around the line
     // between the elbows. This keeps both grips closed and clear of the sand.
-    const float liftHands = std::max(0.0f, 0.04f - pitch) * 0.5f;
+    // An object resting above the shoulder already clears the sand. Lifting
+    // those hands from the elbows would tip the back of it into the pack.
+    const float liftHands = shoulderLoad_ ? 0.f : std::max(0.0f, 0.04f - pitch) * 0.5f;
     const Vec3 axis = normalize(b - a) * std::sin(liftHands);
     const float q[] = {axis.x, axis.y, axis.z, std::cos(liftHands)};
     const Mat4 hands = reach * rigid(limbs_[0].lowElbow, limbs_[0].lowElbow, q);
@@ -1056,8 +1105,9 @@ void InfantryRig::gesture(const InfantryMotion& motion, float* palette) const {
     const auto& in = motion.last_;
     const float t = in.actionFrame;
     const float force = (in.action == 6 ? .54f : 1.f) * (.93f + .14f * motion.seed_);
-    auto beat = [t, force](float start, float peak, float end) {
+    auto beat = [this, t, force](float start, float peak, float end) {
         const auto wave = [&](float x) { return smooth(start, peak, x) - smooth(peak, end, x); };
+        if (pulseKey_ >= 0) return force * wave(t - std::max(0.f, pulseKey_ - .2f));
         return force * (wave(t) + .89f * wave(t - 2) + .72f * wave(2 * (t - 4)));
     };
     const float lift = beat(0, .28f, 1.26f);
@@ -1086,9 +1136,9 @@ void InfantryRig::gesture(const InfantryMotion& motion, float* palette) const {
     if (light_ >= 0) {
         // The clip holds its last light cue for three ticks. A short pulse
         // keeps the unshaded mesh from obscuring the character in close-up.
-        // Follow the existing three peaks. The beacon has its own action.
-        const float distance = std::abs(std::remainder(t, 2.f));
-        const float k = .035f + .62f * (1 - smooth(.02f, .5f, distance));
+        const float distance = pulseKey_ >= 0 ? std::abs(t - pulseKey_) : std::abs(std::remainder(t, 2.f));
+        const float k = .035f + (pulseKey_ >= 0 ? .9f * (1 - smooth(.08f, .85f, distance))
+                                               : .62f * (1 - smooth(.02f, .5f, distance)));
         const Vec3 at = get(light_, lightPivot_);
         Mat4 pulse;
         pulse.m[0] = pulse.m[5] = pulse.m[10] = k;
@@ -1144,6 +1194,45 @@ void InfantryRig::fitSleeves(InfantryMotion& motion, float* palette) const {
     }
 }
 
+int InfantryRig::airborne(int base, std::vector<float>& palette, float age) const {
+    // Lag behind the launch, then tuck the knees as the body rolls. The
+    // torso, head, hands and device share one extra rotation around the waist.
+    const std::size_t start = palette.size(), size = ready_.size();
+    const float lift = smooth(0.125f, 0.51f, age);
+    if (lift == 0 || base < 0 || size == 0 || std::size_t(base) * 16 + size > start) return base;
+    palette.resize(start + size);
+    auto original = [&](int n) {
+        Mat4 m;
+        std::copy_n(&palette[std::size_t(base + n) * 16], 16, m.m);
+        return m;
+    };
+    auto put = [&](int n, const Mat4& m) { std::copy_n(m.m, 16, &palette[start + 16 * n]); };
+    const float reach = smooth(0.45f, 0.95f, age);
+    const float tuck = smooth(0.88f, 1.36f, age);
+    const Vec3 waist = point(original(pelvis_), waist_);
+    const Mat4 lean = joint(waist, waist, lift * (0.18f - 0.32f * reach),
+                            -0.31f * lift + 0.54f * reach + 0.16f * tuck, 0.16f * lift - 0.24f * tuck);
+    for (int n = 0; n < int(size / 16); ++n) put(n, lean * original(n));
+    put(pelvis_, original(pelvis_));
+    for (int i = 0; i < 2; ++i) {
+        const auto& l = limbs_[i];
+        const float side = sideOf(i);
+        const float kick = std::sin(age * 11 + 0.32f) * side * (1 - 0.8f * tuck);
+        const float thigh = (0.27f + 0.23f * kick + 0.26f * reach + 0.26f * tuck) * lift;
+        const float shin = (-0.76f + 0.14f * kick - 0.23f * tuck) * lift;
+        const auto pivot = [&](int n, Vec3 p, float pitch, float roll) {
+            const Vec3 q = point(original(n), p);
+            return joint(q, q, 0, pitch, roll);
+        };
+        const Mat4 upper = pivot(l.thigh, l.hip, thigh, side * lift * 0.13f);
+        const Mat4 lower = upper * pivot(l.shin, l.knee, shin, 0);
+        put(l.thigh, upper * original(l.thigh));
+        put(l.shin, lower * original(l.shin));
+        put(l.foot, lower * pivot(l.foot, l.ankle, -0.29f * lift, 0) * original(l.foot));
+    }
+    return int(start / 16);
+}
+
 int InfantryRig::transition(InfantryMotion& motion, int base, std::vector<float>& palette) const {
     if (base < 0) return base;
     auto& previous = motion.previous_;
@@ -1163,11 +1252,14 @@ int InfantryRig::transition(InfantryMotion& motion, int base, std::vector<float>
         // paletteFor caches the authored clip for everyone using this frame.
         const std::size_t n = palette.size();
         palette.resize(n + ready_.size());
-        std::copy_n(&palette[std::size_t(base) * 16], ready_.size(), &palette[n]);
+        if (motion.last_.bracing && canBrace())
+            std::copy(braced_.begin(), braced_.end(), &palette[n]);
+        else
+            std::copy_n(&palette[std::size_t(base) * 16], ready_.size(), &palette[n]);
         base = int(n / 16);
     }
     auto matrix = [&](int index) { return &palette[std::size_t(base + index) * 16]; };
-    if (acting) gesture(motion, matrix(0));
+    if (acting && !motion.last_.bracing) gesture(motion, matrix(0));
     // The feet during a drop / rise follow the ground. Blending just the hip
     // and knee angles would sweep the boot in an arc underneath the sand.
     const bool plant = motion.plantTransition_ > 0 && t > 0 && t < 1;
@@ -1220,12 +1312,28 @@ int InfantryRig::transition(InfantryMotion& motion, int base, std::vector<float>
             } else {
                 to = point(prev, j.pivot) * (1 - t) + point(next, j.pivot) * t;
             }
+            // The carry root has already blended along a chord. For loads on
+            // the shoulder, give that chord the same arc as the turning chest.
+            const bool follow = paired && shoulderLoad_ && j.node == chest_;
+            Vec3 chord{};
+            if (follow) chord = point(prev, shoulderRest_) * (1 - t) + point(next, shoulderRest_) * t;
             const float zero[3]{};
             mat4FromTrs(zero, a, sa, prev.m);
             const Vec3 delta = to - point(prev, j.pivot);
             prev.m[12] = delta.x;
             prev.m[13] = delta.y;
             prev.m[14] = delta.z;
+            if (follow) {
+                const Vec3 arc = point(prev, shoulderRest_) - chord;
+                for (int n : {carry_, light_}) {
+                    if (n < 0) continue;
+                    float* p = matrix(n);
+                    p[12] += arc.x;
+                    p[13] += arc.y;
+                    p[14] += arc.z;
+                }
+                std::copy_n(matrix(carry_), 16, previous.front().m);
+            }
         }
         // Move the existing light with the prop, including the thumper indicator.
         if (j.node == carry_ && light_ >= 0) {

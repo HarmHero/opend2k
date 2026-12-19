@@ -7,6 +7,7 @@
 // lobby on it is the same as LAN.
 
 #include "platform/menu.hpp"
+#include "platform/map_labels.hpp"
 
 #include "common/rendezvous.hpp"
 #include "net/internet_transport.hpp"
@@ -212,7 +213,8 @@ MenuResult Menu::pageMultiplayerInternet() {
         }
     }
     int vis = settings_.mpOnlinePublic ? 0 : 1;
-    if (ui_.choice(st_.r(440, 222, 172, 20), tr("Room"), vis, {tr("Public"), tr("Private")})) {
+    // (Clear names: MrChaser and strategyfun looked for their Private game in the public list.)
+    if (ui_.choice(st_.r(440, 222, 172, 20), tr("Room"), vis, {tr("In the list"), tr("Code only")})) {
         settings_.mpOnlinePublic = vis == 0;
         wantSave = true;
     }
@@ -230,10 +232,13 @@ MenuResult Menu::pageMultiplayerInternet() {
     const std::vector<MpMission>& missions = mission ? mpMissions() : kNoMissions;
     const std::vector<MpMap>& maps = mpMaps();
     std::string what;
+    bool playable = true;
     mpRestoreChoice(mode);  // (the host's last map / mission of this mode)
     if (mission && !missions.empty()) what = missions[static_cast<std::size_t>(std::clamp(mpMissionSel_, 0, static_cast<int>(missions.size()) - 1))].title;
     else if (!mission && !maps.empty()) {
-        what = maps[static_cast<std::size_t>(std::clamp(mpMapSel_, 0, static_cast<int>(maps.size()) - 1))].name;
+        const auto& choice = maps[static_cast<std::size_t>(std::clamp(mpMapSel_, 0, static_cast<int>(maps.size()) - 1))];
+        playable = mapIssue(choice.info, settings_.threeD()).empty();
+        what = playable ? choice.name : mapLimitHint(settings_.threeD());
     }
     ui_.text(ui_.ellipsize(what, st_.r(0, 0, 172, 0).w, ts_), st_.r(440, 0, 0, 0).x, st_.r(0, 287, 0, 0).y, theme::kDim, ts_);
     if (ui_.button(st_.r(440, 299, 172, 18), mission ? tr("Choose mission...") : tr("Choose map..."), ButtonStyle::Normal, !connecting)) {
@@ -243,7 +248,7 @@ MenuResult Menu::pageMultiplayerInternet() {
         mpListScroll_ = 0;
         return res;
     }
-    const bool canHost = !connecting && hostRegion >= 0 && (mission ? !missions.empty() : !maps.empty());
+    const bool canHost = !connecting && playable && hostRegion >= 0 && (mission ? !missions.empty() : !maps.empty());
     if (ui_.button(st_.r(440, 320, 172, 20), settings_.mpOnlinePublic ? tr("Host public game") : tr("Host private game"), ButtonStyle::Primary,
                    canHost) &&
         !net_) {
@@ -263,7 +268,7 @@ MenuResult Menu::pageMultiplayerInternet() {
             net_ = NetConnect::hostOnline(set, me, oh, mpRulesHash(dataDir_), err);
             if (!net_) showNotice(trNet(err));
             else {
-                net_->attachContent(dataDir_);
+                net_->attachContent(dataDir_, library_.hosted());
                 mpOpenHostedLobby();
             }
         }
@@ -294,7 +299,7 @@ MenuResult Menu::pageMultiplayerInternet() {
             net_.reset();
         }
         regions_.reset();
-        if (mpFromOriginal_ && !settings_.enhanced()) {  // back to the original MULTIPLAYERTYPE page (Graphics: Original)
+        if (mpFromOriginal_ && !settings_.enhancedMenus()) {  // back to the original MULTIPLAYERTYPE page (Original menus)
             mpFromOriginal_ = false;
             openOriginal({"MAINMENU", "MULTIPLAYERTYPE"});
         } else {
@@ -358,16 +363,17 @@ bool Menu::openOnlineLobbyPreview() {
     oh.regions = regionList;
     auto hostConn = NetConnect::hostOnline(set, me, oh, rules, err);
     if (!hostConn) return false;
-    hostConn->attachContent(dataDir_);
+    hostConn->attachContent(dataDir_, library_.hosted());
     std::unique_ptr<NetConnect> joinConn;
     for (int i = 0; i < 700; ++i) {
         const std::uint64_t now = SDL_GetTicks();
         hostConn->poll(now);
         if (joinConn) joinConn->poll(now);
         if (hostConn->failed()) break;
-        if (!joinConn && hostConn->online()->status() == net::InternetTransport::Status::Ready)
+        if (!joinConn && hostConn->online()->status() == net::InternetTransport::Status::Ready) {
             joinConn = NetConnect::joinOnline(oh.server, hostConn->online()->displayCode(), "spice", "Sandrider", rules, now, err);
             if (joinConn) joinConn->attachContent(dataDir_);
+        }
         if (joinConn && joinConn->inLobby() && i > 400) break;  // (~2 s: the round-trip probes have answered)
         SDL_Delay(5);
     }

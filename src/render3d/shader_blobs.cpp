@@ -129,6 +129,7 @@ const Entry& entryFor(ShaderId id) {
         D2K_SHADER(haze3dpuffc_fs, SDL_GPU_SHADERSTAGE_FRAGMENT, haze3dPuffMsl()),
         D2K_SHADER(haze3dsm_fs, SDL_GPU_SHADERSTAGE_FRAGMENT, haze3dPuffMsl()),
         D2K_SHADER(haze3dpfz_fs, SDL_GPU_SHADERSTAGE_FRAGMENT, haze3dPuffMsl()),
+        D2K_SHADER(silhouette_fs, SDL_GPU_SHADERSTAGE_FRAGMENT, msl::kModel),
     };
     return kEntries[static_cast<int>(id)];
 }

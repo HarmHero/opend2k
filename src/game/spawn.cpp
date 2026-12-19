@@ -185,19 +185,43 @@ void World::spawnMapObjects(const formats::MapFile& map, const formats::TileAtr&
         if (mcv < 0 || spawnLocations_.empty()) return;  // DebugFatal "No MCV" / no flags
         const int nLoc = static_cast<int>(spawnLocations_.size());
         int worms = 0;
+        // "Start positions: Shared" (not original; Pirate667, Discord): picks may repeat, the rest share one random start.
+        const bool shared = S.sharedStarts || (S.mpRules & mp_rules::kSharedStarts) != 0;
+        // A random row can come before a fixed one. Reserve all valid
+        // choices before drawing the first location. Keep the same single
+        // RNG draw and the same farthest-first tie order for automatic rows.
+        std::array<int, kMaxSides> picks{};
+        std::array<bool, kMaxSides> reserved{};
+        picks.fill(-1);
+        for (int p = 0; p < players && p < kMaxSides; ++p) {
+            int chosen = -1;
+            if (p < humans) chosen = S.humans.empty() ? S.playerSpawn : S.humans[std::size_t(p)].spawn;
+            else if (std::size_t(p - humans) < S.aiSpawns.size()) chosen = S.aiSpawns[std::size_t(p - humans)];
+            if (chosen < 0 || chosen >= nLoc || (!shared && reserved[std::size_t(chosen)])) continue;
+            picks[std::size_t(p)] = chosen;
+            reserved[std::size_t(chosen)] = true;
+        }
+        int sharedLoc = -1;
         for (int p = 0; p < players && p < kMaxSides; ++p) {
             int loc = 0;
-            const int chosen = p < static_cast<int>(S.humans.size()) ? S.humans[static_cast<std::size_t>(p)].spawn : -1;
-            if (chosen >= 0 && chosen < nLoc && !spawnUsed_[static_cast<std::size_t>(chosen)]) {
-                loc = chosen;  // multiplayer lobby: a fixed start position
+            if (picks[std::size_t(p)] >= 0) {
+                loc = picks[std::size_t(p)];
+            } else if (shared) {
+                if (sharedLoc < 0) sharedLoc = static_cast<int>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(nLoc));
+                loc = sharedLoc;
             } else if (p == 0) {
-                loc = static_cast<int>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(nLoc));
+                std::array<int, kMaxSides> free{};
+                std::size_t count = 0;
+                for (int i = 0; i < nLoc; ++i)
+                    if (!reserved[std::size_t(i)]) free[count++] = i;
+                const auto draw = static_cast<std::uint32_t>(rng_.next());
+                if (count) loc = free[draw % count];
             } else {
                 // The free location whose nearest used location is farthest (first one wins ties;
                 // distances truncated like __ftol(sqrt(dx*dx + dy*dy))).
                 std::uint32_t best = 0;
                 for (int i = 0; i < nLoc; ++i) {
-                    if (spawnUsed_[i]) continue;
+                    if (spawnUsed_[i] || reserved[std::size_t(i)]) continue;
                     std::uint32_t nearest = 0xFFFFF;
                     for (int j = 0; j < nLoc; ++j) {
                         if (j == i || spawnUsed_[j] != 1) continue;
@@ -217,7 +241,9 @@ void World::spawnMapObjects(const formats::MapFile& map, const formats::TileAtr&
             int x = sx, y = sy;
             nearestFreeTile(x, y, 6);
             const int mcvType = myVersionOfUnit(T, T.bin.units[mcv].unitGroup, sides_[p].house);
-            if (mcvType >= 0) addUnit(p, mcvType, x, y, x, y, 0, 0);
+            // Ready bases (not original; start_kit.cpp): a side whose kit has a construction yard gets no MCV.
+            const bool kitYard = S.readyBases > 0 && placeStartKit(p, sx, sy, S.readyBases, S.techLevel);
+            if (mcvType >= 0 && !kitYard) addUnit(p, mcvType, x, y, x, y, 0, 0);
             // Starting units: TECHPOS[techLevel][k] for k < gNetUnitCount, at the spawn location
             // + (dx, dy) clamped to the map, then the nearest free tile (radius 6).
             if (S.techPos && S.techLevel >= 0 && S.techLevel < 10) {
@@ -381,11 +407,11 @@ int World::addUnit(int side, int type, int x, int y, int tx, int ty, int pxOffX,
     u.routeSteps = 0;
     u.routeTotalSteps = 0;
     u.routeMode = 0;
-    u.posX = (static_cast<std::int8_t>(x) * 32 + 16 + static_cast<std::int8_t>(pxOffX)) * 0x10000;
+    u.posX = (coords().s8(x) * 32 + 16 + static_cast<std::int8_t>(pxOffX)) * 0x10000;  // tile read signed (Original only)
     u.routeBlocked = false;
     u.routeRetryDelay = 0;
     u.posZ = 0;
-    u.posY = (static_cast<std::int8_t>(y) * 32 + 16 + static_cast<std::int8_t>(pxOffY)) * 0x10000;
+    u.posY = (coords().s8(y) * 32 + 16 + static_cast<std::int8_t>(pxOffY)) * 0x10000;
     u.facing = (x == tx && y == ty) ? 0 : getDir8(x, y, tx, ty);
     u.blockFromX = u.blockToX = u.rememberX = x;
     u.blockFromY = u.blockToY = u.rememberY = y;
@@ -418,15 +444,15 @@ int World::addUnit(int side, int type, int x, int y, int tx, int ty, int pxOffX,
         ++s.carryallsAlive;
         if (s.pickupCount > 31) s.pickupCount = 32;
         // Carryalls fly in from the map edge nearest to the target (bytes, as the original).
-        int ex = tx & 0xff, ey = ty & 0xff;
+        int ex = coords().t8(tx), ey = coords().t8(ty);
         const int dir = carryallEntryPoint(ex, ey, 0);
         u.facingTurret = u.facing = dir;
         u.posX = static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int16_t>(ex)) << 21);
-        u.blockFromX = u.blockToX = u.rememberX = ex & 0xff;
-        u.blockFromY = u.blockToY = u.rememberY = ey & 0xff;
+        u.blockFromX = u.blockToX = u.rememberX = coords().off8(ex);
+        u.blockFromY = u.blockToY = u.rememberY = coords().off8(ey);
         u.posY = static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int16_t>(ey)) << 21);
-        u.targetX = x & 0xff;
-        u.targetY = y & 0xff;
+        u.targetX = coords().t8(x);
+        u.targetY = coords().t8(y);
         unitAdjustState(u, UnitState::Moving);
     } else if (beh == behaviour::kFrigate || beh == behaviour::kOrnithopter || beh == behaviour::kBird) {
         u.posZ = 0x3C0000;
@@ -551,12 +577,13 @@ int World::addBuilding(int side, int type, int x, int y, bool placeConcrete, boo
     b.side = side;
     b.attackerIndex = kNoIndex;
     b.attackerSide = 0xFF;
-    if (!(t.flags & 0x400000) && (placeConcrete || (t.specialBehavior == 2 && !noFreeHarvester)))
+    // (Not original: "Concrete: Not needed" lays no concrete under start / mission buildings or a free refinery.)
+    if (!(t.flags & 0x400000) && (placeConcrete || (t.specialBehavior == 2 && !noFreeHarvester)) && !noBuildingDecay_)
         addConcrete(side, type, x, y, t.tilesOccupiedAll);
     int total = 0, onConcrete = 0;
     buildingConcreteCount(type, x, y, total, onConcrete);
     b.flags = t.flags;
-    if (!(t.flags & 0x400000)) {
+    if (!(t.flags & 0x400000) && !noBuildingDecay_) {  // (not original: "Concrete: Not needed" keeps full health)
         const std::uint32_t hp = static_cast<std::uint32_t>(b.health);
         b.health = static_cast<std::int32_t>(((static_cast<std::uint32_t>(onConcrete) * hp) >> 1) /
                                              static_cast<std::uint32_t>(total)) +
@@ -564,8 +591,8 @@ int World::addBuilding(int side, int type, int x, int y, bool placeConcrete, boo
         if (onConcrete != total) b.flags |= 0x8000;  // decays
     }
     b.lastAttacked = 0xFF;
-    b.posX = (x & 0xFF) << 21;
-    b.posY = (t.artHeight + (y & 0xFF) * 32) << 16;
+    b.posX = coords().t8(x) << 21;
+    b.posY = (t.artHeight + coords().t8(y) * 32) << 16;
     b.wallFrame = 0;
     b.facing = 0;
     b.tileX = b.maxX = x;
@@ -643,7 +670,7 @@ void World::markBuildingTiles(int side, int type, int x, int y) {
                 int us = 0, ui = 0;
                 if (getUnitOnTile((x + c) * 32, (y + r) * 32, us, ui, false)) {
                     int it = kNoIndex;
-                    const int tx = static_cast<std::uint8_t>(x + c), ty = static_cast<std::uint8_t>(y + r);
+                    const int tx = coords().t8(x + c), ty = coords().t8(y + r);
                     while (Unit* v = getNextUnitOnTile(tx, ty, us, it)) {
                         if ((us & 0xff) == (side & 0xff)) continue;
                         ++sides_[us].unitsLost;

@@ -808,6 +808,8 @@ def blender_main():
         gloves = gear.Uniform(KEY, D, B)
         infantry_gloves.gloves(gloves, infantry_gloves.load_hand(bpy, opt["head_base"]))
         model_parts.extend(gloves.parts)
+    tip = rig.effect_tip(model_parts) if faces else None
+    fx_points = {}
     rest = rig.rest()
     body_objs, fx_objs, flash_objs, skin_objs = [], [], [], []
     for k, part in enumerate(model_parts):
@@ -924,6 +926,8 @@ def blender_main():
         for idx in sorted(anims[name]):
             spec = anims[name][idx]
             pose = rig.frame(spec, anims[name][0]) if faces else SKEL.solve(spec["pose"])
+            if tip is not None and name.startswith(("fire.", "pronefire.")):
+                fx_points[name, idx] = (pose["rifle"] @ tip)[:3].round(4).tolist()
             pm = {n: to_tiles(pose[n]) for n in rig.bones}
             for n in rig.bones:
                 par = rig.parent[n]
@@ -962,7 +966,7 @@ def blender_main():
             export_force_sampling=True, export_optimize_animation_size=False, export_anim_single_armature=True,
             export_all_influences=False, export_def_bones=False)
         log(f"exported {path} ({os.path.getsize(path) // 1024} KB)")
-        write_frame_map(os.path.join(opt["out"], "models", "unit", KEY + ".anim.json"), house_png)
+        write_frame_map(os.path.join(opt["out"], "models", "unit", KEY + ".anim.json"), house_png, fx_points)
         with open(os.path.join(opt["out"], "models.ini"), "w") as f:
             f.write("; scale: the fitted figure is enlarged a little - box-filtered to the original's pixels a render loses\n"
                     "; the half-covered rim that the pixel art draws as full pixels\n[%s]\nscale=%g\n" % (KEY, GROW))
@@ -1156,7 +1160,7 @@ def house_shading(body, bpy, BVHTree, Vector, noise):
             ca.data[li].color = (f, f, f, 1.0)
 
 
-def write_frame_map(path, house_png=None):
+def write_frame_map(path, house_png=None, fx_points=None):
     """LIGHT_INF.anim.json: for every original frame (offset from the art's first frame = row * 8 + column) the
     animation, the frame in it, the model's yaw and its ground shift - what render_pack.py renders."""
     frames = {}
@@ -1167,6 +1171,8 @@ def write_frame_map(path, house_png=None):
             e["alpha"] = spec["alpha"]
         if spec.get("scale", 1.0) != 1.0:
             e["scale"] = spec["scale"]
+        if fx_points and (e["anim"], e["frame"]) in fx_points:
+            e["fx_muzzle"] = fx_points[e["anim"], e["frame"]]
         frames[str(row * 8 + col)] = e
     out = {"format": "d2k-anim-1", "unit": UNIT, "model": KEY + ".glb", "dirs": 8, "anchor_px": list(ANCHOR_PX),
            "frames": frames}

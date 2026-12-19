@@ -164,6 +164,50 @@ std::vector<std::uint32_t> TtfFont::decode(std::string_view s) {
     return out;
 }
 
+std::vector<std::uint32_t> TtfFont::codepoints(std::string_view s) const {
+    std::vector<std::uint32_t> cps = decode(s);
+    auto has = [&](std::uint32_t cp) {
+        if (stbtt_FindGlyphIndex(&info_->f, int(cp)) != 0) return true;
+        const auto* fallback = chineseFont();
+        return fallback && stbtt_FindGlyphIndex(fallback, int(cp)) != 0;
+    };
+    auto standIn = [](std::uint32_t cp) -> const char* {
+        switch (cp) {
+            case 0x2192: return "->";   // →
+            case 0x2190: return "<-";   // ←
+            case 0x2191: return "^";    // ↑
+            case 0x2193: return "v";    // ↓
+            case 0x2194: return "<->";  // ↔
+            case 0x21D2: return "=>";   // ⇒
+            case 0x2013: case 0x2014: case 0x2212: return "-";  // – — −
+            case 0x2018: case 0x2019: case 0x201A: case 0x2032: return "'";
+            case 0x201C: case 0x201D: case 0x201E: case 0x2033: return "\"";
+            case 0x2026: return "...";  // …
+            case 0x2022: case 0x00B7: return "*";  // • ·
+            case 0x00D7: return "x";    // ×
+            case 0x2264: return "<=";
+            case 0x2265: return ">=";
+            case 0x2260: return "!=";
+            case 0x2248: return "~";
+            case 0x00A0: case 0x2009: case 0x202F: return " ";
+            default: return nullptr;
+        }
+    };
+    bool any = false;
+    for (std::uint32_t cp : cps)
+        if (cp >= 0x80 && standIn(cp) && !has(cp)) any = true;
+    if (!any) return cps;
+    std::vector<std::uint32_t> out;
+    out.reserve(cps.size() + 8);
+    for (std::uint32_t cp : cps) {
+        const char* sub = cp >= 0x80 ? standIn(cp) : nullptr;
+        if (sub && !has(cp))
+            for (const char* p = sub; *p; ++p) out.push_back(std::uint32_t(static_cast<unsigned char>(*p)));
+        else out.push_back(cp);
+    }
+    return out;
+}
+
 TtfFont::Atlas& TtfFont::atlas(int px) {
     auto it = atlases_.find(px);
     if (it != atlases_.end()) return it->second;
@@ -244,7 +288,7 @@ float TtfFont::width(std::string_view s, float pxf) {
     Atlas& a = atlas(px);
     float w = 0;
     std::uint32_t prev = 0;
-    for (std::uint32_t cp : decode(s)) {
+    for (std::uint32_t cp : codepoints(s)) {
         if (prev) w += stbtt_GetCodepointKernAdvance(&info_->f, int(prev), int(cp)) * a.scale;
         w += glyph(a, px, cp)->adv;
         prev = cp;
@@ -260,7 +304,7 @@ float TtfFont::draw(std::string_view s, float x, float y, float pxf, Colour c) {
     float pen = std::round(x);
     const float base = std::round(y) + a.ascent;
     std::uint32_t prev = 0;
-    for (std::uint32_t cp : decode(s)) {
+    for (std::uint32_t cp : codepoints(s)) {
         if (prev) pen += stbtt_GetCodepointKernAdvance(&info_->f, int(prev), int(cp)) * a.scale;
         const Glyph* g = glyph(a, px, cp);
         if (g->texture) {

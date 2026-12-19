@@ -25,6 +25,10 @@
 // "ai-voices-zh" = the Simplified Chinese one (Voices/zh-ai), "ai-voices-nl" = the Dutch one (Voices/nl-ai).
 // An unknown value drops the extra (a newer game's kind): so a 0.0.3/0.0.4 game never puts the
 // Ukrainian set into its Russian folder.
+// "file_list" (0.0.7+, the main pack and every extra): the zip's per-file list "<zip>.files"
+// (formats/file_list.hpp), with "file_list_size" and "file_list_sha256". An installed copy then
+// fetches only new / changed files as byte ranges of the zip (docs/art-pipeline.md "Incremental
+// updates"); older games ignore the keys.
 
 #include <cstdint>
 #include <string>
@@ -51,6 +55,10 @@ struct ArtPackManifest {
     std::string requires_;
     bool isExtra = false;  // an entry of "extras": its zip needs no pack.ini
     std::string install;   // "" = the art pack folder; aiVoicesSet maps voice kinds to their folders
+    // The per-file list of the zip (0.0.7+, "file_list" / "file_list_size" / "file_list_sha256";
+    // formats/file_list.hpp): an installed copy updates only new / changed files. "" = none (whole zip).
+    std::string fileListUrl, fileListSha256;
+    std::uint64_t fileListSize = 0;
     std::vector<ArtPackManifest> extras;
     // This manifest or one of its extras by pack name (nullptr when none).
     const ArtPackManifest* item(const std::string& name) const;

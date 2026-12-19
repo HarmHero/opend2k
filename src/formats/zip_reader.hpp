@@ -20,6 +20,8 @@ struct Entry {
     std::uint16_t method = 0;  // 0 stored, 8 deflate
     bool directory = false;
     bool symlink = false;  // Unix mode S_IFLNK in the external attributes
+    std::uint32_t unixMode = 0;  // Unix mode bits when made on a Unix host (0 = unknown)
+    bool executable() const { return (unixMode & 0111) != 0; }
 };
 
 std::uint32_t crc32(const void* data, std::size_t len, std::uint32_t crc = 0);
@@ -38,6 +40,9 @@ public:
     const std::vector<Entry>& entries() const { return entries_; }
     // The entry's data, CRC-checked.
     bool read(const Entry& e, std::vector<std::uint8_t>& out, std::string& error);
+    // Where the entry's stored bytes start in the file (after its local header); false when the
+    // local header is bad. (formats/file_list.hpp: incremental updates fetch these byte ranges.)
+    bool dataOffset(const Entry& e, std::uint64_t& offset);
 
 private:
     bool readAt(std::uint64_t off, void* dst, std::size_t n);
@@ -45,6 +50,9 @@ private:
     std::uint64_t fileSize_ = 0;
     std::vector<Entry> entries_;
 };
+
+// Inflates raw deflate data (a zip entry's stored bytes, method 8) of exactly `size` bytes.
+bool inflateRaw(const std::uint8_t* data, std::size_t n, std::size_t size, std::vector<std::uint8_t>& out);
 
 struct ExtractResult {
     bool ok = false;
@@ -56,7 +64,8 @@ struct ExtractResult {
 
 // Extracts every entry whose name starts with `prefix` (e.g. "opend2k-redesign/", "" = all) into
 // `destDir` with the prefix removed. Fails (without extracting anything) when any entry is
-// unsafe (safeRelativePath, symlinks, a prefix/entry outside the prefix is just skipped).
+// unsafe (safeRelativePath, symlinks, a prefix/entry outside the prefix is just skipped). Entries
+// with a Unix executable bit get it on disk too (POSIX; a game build's executables).
 // progress(doneBytes, totalBytes) returning false cancels.
 ExtractResult extractAll(const std::string& zipPath, const std::string& destDir, const std::string& prefix,
                          const std::function<bool(std::uint64_t, std::uint64_t)>& progress = {});

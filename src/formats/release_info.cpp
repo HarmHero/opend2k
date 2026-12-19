@@ -156,6 +156,7 @@ bool parseReleaseInfo(const std::string& text, const std::string& sourceUrl, Rel
     out.page = json::str(root, "html_url");
     if (!isAbsoluteHttp(out.page)) out.page.clear();
     out.publishedAt = json::str(root, "published_at");
+    out.notes = json::str(root, "body");
     if (const json::Value* v = json::field(root, "prerelease"); v && v->kind == json::Value::Bool) out.prerelease = v->b;
     if (const json::Value* v = json::field(root, "draft"); v && v->kind == json::Value::Bool) out.draft = v->b;
     if (const json::Value* a = json::field(root, "assets"); a && a->kind == json::Value::Array) {

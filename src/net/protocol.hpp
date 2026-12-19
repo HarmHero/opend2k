@@ -4,6 +4,7 @@
 // version, so a peer with another version still gets a readable "version mismatch" answer.
 
 #include "game/lockstep.hpp"
+#include "net/map_ping.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -78,6 +79,7 @@ inline constexpr const char* kMeshHost = "@host";
 struct AwarePing {
     std::uint16_t id = 0;
     std::int16_t x = 0, y = 0;  // map pixels
+    PingMark mark{};
 };
 struct AwareMsg {
     std::uint8_t player = 0;
@@ -86,7 +88,7 @@ struct AwareMsg {
     std::int16_t camX = 0, camY = 0, camW = 0, camH = 0;
     std::vector<AwarePing> pings;  // at most kMaxAwarePings
 };
-inline constexpr std::size_t kMaxAwarePings = 4;
+inline constexpr std::size_t kMaxAwarePings = 50 + kMaxMarkedPings;  // one full second of points and calls
 std::vector<std::uint8_t> encodeAware(const AwareMsg& m);
 AwareMsg decodeAware(std::span<const std::uint8_t> d);  // throws game::SaveError
 

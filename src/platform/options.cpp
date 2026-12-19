@@ -45,6 +45,14 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--update-check") o.updateCheck = true;
             else if (a == "--http-get") { o.httpGetUrl = next(); o.httpGetOut = next(); }
             else if (a == "--map") o.map = next();
+            else if (a == "--map-file") { o.mapFile = next(); o.map = "8PLAY1.MAP"; o.skirmish = true; }
+            else if (a == "--tile-map") o.tileMapSrc = next();
+            else if (a == "--generate-map") o.generateMap = next();  // docs/map-generator.md: recipe or map code, with --out FILE
+            else if (a == "--mapgen-check") o.mapgenCheck = next();
+            else if (a == "--mapgen-bench") o.mapgenBench = true;
+            else if (a == "--ready-bases") o.readyBases = std::clamp(std::stoi(next()), 0, 3);  // skirmish: 0 none, 1 Outpost, 2 Base, 3 Full base
+            else if (a == "--size") std::sscanf(next().c_str(), "%dx%d", &o.tileMapW, &o.tileMapH);
+            else if (a == "--out") o.tileMapOut = next();
             else if (a == "--play-as") o.playAs = std::stoi(next());  // side 0..7 (not original, docs/play-as.md)
             else if (a == "--tileset") o.tileset = next();
             else if (a == "--zoom") o.zoom = std::stof(next());
@@ -82,6 +90,22 @@ Options parseArgs(int argc, char** argv) {
                 if (mode == "moving" || mode == "original") o.infantryTurns = mode == "moving" ? 1 : 0;
                 else SDL_Log("--infantry-turns wants original or moving, not '%s'", mode.c_str());
             }
+            else if (a == "--production-queue") {
+                const auto mode = next();
+                if (mode == "extended" || mode == "original") o.extendedQueue = mode == "extended";
+                else SDL_Log("--production-queue expects original or extended, got '%s'", mode.c_str());
+            }
+            else if (a == "--factory-queues") {
+                const auto mode = next();
+                if (mode == "independent" || mode == "on") o.factoryQueues = 1;
+                else if (mode == "shared" || mode == "off") o.factoryQueues = 0;
+                else SDL_Log("--factory-queues expects shared or independent, got '%s'", mode.c_str());
+            }
+            else if (a == "--veterancy") {
+                const auto mode = next();
+                if (mode == "on" || mode == "off") o.veterancy = mode == "on" ? 1 : 0;
+                else SDL_Log("--veterancy expects on or off, got '%s'", mode.c_str());
+            }
             else if (a == "--movement") o.movement = next() == "modern" ? 1 : 0;
             else if (a == "--vfx-demo") o.vfxDemo = true;
             else if (a == "--select") o.selectAll = true;
@@ -117,6 +141,7 @@ Options parseArgs(int argc, char** argv) {
             if (a == "--sand-drift") o.sandDrift = next();
             else if (a == "--map-surroundings") o.mapSurroundings = next();
             else if (a == "--natural-grade") o.naturalGrade = next();
+            else if (a == "--epic-sandworm") o.epicSandworm = next();
             else if (a == "--vehicle-wrecks") o.vehicleWrecks = next();
             else if (a == "--headlights") o.headlights = next();
             else if (a == "--photo-terrain") o.photoTerrain = next();
@@ -234,10 +259,18 @@ Options parseArgs(int argc, char** argv) {
                     o.graphicsPreset.clear();
                 }
             }
+            else if (a == "--menu-style") {
+                o.menuStyle = next();
+                if (o.menuStyle != "auto" && o.menuStyle != "original" && o.menuStyle != "enhanced") {
+                    SDL_Log("--menu-style expects auto, original or enhanced, received '%s'", o.menuStyle.c_str());
+                    o.menuStyle.clear();
+                }
+            }
             else if (a == "--art-pack") o.artPack = next();
             else if (a == "--vehicle-animation") o.vehicleAnimation = next();
             else if (a == "--controls") o.controls = next();
             else if (a == "--attack-move") o.attackMove = next();
+            else if (a == "--attack-move-confirm") o.attackMoveConfirm = next();
             else if (a == "--minimap-without-radar") o.minimapNav = next();
             else if (a == "--wildlife") o.wildlife = next();
             else if (a == "--smooth-camera") o.smoothCamera = next();
@@ -258,6 +291,11 @@ Options parseArgs(int argc, char** argv) {
                     o.effectsIntensity.clear();
                 }
             }
+            else if (a == "--minimap-look") o.minimapLook = next();
+            else if (a == "--production-menu") o.productionMenu = next();
+            else if (a == "--compact-sidebar") o.compactSidebar = next();
+            else if (a == "--sidebar-layout") o.sidebarLayout = next();
+            else if (a == "--producer-shortcuts") o.producerShortcuts = next();
             else if (a == "--panel-transparency") o.panelTransparency = next();
             else if (a == "--infantry-scale") {
                 o.infantryScale = next();
@@ -282,6 +320,21 @@ Options parseArgs(int argc, char** argv) {
                 }
             }
             else if (a == "--storm-lightning") o.stormLightning = next();
+            else if (a == "--silhouettes") o.unitSilhouettes = next();
+            else if (a == "--decor-props") o.decorProps = next();
+            else if (a == "--bold-selection") o.boldSelection = next();
+            else if (a == "--infantry-halo") o.infantryHalo = next();
+            else if (a == "--worm-health-bar") o.wormHealthBar = next();
+            else if (a == "--unit-names") o.unitNames = next();
+            else if (a == "--model-version") {
+                o.modelVersion = next();
+                if (o.modelVersion != "latest" && o.modelVersion != "previous") {
+                    SDL_Log("--model-version wants latest or previous, not '%s'", o.modelVersion.c_str());
+                    o.modelVersion.clear();
+                }
+            }
+            else if (a == "--low-poly-soldiers") { const std::string v = next(); o.modelVersion = v != "off" && v != "0" ? "previous" : "latest"; }
+            else if (a == "--soft-map-edge") o.softMapEdge = next();
             else if (a == "--health-bars") o.healthBars = next();
             else if (a == "--smooth-motion") o.smoothMotion = next();
             else if (a == "--group-numbers") o.groupNumbers = next();
@@ -304,6 +357,14 @@ Options parseArgs(int argc, char** argv) {
             else if (a == "--load") o.loadSlot = std::stoi(next());
             else if (a == "--save") o.saveSlot = std::stoi(next());
             else if (a == "--saves-dir") o.savesDir = next();
+            else if (a == "--editor") {
+                o.editor = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') o.editorMap = argv[++i];
+            }
+            else if (a == "--user-maps-dir") o.userMapsDir = next();
+            else if (a == "--editor-selftest") o.editor = o.editorSelftest = true;
+            else if (a == "--mcp") o.mcp = true;
+            else if (a == "--mcp-code") o.mcpCode = next();
             else if (a == "--user-dir") o.userDir = next();
             else if (a == "--mp-downloads") o.mpDownloads = next();
             else if (a == "--window") {

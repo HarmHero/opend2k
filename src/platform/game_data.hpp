@@ -4,6 +4,7 @@
 
 #include "formats/bintables.hpp"
 #include "game/lockstep.hpp"
+#include "game/map_policy.hpp"
 
 #include <optional>
 #include "formats/font.hpp"
@@ -44,15 +45,19 @@ struct SkirmishOptions {
     // are allies) and per computer player its house / colour / team / AI difficulty (-1 = the original's random
     // house and colour, the lobby-wide `difficulty`). Empty / all defaults = the original skirmish.
     struct Computer {
-        int house = -1, color = -1, team = 0, difficulty = -1;
+        int house = -1, color = -1, team = 0, difficulty = -1, spawn = -1, credits = -1;
     };
     int playerTeam = 0;
     std::vector<Computer> computers;
+    int playerSpawn = -1;
 };
 
 // What to start: a map plus how (campaign mission rules or a skirmish lobby).
 struct GameStart {
     std::string map;      // e.g. "A1V1.MAP" or "4PLAY1.MAP" (searched in maps/ then Missions/)
+    std::string mapFile;  // --map-file: a map by path (skirmish; tileset and _SPAWN.MIS as for 8PLAY1.MAP); overrides `map`
+    // What this machine plays (game/map_policy.hpp; App::startGame fills it): loadGameData refuses a larger map.
+    game::MapLimits limits;
     std::string tileset;  // --tileset override (empty = from the mission / MP map table)
     bool skirmish = false;
     SkirmishOptions sk;
@@ -60,6 +65,7 @@ struct GameStart {
     // Where the menu returns after the game (campaign house 0..2 and mission index, or -1).
     int campaignHouse = -1, missionIndex = -1;
     std::string briefing;  // custom missions: the briefing text (in-game briefing page)
+    std::string coopBriefing;  // co-op games: the mission's CoopBriefing= note, shown after the briefing (0.0.7)
     std::string communityCampaign;  // community campaign id (campaignHouse kCommunityHouse)
     // "Play as any side" (not original; docs/play-as.md): the side the human plays in a mission
     // (campaign / custom / community); -1 = the mission's own side (SideId). Chosen per start.
@@ -76,6 +82,10 @@ struct GameStart {
     // "Infantry turns" (new games): -1 from settings, 0 Original, 1 On the move.
     int infantryTurnsRule = -1;
     bool infantryTurns() const { return infantryTurnsRule == 1; }
+    int factoryQueuesRule = -1;
+    bool factoryQueues() const { return factoryQueuesRule == 1; }
+    int veterancyRule = -1;
+    bool veterancy() const { return veterancyRule == 1; }
     // "Starport: retry blocked deliveries" / "Build on the top row of the map" (not original): -1 = from Settings
     // when the game starts (App::startGame), 0 off, 1 on. Saved (SaveMeta).
     int starportRetryRule = -1, buildTopRowRule = -1;
@@ -102,6 +112,40 @@ struct GameStart {
     // 0 Original, 1 On. Saved.
     int freeHarvesterRule = -1;
     bool freeHarvester() const { return freeHarvesterRule == 1; }
+    // "Concrete" (not original option, Slon; first "Building decay"; World::noBuildingDecay): -1 = from Settings when the
+    // game starts, 0 Original, 1 Not needed (full health, no decay, no concrete). Saved.
+    int decayRule = -1;
+    bool noBuildingDecay() const { return decayRule == 1; }
+    // Single player / skirmish Restart: the per-game rules above go back to "from Settings" (-1), so the restarted game
+    // takes the current Options -> Game rules (not the ones stamped when the first game started). Start positions and
+    // the CD rules are decided during the setup and stay as they were.
+    void takeRulesFromSettings() {
+        infantryTurnsRule = factoryQueuesRule = veterancyRule = movement = starportRetryRule = buildTopRowRule = modernAiRule = -1;
+        wallRepairRule = starportLimitRule = lastEnemiesRule = thumperRule = freeHarvesterRule = decayRule = fireMoveRule = -1;
+        buildSpeedRule = mpUnitsRule = idleHarvestersRule = -1;
+    }
+    // "Firing on the move" (not original, Slon; World::fireOnTheMove): -1 = from Settings, 0 Original, 1 On. Saved.
+    int fireMoveRule = -1;
+    bool fireOnTheMove() const { return fireMoveRule == 1; }
+    // 0.0.7 rules (not original), -1 = from Settings when the game starts (App::startGame), all saved:
+    // "Build speed" (DaveKing12345, GitHub #86; World::buildSpeedPercent): 100 Original / 150 / 200 / 300.
+    int buildSpeedRule = -1;
+    int buildSpeed() const { return buildSpeedRule < 0 ? 100 : buildSpeedRule; }
+    // "Multiplayer-only units" (DaveKing12345, GitHub #88; World::noMpOnlyUnits): 0 On (Original), 1 Off.
+    int mpUnitsRule = -1;
+    bool noMpOnlyUnits() const { return mpUnitsRule == 1; }
+    // "Idle harvesters" (MrChaser and strategyfun; World::idleHarvesters): 0 Original, 1 Back to work.
+    int idleHarvestersRule = -1;
+    bool idleHarvesters() const { return idleHarvestersRule == 1; }
+    // "Start positions" (Pirate667, Discord; SkirmishSetup::sharedStarts): 0 Original, 1 Shared. Skirmish only.
+    int sharedStartsRule = -1;
+    bool sharedStarts() const { return sharedStartsRule == 1; }
+    // "Building placement" (disorderforever-cmd, GitHub #90; World::pushInfantry): 0 Original, 1 Push infantry.
+    int pushInfantryRule = -1;
+    bool pushInfantry() const { return pushInfantryRule == 1; }
+    // "Ready bases" (not original; docs/map-generator.md, SkirmishSetup::readyBases): 0 none, 1 Outpost, 2 Base, 3 Full base.
+    // Chosen by the host for skirmishes. Missions use their own objects.
+    int readyBasesRule = 0;
     int starportLimit() const { return starportLimitRule < 0 ? 6 : starportLimitRule; }
     // "Game rules (1998 CD data)" (docs/cd-vs-106.md, formats/rules106.hpp): 1 = the 1998 CD's data is played with the
     // 1.06 rules; 0 = the data's own rules; -1 = from Settings (App::startGame; multiplayer: formats::cdRules106()).
@@ -117,6 +161,10 @@ struct GameStart {
     // fingerprint; when it holds the map / mission, its community files are read from there ("" = none).
     std::string contentOverlay;
     bool replay = false;  // the replay viewer (the menu returns to the replays list)
+    // A Test game from the map editor (docs/map-editor.md "Test"): the map is the editor's written test package
+    // (`contentOverlay`); the pause menu's Quit reads "Back to editor", saving and autosaves are off, the cheat menu is
+    // available whatever the setting says. The App returns to the editor when the session ends.
+    bool editorTest = false;
 };
 
 // A side the player can take in a mission ("Play as"): sides that start with units or
@@ -129,7 +177,7 @@ struct PlayAsOption {
 };
 // Reads the mission's .ini, .MAP, .MIS and bin/TILEDATA.BIN; empty when something is missing or
 // for skirmish maps. `map` as in GameStart::map.
-std::vector<PlayAsOption> playAsOptions(const std::string& dataDir, const std::string& map);
+std::vector<PlayAsOption> playAsOptions(const std::string& dataDir, const std::string& map, const std::string& overlay = {});
 // "Your house" (not original): the houses offered for a side of house `own` - its own first, then the other great
 // houses; empty when the side is not one of the three (Emperor, Fremen, ... sides keep their house).
 std::vector<int> yourHouseChoices(int own);
@@ -188,6 +236,10 @@ struct GameData {
     bool cdRules106 = false;
     std::vector<int> standInFrames;
 };
+
+// The tileset a stock skirmish map of the data folder plays on (_SPAWN.MIS's BLOXBGBS / TILEATR3, or the
+// original's forced tileset for some maps by name): the map editor opens such a map with these names.
+void stockMapTileset(const std::string& stem, std::string& tileset, std::string& tileAttributes);
 
 // Throws std::runtime_error with a readable message when something required is missing.
 GameData loadGameData(const std::string& dataDir, const GameStart& start);

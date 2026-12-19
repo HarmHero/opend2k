@@ -15,6 +15,7 @@
 // and the flares into additive billboards (Renderer3D).
 
 #include "formats/templates.hpp"
+#include "render/effect_anchors.hpp"
 #include "render/lighting.hpp"
 #include "render/work_lamp.hpp"
 
@@ -30,13 +31,13 @@ struct SDL_FRect;
 
 namespace d2k::game {
 class World;
+struct Unit;
 }
 
 namespace d2k::render {
 
 struct Camera;
 class Effects;
-class EffectAnchors;
 class DropInSource;
 
 struct Lamp {
@@ -54,6 +55,7 @@ struct Lamp {
     std::uint32_t id = 0;      // stable while its object lives (object kind / side / index + the lamp's number on it):
                                // 3D fades a lamp in / out when the light budget takes / drops it
     bool air = false;          // a flyer's (or a carried unit's) own lamp: 2D draws it over the flyers drawn again
+    bool worldAim = false;  // 3D only: dir is the full unit vector of a tumbling vehicle's beam
     // Soft headlight beam (SceneLights::setSoftBeams; docs/enhanced-graphics.md "Headlight beams"): a cone with a smooth
     // falloff over its angle and distance from the lamps (3D: GridLight colour w = 1, plus the light shaft in the air;
     // 2D: the soft cone texture); width = half the spacing of the vehicle's two lamps (world px).
@@ -68,6 +70,22 @@ struct Flare {
     float r = 1, g = 1, b = 1, a = 0;
     float pull = 14;            // 3D: px the billboard is pulled towards the eye (lamps on a model's surface: less)
     bool air = false;           // on a flyer (see Lamp::air)
+    // Model head and tail lenses face opposite ways along the same hull.
+    // In map coordinates (ground x, ground y, height), like EffectAnchor.
+    float nx = 0, ny = 0, nz = 0;
+    void orient(const EffectAnchor& a, float sign) {
+        nx = sign * a.fx;
+        ny = sign * a.fy;
+        nz = sign * a.fz;
+    }
+    bool directional() const { return nx != 0 || ny != 0 || nz != 0; }
+    float visibleFrom(float dx, float dy, float dz) const {
+        if (!directional()) return 1;
+        // Unit direction to the observer. Fade at grazing angles so a turn
+        // does not pop, even when the headlight crosses the camera axis.
+        const float u = std::clamp(((nx * dx + ny * dy + nz * dz) + .16f) * 2, 0.0f, 1.0f);
+        return u * u * (3 - 2 * u);
+    }
 };
 
 // Emission strength of a building's glowing surfaces (docs/3d-models.md "Emission": the redesigned models'
@@ -95,7 +113,43 @@ struct LandingLights {
 bool starportLanding(const game::World& w, const formats::Templates& t, int side, int building, double time, int lamps,
                      LandingLights& out);
 
-class SceneLights {
+// Position and direction on the detached vehicle, relative to its hull.
+struct LampMount {
+    std::string_view name;
+    EffectAnchor at;
+};
+
+// The same emitters build the scene in map coordinates and a detached
+// vehicle's lights in hull coordinates. The latter never indexes a live unit.
+class LampBatch {
+public:
+    const std::vector<Lamp>& lamps() const { return lamps_; }
+    const std::vector<Flare>& flares() const { return flares_; }
+    bool empty() const { return lamps_.empty() && flares_.empty(); }
+
+protected:
+    friend class SceneLights;
+    void pool(float x, float y, float z, float reach, std::uint32_t rgb, float a, float prio = 1);
+    void cone(float x, float y, float z, float len, float dx, float dy, float spread, std::uint32_t rgb, float a,
+              float prio = 2, float width = 0, float dz = 0);
+    void flare(float x, float y, float z, float size, std::uint32_t rgb, float a, float pull = 14,
+               const EffectAnchor* lens = nullptr, float sign = 1);
+
+    bool air_ = false;  // the object being added flies / is carried (Lamp::air)
+    bool soft_ = false;
+    std::vector<Lamp> lamps_;
+    std::uint32_t curId_ = 0, ord_ = 0;  // Lamp::id of the object being added, its next lamp number
+    void beginObject(std::uint32_t id) {
+        curId_ = id;
+        ord_ = 0;
+    }
+    std::vector<Flare> flares_;
+    void spriteLamps(int kind, int side, int index, float x, float y, float facing, float k, double time, float work);
+    template<class Query>
+    void modelLamps(int kind, int side, int index, float facing, float k, double time, float work, Query named);
+};
+
+class SceneLights : public LampBatch {
 public:
     SceneLights(SDL_Renderer* r, const formats::Templates& t);
     ~SceneLights();
@@ -114,6 +168,8 @@ public:
     void update(const game::World& w, const SceneLight& light, double time, const float view[4], bool showShroud,
                 const Effects* fx, const EffectAnchors* anchors, const std::vector<std::uint8_t>* redesigned = nullptr,
                 const std::vector<std::uint8_t>* redesignedUnits = nullptr);
+    // Null mounts use the same per-type lamp positions as a sprite vehicle.
+    LampBatch vehicleLamps(const game::Unit& victim, const std::vector<LampMount>* mounts, float k) const;
     // Drop-in build-up (render/building_dropin.hpp): a building dropping in gets its lamps only at
     // the end of its unfold, fading in (nullptr = the build-up rules). Set before update().
     void setDropIn(const DropInSource* s) { dropIn_ = s; }
@@ -122,10 +178,6 @@ public:
     // and the angle, Lamp::soft set on their cones. Set before update().
     void setSoftBeams(bool on) { soft_ = on; }
     bool softBeams() const { return soft_; }
-    const std::vector<Lamp>& lamps() const { return lamps_; }
-    const std::vector<Flare>& flares() const { return flares_; }
-    bool empty() const { return lamps_.empty() && flares_.empty(); }
-
     // 2D: the pools and cones (Light blend), then the flares (additive), in the view. grade: the
     // time of day's 2D grade the map got (MapRenderer::lightingGrade); the lamps make up for it.
     void setGrade(const float grade[3]) {
@@ -147,7 +199,6 @@ public:
 
 private:
     const DropInSource* dropIn_ = nullptr;
-    bool air_ = false;  // the object being added flies / is carried (Lamp::air)
     void buildTextures();
     void shadeUnderFlyers(const game::World& w);  // 3D: ground pools under a low flyer moved under its hull
     void addVehicle(const game::World& w, int side, int index, float facing, float lampK, double time);
@@ -157,11 +208,6 @@ private:
                       const EffectAnchors* anchors);
     void addBuilding(const game::World& w, int side, int index, float lampK, double time, const EffectAnchors* anchors,
                      int redesigned, const SceneLight& light);  // redesigned: 1 = art-pack frame, 2 = 3D model, 3 = PS1 disc model (none)
-    void pool(float x, float y, float z, float reach, std::uint32_t rgb, float a, float prio = 1);
-    void cone(float x, float y, float z, float len, float dx, float dy, float spread, std::uint32_t rgb, float a,
-              float prio = 2, float width = 0, float dz = 0);
-    void flare(float x, float y, float z, float size, std::uint32_t rgb, float a, float pull = 14);
-
     SDL_Renderer* r_;
     const formats::Templates& t_;
     SDL_Texture* poolTex_ = nullptr;   // round, premultiplied (Light blend)
@@ -169,16 +215,8 @@ private:
     SDL_Texture* flareTex_ = nullptr;  // hot core + soft halo (additive)
     SDL_Texture* coneSoftTex_ = nullptr;  // soft beam (2D): apex at the left middle, no rim
     SDL_Texture* beamTex_ = nullptr;      // 3D light shaft (beamTexture)
-    bool soft_ = false;
     bool lightBlendOk_ = true;
     float boost_[3] = {1, 1, 1};
-    std::vector<Lamp> lamps_;
-    std::uint32_t curId_ = 0, ord_ = 0;  // Lamp::id of the object being added, its next lamp number
-    void beginObject(std::uint32_t id) {
-        curId_ = id;
-        ord_ = 0;
-    }
-    std::vector<Flare> flares_;
     std::vector<SDL_Vertex> vPool_, vCone_, vConeAdd_, vFlare_, vConeSoft_, vConeSoftAdd_;
     // Per unit / building type: 0 none, else a kind (scene_lights.cpp).
     std::vector<std::uint8_t> unitKind_, buildingKind_;

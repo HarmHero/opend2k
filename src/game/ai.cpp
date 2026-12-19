@@ -111,6 +111,26 @@ struct AiController {
     static std::ptrdiff_t go(int g) { return static_cast<std::ptrdiff_t>(kGroups) + g * static_cast<std::ptrdiff_t>(kGroupSize); }
     std::uint8_t gB(int g, int f) { return B(go(g) + f); }
     void gSB(int g, int f, int v) { SB(go(g) + f, v); }
+    // Large maps (docs/large-maps.md): a tile coordinate the CAI block keeps in a byte. On maps up to 255 exactly B / SB;
+    // above 255 the high byte lives in AiState::hi at the same offset.
+    std::uint8_t* hp(std::ptrdiff_t off) {
+        static std::uint8_t sink[8];
+        int sd = s;
+        while (off >= static_cast<std::ptrdiff_t>(kAiSize)) { off -= kAiSize; ++sd; }
+        while (off < 0) { off += kAiSize; --sd; }
+        if (sd < 0 || sd >= kMaxSides || off + 4 > static_cast<std::ptrdiff_t>(kAiSize)) {
+            std::memset(sink, 0, sizeof sink);
+            return sink;
+        }
+        return w.ai_[sd].hi.data() + off;
+    }
+    int C(std::ptrdiff_t off) { return w.coords().large() ? B(off) | (*hp(off) << 8) : B(off); }
+    void SC(std::ptrdiff_t off, int v) {
+        SB(off, v);
+        if (w.coords().large()) *hp(off) = static_cast<std::uint8_t>(v >> 8);
+    }
+    int gC(int g, int f) { return C(go(g) + f); }
+    void gSC(int g, int f, int v) { SC(go(g) + f, v); }
     std::uint32_t gD(int g, int f) { return D(go(g) + f); }
     void gSD(int g, int f, std::uint32_t v) { SD(go(g) + f, v); }
     std::uint16_t gW(int g, int f) { return W(go(g) + f); }
@@ -118,7 +138,7 @@ struct AiController {
 
     std::uint8_t side() const { return static_cast<std::uint8_t>(s); }
     // The Modern AI's army group (not original; never true with the rule off): MonitorGroups leaves it alone.
-    bool modernArmyGroup(int g) const { return w.modernAi_ && w.modernArmies_[s & 7].group == g; }
+    bool modernArmyGroup(int g) const { return w.modernAi_ && w.modernArmyOwnsGroup(s, g); }
     std::uint32_t credits() const { return static_cast<std::uint32_t>(S.spice + S.cash); }
     std::uint8_t dipl(int other) const { return w.diplomacy_[s & 7][other & 7]; }
     const formats::UnitTemplate& ut(const Unit& u) const { return T.units[u.type]; }
@@ -192,9 +212,9 @@ struct AiController {
 
     // ---------------- orders (Generate*Order) ----------------
     void moveOrder(int x, int y) {  // GenerateUnitMoveOrder 0x459xxx (order 0x13)
-        x &= 0xff;
-        y &= 0xff;
-        if (x >= w.width_ || y >= w.height_) return;  // DebugFatal "Invalid targetX/Y"
+        x = w.coords().t8(x);
+        y = w.coords().t8(y);
+        if (x < 0 || y < 0 || x >= w.width_ || y >= w.height_) return;  // DebugFatal "Invalid targetX/Y" (x < 0: large maps only)
         int n = 0;
         forUnits([&](Unit& u) {
             if (n < 64 && u.selected && u.state != UnitState::Dead) {
@@ -240,7 +260,11 @@ struct AiController {
         });
     }
     void deployOrder(int idx) { w.orders_.push_back({World::Order::Deploy, s, idx & 0xffff, 0, 0}); }
-    void unitPickOrder(int type) { w.orders_.push_back({World::Order::UnitPick, s, kNoIndex, type & 0xff, 0}); }
+    void unitPickOrder(int type) {
+        const bool local = w.separateUnit(type & 0xff);
+        const int id = local ? w.idleProducer(s, type & 0xff) : kNoIndex;
+        if (!local || id != kNoIndex) w.orders_.push_back({World::Order::UnitPick, s, id, type & 0xff, 0});
+    }
     void buildingPickOrder(int type) { w.orders_.push_back({World::Order::BuildingPick, s, kNoIndex, type & 0xff, 0}); }
     void buildingCancelOrder(int type) {
         // (the type is passed as a byte: an empty queue (-1) becomes 255 and matches nothing)
@@ -248,7 +272,7 @@ struct AiController {
     }
     void placeOrder(int type, int x, int y) {
         if (S.buildingQueue.type != (type & 0xff)) return;  // DebugFatal "Invalid buildingType"
-        w.orders_.push_back({World::Order::PlaceBuilding, s, kNoIndex, x & 0xff, y & 0xff, 0, type & 0xff});
+        w.orders_.push_back({World::Order::PlaceBuilding, s, kNoIndex, w.coords().t8(x), w.coords().t8(y), 0, type & 0xff});
     }
     void upgradeOrder(int group) { w.orders_.push_back({World::Order::UpgradePick, s, kNoIndex, group & 0xff, 0}); }
     void sellOrder(int idx) { w.orders_.push_back({World::Order::SellBuilding, s, idx, 0, 0}); }
@@ -326,8 +350,8 @@ struct AiController {
             }
         });
         if (n) { sx /= n; sy /= n; }
-        x = static_cast<std::uint8_t>(sx);
-        y = static_cast<std::uint8_t>(sy);
+        x = w.coords().t8(sx);
+        y = w.coords().t8(sy);
     }
     // MergeGroups 0x421710.
     void mergeGroups(int from, int to) {
@@ -361,7 +385,7 @@ struct AiController {
         bool near = true;
         forUnits([&](Unit& u) {
             if (u.groupId != static_cast<std::uint8_t>(g)) return;
-            const int dx = ((u.posX >> 16) / 32) - gB(g, gX), dy = ((u.posY >> 16) / 32) - gB(g, gY);
+            const int dx = ((u.posX >> 16) / 32) - gC(g, gX), dy = ((u.posY >> 16) / 32) - gC(g, gY);
             if (static_cast<std::uint32_t>(r * r) < static_cast<std::uint32_t>(dx * dx + dy * dy)) near = false;
         });
         return near;
@@ -395,29 +419,29 @@ struct AiController {
             for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
                 const Unit& u = S.units[i];
                 if (u.flags & unit_flags::kFlying) continue;
-                ox = static_cast<std::uint8_t>((u.posX >> 16) / 32);
-                if (ox > W - 1) ox = static_cast<std::uint8_t>(W - 1);
-                oy = static_cast<std::uint8_t>((u.posY >> 16) / 32);
-                if (oy > H - 1) oy = static_cast<std::uint8_t>(H - 1);
+                ox = w.coords().t8((u.posX >> 16) / 32);
+                if (ox > W - 1) ox = w.coords().t8(W - 1);
+                oy = w.coords().t8((u.posY >> 16) / 32);
+                if (oy > H - 1) oy = w.coords().t8(H - 1);
                 return;
             }
-            ox = static_cast<std::uint8_t>((S.baseMaxX - S.baseMinX) / 2 + S.baseMinX);
-            oy = static_cast<std::uint8_t>((S.baseMaxY - S.baseMinY) / 2 + S.baseMinY);
+            ox = w.coords().t8((S.baseMaxX - S.baseMinX) / 2 + S.baseMinX);
+            oy = w.coords().t8((S.baseMaxY - S.baseMinY) / 2 + S.baseMinY);
             return;
         }
         int ci = S.primaryBuilding[0];
         if ((ci & 0xffff) == 0xffff) ci = S.firstBuilding;
         const Building& c = S.buildings[ci % S.buildings.size()];
-        const int cx = ((c.posX >> 16) / 32) & 0xff, cy = ((c.posY >> 16) / 32) & 0xff;
+        const int cx = w.coords().t8((c.posX >> 16) / 32), cy = w.coords().t8((c.posY >> 16) / 32);
         int sx = 0, sy = 0, n = 0;
         forBuildings([&](Building& b) {
-            const int bx = ((b.posX >> 16) / 32) & 0xff, by = ((b.posY >> 16) / 32) & 0xff;
+            const int bx = w.coords().t8((b.posX >> 16) / 32), by = w.coords().t8((b.posY >> 16) / 32);
             if ((cx - bx) * (cx - bx) + (cy - by) * (cy - by) < 100) { sx += bx; sy += by; ++n; }
         });
-        if (n == 0) { ox = static_cast<std::uint8_t>(cx); oy = static_cast<std::uint8_t>(cy); }
-        else { ox = static_cast<std::uint8_t>(sx / n); oy = static_cast<std::uint8_t>(sy / n); }
-        if (ox > W - 1) ox = static_cast<std::uint8_t>(W - 1);
-        if (oy > H - 1) oy = static_cast<std::uint8_t>(H - 1);
+        if (n == 0) { ox = w.coords().t8(cx); oy = w.coords().t8(cy); }
+        else { ox = w.coords().t8(sx / n); oy = w.coords().t8(sy / n); }
+        if (ox > W - 1) ox = w.coords().t8(W - 1);
+        if (oy > H - 1) oy = w.coords().t8(H - 1);
     }
     // GetBestBasePosition 0x41e180 (remembers the first non-zero result at +0x24/+0x28).
     void bestBasePosition(int& x, int& y) {
@@ -429,8 +453,8 @@ struct AiController {
             SD(0x24, static_cast<std::uint32_t>(x));
             SD(0x28, static_cast<std::uint32_t>(y));
         }
-        if (x >= w.width_ - 1) x = static_cast<std::uint8_t>(w.width_ - 1);
-        if (y >= w.height_ - 1) y = static_cast<std::uint8_t>(w.height_ - 1);
+        if (x >= w.width_ - 1) x = w.coords().t8(w.width_ - 1);
+        if (y >= w.height_ - 1) y = w.coords().t8(w.height_ - 1);
     }
 
     // ---------------- group operations ----------------
@@ -439,15 +463,15 @@ struct AiController {
     void sendGroupToPoint(int x, int y, int g) {  // 0x41e3c0
         clearUnits();
         selectGroup(g, true);
-        gSB(g, gX, x);
-        gSB(g, gY, y);
+        gSC(g, gX, x);
+        gSC(g, gY, y);
         moveOrder(x, y);
     }
     void returnToBase(int g) {  // 0x41e340
         int x, y;
         bestBasePosition(x, y);
-        gSB(g, gX, x);
-        gSB(g, gY, y);
+        gSC(g, gX, x);
+        gSC(g, gY, y);
         gSB(g, gTask, kTaskReturn);
         gSB(g, gSub, 1);
         gSW(g, gTargetIndex, 0xffff);
@@ -514,6 +538,7 @@ struct AiController {
     bool buildStuck();                     // 0x41f5c0
     void pickNextPiece();                  // 0x41f560
     void placeBuiltBuilding();             // CAI_PlaceBuiltBuilding 0x41ef30
+    bool expandProduction(int type) const;
     int bestBuildingToBuild();             // 0x420d50
     bool needBuilding(int group);          // 0x4218e0
     bool findNewPosition(int& x, int& y, int type);       // 0x421950
@@ -574,7 +599,7 @@ void AiController::commence(int g) {
     switch (gB(g, gTask)) {
     case kTaskAttackBuilding: case kTaskEngineers: case kTaskSaboteur:
         if (gB(g, gSub) > 6 && gB(g, gSub) < 9) {
-            moveOrder(gB(g, gX), gB(g, gY));
+            moveOrder(gC(g, gX), gC(g, gY));
             return;
         }
         if (gW(g, gTargetIndex) != 0xffff) attackBuildingOrder(gB(g, gTargetSide), gW(g, gTargetIndex));
@@ -586,9 +611,9 @@ void AiController::commence(int g) {
     case kTaskReturn: {
         int x, y;
         bestBasePosition(x, y);
-        gSB(g, gX, x);
-        gSB(g, gY, y);
-        sendGroupToPoint(gB(g, gX), y, g);
+        gSC(g, gX, x);
+        gSC(g, gY, y);
+        sendGroupToPoint(gC(g, gX), y, g);
         return;
     }
     case kTaskHunt: {
@@ -596,14 +621,14 @@ void AiController::commence(int g) {
         if (gW(g, gTargetIndex) == 0xffff) {
             int x, y;
             groupAverage(g, x, y);
-            gSB(g, gX, x);
-            gSB(g, gY, y);
+            gSC(g, gX, x);
+            gSC(g, gY, y);
             int idx, ts;
-            x = gB(g, gX);
-            y = gB(g, gY);
+            x = gC(g, gX);
+            y = gC(g, gY);
             idx = gW(g, gTargetIndex);
             ts = gB(g, gTargetSide);
-            if (nearestHostileThing(x, y, idx, ts)) { gSB(g, gX, x); gSB(g, gY, y); }
+            if (nearestHostileThing(x, y, idx, ts)) { gSC(g, gX, x); gSC(g, gY, y); }
             gSW(g, gTargetIndex, idx);
             gSB(g, gTargetSide, ts);
             if (gW(g, gTargetIndex) == 0xffff) return;
@@ -629,7 +654,7 @@ const Building* AiController::bestBuilding(int tside, int x, int y, float weight
         const double f = randFactorUnsigned(B(0xf6c), 0x2d7) * F(0x121c + b.type * 4);
         const float pri = static_cast<float>(f);
         if (fpuC3(f, 0.0) || c.size() >= 199) continue;
-        const int dx = (x & 0xff) - posTile(b.posX), dy = (y & 0xff) - posTile(b.posY);
+        const int dx = w.coords().t8(x) - posTile(b.posX), dy = w.coords().t8(y) - posTile(b.posY);
         const std::uint32_t d = x87Ftol(std::sqrt(static_cast<double>(dx * dx + dy * dy)));
         if (d < minD) minD = d;
         if (maxD < d) maxD = d;
@@ -654,7 +679,7 @@ const Unit* AiController::bestUnit(int tside, int x, int y) {
         const Unit& u = ts.units[i];
         const float pri = F(0x1bd8 + u.type * 4);
         if (!fpuC0(best, pri)) continue;
-        const int dx = (x & 0xff) - posTile(u.posX), dy = (y & 0xff) - posTile(u.posY);
+        const int dx = w.coords().t8(x) - posTile(u.posX), dy = w.coords().t8(y) - posTile(u.posY);
         const std::uint32_t d = x87Ftol(std::sqrt(static_cast<double>(dx * dx + dy * dy)));
         best = static_cast<double>(d) * F(0xf60) + pri;
         r = &u;
@@ -672,8 +697,8 @@ bool AiController::attackBestBuilding(int g, int tside, int x, int y) {
     if (b) {
         gSW(g, gTargetIndex, b->index);
         gSB(g, gTargetSide, tside);
-        gSB(g, gX, (b->posX >> 16) / 32);
-        gSB(g, gY, (b->posY >> 16) / 32);
+        gSC(g, gX, (b->posX >> 16) / 32);
+        gSC(g, gY, (b->posY >> 16) / 32);
         gSB(g, gSub, 2);
         gSD(g, gTries, 0);
         gSB(g, gTask, kTaskAttackBuilding);
@@ -697,8 +722,8 @@ bool AiController::attackBestUnit(int g, int tside, int x, int y) {
     if (u) {
         gSW(g, gTargetIndex, u->index);
         gSB(g, gTargetSide, tside);
-        gSB(g, gX, (u->posX >> 16) / 32);
-        gSB(g, gY, (u->posY >> 16) / 32);
+        gSC(g, gX, (u->posX >> 16) / 32);
+        gSC(g, gY, (u->posY >> 16) / 32);
         gSB(g, gSub, 2);
         gSD(g, gTries, 0);
         gSB(g, gTask, kTaskAttackUnit);
@@ -761,13 +786,13 @@ bool AiController::nearestHostileThing(int& x, int& y, int& idx, int& tside) {
             const Building& b = os.buildings[i];
             const auto& t = T.buildings[b.type];
             if (b.state == 17 || t.specialBehavior == building_behaviour::kWall || t.buildingGroup == gid(9)) continue;
-            const int dx = (x & 0xff) - (b.posX >> 16) / 32, dy = (y & 0xff) - (b.posY >> 16) / 32;
+            const int dx = w.coords().t8(x) - (b.posX >> 16) / 32, dy = w.coords().t8(y) - (b.posY >> 16) / 32;
             const std::uint32_t d = static_cast<std::uint32_t>(dx * dx + dy * dy);
             if (d < best) {
                 idx = b.index;
                 tside = o;  // (the original stores the loop counter here; equal to o)
-                fx = ((b.posX >> 16) / 32) & 0xff;
-                fy = ((b.posY >> 16) / 32) & 0xff;
+                fx = w.coords().t8((b.posX >> 16) / 32);
+                fy = w.coords().t8((b.posY >> 16) / 32);
                 best = d;
             }
         }
@@ -777,14 +802,14 @@ bool AiController::nearestHostileThing(int& x, int& y, int& idx, int& tside) {
                 (u.flags & 0x400144))
                 continue;
             const int ux = posTile(u.posX), uy = posTile(u.posY);
-            const int dx = (x & 0xff) - ux, dy = (y & 0xff) - uy;
+            const int dx = w.coords().t8(x) - ux, dy = w.coords().t8(y) - uy;
             const std::uint32_t d = static_cast<std::uint32_t>(dx * dx + dy * dy);
             if (d < best) {
                 found = true;
                 idx = u.index;
-                fx = ux & 0xff;
+                fx = w.coords().t8(ux);
                 tside = o;
-                fy = uy & 0xff;
+                fy = w.coords().t8(uy);
                 best = d;
             }
         }
@@ -907,7 +932,7 @@ bool AiController::doStopStartStuff(int g, int mod, bool retarget) {
                     clearUnits();
                     selectUnit(u.index);
                     if (u.state == UnitState::Idle) {
-                        int x = posTile(u.posX) & 0xff, y = posTile(u.posY) & 0xff;
+                        int x = w.coords().t8(posTile(u.posX)), y = w.coords().t8(posTile(u.posY));
                         w.findDriveOnTileNear(s, x, y);
                         moveOrder(x, y);
                         did = true;
@@ -986,7 +1011,7 @@ bool AiController::sendNearestUnit(int g, int x, int y) {
     forUnits([&](Unit& u) {
         if (u.groupId != static_cast<std::uint8_t>(g)) return;
         const std::uint8_t ci = ut(u).isInfantry;
-        const int dx = posTile(u.posX) - (x & 0xff), dy = posTile(u.posY) - (y & 0xff);
+        const int dx = posTile(u.posX) - w.coords().t8(x), dy = posTile(u.posY) - w.coords().t8(y);
         const std::uint32_t d = static_cast<std::uint32_t>(dx * dx + dy * dy);
         if ((d < bd && u.state == UnitState::Idle && ci == inf) || (ci != 0 && inf == 0)) {
             best = &u;
@@ -1019,14 +1044,19 @@ bool AiController::attackBuildingWithPart(int g, int idx, int tside, int pct) {
 }
 
 void AiController::enemyBaseWaypoint(int& x, int& y, int tx, int ty) {
-    int ang = atan4096((x & 0xff) - (tx & 0xff), (ty & 0xff) - (y & 0xff)) + 0x40;
+    int ang = atan4096(w.coords().t8(x) - w.coords().t8(tx), w.coords().t8(ty) - w.coords().t8(y)) + 0x40;
     ang %= 0x1000;  // signed remainder
     rnd();          // (result unused)
-    x = tx & 0xff;
-    y = ty & 0xff;
+    x = w.coords().t8(tx);
+    y = w.coords().t8(ty);
     const int dir = (static_cast<std::uint8_t>(static_cast<std::int8_t>(ang / 128) - 2)) & 0x1f;
     const std::int32_t sx = sinTable(dir, 352), cy = cosTable(dir, 352);
     // One step (NoHostileUnitsWithinRange 0x420c60 always returns 1).
+    if (w.coords().large()) {  // maps above 255: plain integers, clamped to the map
+        x = std::clamp(x - static_cast<std::int8_t>(sx / 0x10000), 0, w.width_ - 1);
+        y = std::clamp(y - static_cast<std::int8_t>(cy / 0x10000), 0, w.height_ - 1);
+        return;
+    }
     x = static_cast<std::uint8_t>(x - static_cast<std::int8_t>(sx / 0x10000));
     y = static_cast<std::uint8_t>(y - static_cast<std::int8_t>(cy / 0x10000));
     if (x < 0xc1) { if (x > w.width_ - 1) x = static_cast<std::uint8_t>(w.width_ - 1); }
@@ -1082,8 +1112,8 @@ void AiController::monitorGroups(int phase) {
         huntMode(g, false);
         int x, y;
         groupAverage(g, x, y);
-        gSB(g, gX, x);
-        gSB(g, gY, y);
+        gSC(g, gX, x);
+        gSC(g, gY, y);
         gSB(g, gUsed, 1);
     }
     if (gD(g, gStrength) == 0 && g != B(0x1d3c) && gB(g, gUsed) && g != B(0x1d07)) {
@@ -1101,8 +1131,8 @@ void AiController::monitorGroups(int phase) {
         gSW(g, gTargetIndex, 0xffff);
         int x, y;
         groupAverage(g, x, y);
-        gSB(g, gX, x);
-        gSB(g, gY, y);
+        gSC(g, gX, x);
+        gSC(g, gY, y);
     };
     switch (task) {
     case 3: case 4:
@@ -1173,9 +1203,9 @@ void AiController::monitorGroups(int phase) {
         if (gD(g, gTime) == 0) returnToBase(g);
         if (gD(g, gCounter) > 10) doStopStartStuff(g, 8, true);
         if (gB(g, gSub) == 4) {
-            int x = gB(g, gX), y = gB(g, gY), idx = gW(g, gTargetIndex), ts = gB(g, gTargetSide);
+            int x = gC(g, gX), y = gC(g, gY), idx = gW(g, gTargetIndex), ts = gB(g, gTargetSide);
             const bool f = nearestHostileThing(x, y, idx, ts);
-            if (f) { gSB(g, gX, x); gSB(g, gY, y); }
+            if (f) { gSC(g, gX, x); gSC(g, gY, y); }
             gSW(g, gTargetIndex, idx);
             gSB(g, gTargetSide, ts);
             if (f) {
@@ -1197,7 +1227,7 @@ void AiController::monitorGroups(int phase) {
         const bool busy = recentlyInAction(g);
         bool wander = false;
         if (!busy) {
-            if ((rnd() & 1) == 0 && B(ar + 3) != B(ar + 2)) wander = true;
+            if ((rnd() & 1) == 0 && C(ar + 3) != C(ar + 2)) wander = true;
         }
         if (wander) {
             for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
@@ -1208,7 +1238,7 @@ void AiController::monitorGroups(int phase) {
                 if (u.groupId != static_cast<std::uint8_t>(g)) continue;
                 if (!(u.state == UnitState::Idle || u.state == UnitState::Guarding)) continue;
                 if (!((rnd() & 0x7f) == 0 || u.lastMoved > 200 || outside)) continue;
-                const int ax0 = B(ar), ax1 = B(ar + 1), ay0 = B(ar + 2), ay1 = B(ar + 3);
+                const int ax0 = C(ar), ax1 = C(ar + 1), ay0 = C(ar + 2), ay1 = C(ar + 3);
                 const std::uint32_t r1 = rnd();
                 const int x = static_cast<int>(r1 % static_cast<std::uint32_t>(ax1 - ax0 ? ax1 - ax0 : 1)) + ax0;
                 const std::uint32_t r2 = rnd();
@@ -1224,8 +1254,8 @@ void AiController::monitorGroups(int phase) {
                 }
             }
         } else {
-            const int ax0 = std::max(B(ar) - 4, 0), ax1 = std::min(B(ar + 1) + 4, w.width_ - 1);
-            const int ay0 = std::max(B(ar + 2) - 4, 0), ay1 = std::min(B(ar + 3) + 4, w.height_ - 1);
+            const int ax0 = std::max(C(ar) - 4, 0), ax1 = std::min(C(ar + 1) + 4, w.width_ - 1);
+            const int ay0 = std::max(C(ar + 2) - 4, 0), ay1 = std::min(C(ar + 3) + 4, w.height_ - 1);
             for (int pass = 0; pass < 4; ++pass)
                 for (int y = ay0; y < ay1; ++y)
                     for (int x = ax0; x < ax1; ++x) {
@@ -1262,12 +1292,12 @@ void AiController::monitorGroups(int phase) {
             if (baseArea) SB(0x1d1d, enemySeen ? 1 : 0);
             if (baseArea && (w.gameTicks_ & 0xe0) == 0) {
                 if (B(0x1d07) == 0xff) SB(0x1d07, g);
-                SB(ar + 2, S.baseMinY);
-                SB(ar + 3, S.baseMaxY);
-                SB(ar + 0, S.baseMinX);
-                SB(ar + 1, S.baseMaxX);
+                SC(ar + 2, S.baseMinY);
+                SC(ar + 3, S.baseMaxY);
+                SC(ar + 0, S.baseMinX);
+                SC(ar + 1, S.baseMaxX);
                 if (S.firstBuilding != -1) {
-                    const int area = (B(ar + 3) - B(ar + 2)) * (B(ar + 1) - B(ar + 0));
+                    const int area = (C(ar + 3) - C(ar + 2)) * (C(ar + 1) - C(ar + 0));
                     SD(ar + 8, x87Ftol(std::sqrt(static_cast<double>(area)) * static_cast<double>(D(0xf5c))));
                     return;
                 }
@@ -1285,7 +1315,7 @@ void AiController::monitorGroups(int phase) {
             int ox, oy, osd, oi;
             const bool f = w.findNearestEnemy(first->posX >> 16, first->posY >> 16, s, 0xc0, ox, oy, osd, oi, 9, -1,
                                               false, false, true);
-            const int dx = posTile(first->posX) - gB(g, gX), dy = posTile(first->posY) - gB(g, gY);
+            const int dx = posTile(first->posX) - gC(g, gX), dy = posTile(first->posY) - gC(g, gY);
             if ((first->lastAttacked < 10 || static_cast<std::uint32_t>(dx * dx + dy * dy) < 0x40 || f) &&
                 first->byte29 == 0xa0 && !(first->flags & unit_flags::kStealth))
                 first->flags |= unit_flags::kStealth;
@@ -1311,7 +1341,7 @@ void AiController::monitorGroups(int phase) {
                     attackBestBuilding(g, ts, x, y);
                     gSD(g, gCounter, 0);
                     gSB(g, gSub, 8);
-                    enemyBaseWaypoint(x, y, gB(g, gX), gB(g, gY));
+                    enemyBaseWaypoint(x, y, gC(g, gX), gC(g, gY));
                     sendGroupToPoint(x, y, g);
                     return;
                 }
@@ -1369,7 +1399,7 @@ void AiController::buyUnitsFromStarport() {
     // The original takes at most 6 types (its picks past 6 units are refused by ModelStarportPick). "Starport order
     // limit" (not original): with a larger limit all 8 types may be taken; World::starportPick still refuses every
     // pick past the limit, so the AI never orders more than a player could.
-    const int maxTypes = w.starportOrderCap() <= 6 ? 6 : 8;
+    const int maxTypes = w.starportOrderCap(s) <= 6 ? 6 : 8;
     const int mcv = gid(group_ids::kMcv);
     for (int t : S.starportTypes) {
         if (t < 0 || t >= formats::kMaxUnitTypes) continue;  // (vanilla always lists 8 types)
@@ -1505,8 +1535,8 @@ void AiController::groupNewUnits(int baseGroup, bool force) {
                 setGroupToGuard(rg);
             } else if (mode == 1) {
                 if (last) {
-                    gSB(rg, gX, posTile(last->posX));
-                    gSB(rg, gY, posTile(last->posY));
+                    gSC(rg, gX, posTile(last->posX));
+                    gSC(rg, gY, posTile(last->posY));
                     gSW(rg, gTargetIndex, 0xffff);
                     gSB(rg, gTargetSide, 0);
                     gSD(rg, gTime, 10000);
@@ -1546,8 +1576,8 @@ void AiController::doFremen(bool force) {
     gSB(g, gTask, kTaskAttackBuilding);
     gSW(g, gTargetIndex, b->index);
     gSB(g, gTargetSide, ts);
-    gSB(g, gX, (b->posX >> 16) / 32);
-    gSB(g, gY, (b->posY >> 16) / 32);
+    gSC(g, gX, (b->posX >> 16) / 32);
+    gSC(g, gY, (b->posY >> 16) / 32);
     gSB(g, gSub, 2);
     gSD(g, gTries, 0);
     gSD(g, gStrength, groupStrength(g, gB(g, gTask)));
@@ -1579,8 +1609,8 @@ void AiController::doSaboteur(bool force) {
     gSB(g, gTask, kTaskSaboteur);
     gSW(g, gTargetIndex, b->index);
     gSB(g, gTargetSide, ts);
-    gSB(g, gX, (b->posX >> 16) / 32);
-    gSB(g, gY, (b->posY >> 16) / 32);
+    gSC(g, gX, (b->posX >> 16) / 32);
+    gSC(g, gY, (b->posY >> 16) / 32);
     gSB(g, gSub, 2);
     gSD(g, gTries, 0);
     gSD(g, gStrength, 100);
@@ -1683,7 +1713,10 @@ void AiController::doBuildUnits() {
     const int t = findBestUnitToBuild();
     if (t == -1 || !canBuildUnit(t)) return;
     int a1, a2, a3, a4;
-    if (w.findUnitExitBuilding(t, s, a1, a2, a3, a4, true)) unitPickOrder(t);
+    // For independent lines canBuildUnit already found an open exit.
+    // A blocked primary must not veto an idle secondary factory.
+    if ((w.modernAi_ && w.skirmish && w.separateUnit(t)) || w.findUnitExitBuilding(t, s, a1, a2, a3, a4, true))
+        unitPickOrder(t);
 }
 
 void AiController::doBuildCarryalls() {
@@ -1719,6 +1752,9 @@ void AiController::doOverrides() {
     });
     SB(9, 1);
     if (repairing || credits() >= 400) return;
+    // "AI: Modern" (not original): no low-power sale; the Modern AI keeps its base and builds power instead.
+    // (protocol 44: a Modern AI behaviour change)
+    if (w.modernAi_) return;
     Building* pick = nullptr;
     for (int i = S.firstBuilding; i != -1 && !pick; i = S.nextObject(i))
         if (T.buildings[S.buildings[i].type].requireEnoughPower) pick = &S.buildings[i];
@@ -1760,7 +1796,7 @@ bool AiController::placeToMoveTo(int x0, int y0, int x1, int y1, int r, int& ox,
         x += kSpiralDx[dir];
         y += kSpiralDy[dir];
         if (x >= 0 && y >= 0 && x < w.width_ && y < w.height_ &&
-            (x < (x0 & 0xff) || y < (y0 & 0xff) || (x1 & 0xff) < x || (y1 & 0xff) < y) &&
+            (x < w.coords().t8(x0) || y < w.coords().t8(y0) || w.coords().t8(x1) < x || w.coords().t8(y1) < y) &&
             (w.cell(x, y).flags & 0x63f8) == 0x6000) {
             ox = x;
             oy = y;
@@ -1776,10 +1812,10 @@ bool AiController::placeToMoveTo(int x0, int y0, int x1, int y1, int r, int& ox,
 }
 
 bool AiController::kickUnitsOutOfArea(int x0, int y0, int x1, int y1, const Unit* except) {
-    x0 &= 0xff; y0 &= 0xff; x1 &= 0xff; y1 &= 0xff;
+    x0 = w.coords().t8(x0); y0 = w.coords().t8(y0); x1 = w.coords().t8(x1); y1 = w.coords().t8(y1);
     for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
         Unit& u = S.units[i];
-        const int ux = posTile(u.posX) & 0xff, uy = posTile(u.posY) & 0xff;
+        const int ux = w.coords().t8(posTile(u.posX)), uy = w.coords().t8(posTile(u.posY));
         if (x0 <= ux && ux <= x1 && y0 <= uy && uy <= y1 && &u != except && w.unitCanTakeOrders(&u, false) &&
             (u.state == UnitState::Idle || u.state == UnitState::Guarding)) {
             clearUnits();
@@ -1842,7 +1878,7 @@ void AiController::monitorHarvesters() {
             if (T.units[at.type].isInfantry && w.unitCanTakeOrders(&u, false) && u.state != UnitState::Dead) {
                 clearUnits();
                 u.selected = true;
-                moveOrder(posTile(at.posX) & 0xff, posTile(at.posY) & 0xff);
+                moveOrder(w.coords().t8(posTile(at.posX)), w.coords().t8(posTile(at.posY)));
             }
         }
         if (t.specialBehavior == behaviour::kHarvester && !(u.flags & unit_flags::kCarried)) {
@@ -1889,8 +1925,8 @@ std::uint32_t AiController::canAIPlaceBuilding(int type, int x, int y) {
     std::uint8_t fl = 0;
     bool outside = false, ok = true;
     std::uint32_t freeCount = 0, bit = 1;
-    x &= 0xff;
-    y &= 0xff;
+    x = w.coords().t8(x);
+    y = w.coords().t8(y);
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 4; ++c, bit <<= 1) {
             if (!(mask & bit)) continue;
@@ -1924,8 +1960,8 @@ bool AiController::canAIPlaceConcrete(int type, int x, int y) {
     const std::uint32_t mask = bt(type).tilesOccupiedSolid;
     std::uint8_t fl = 0;
     std::uint32_t bit = 1;
-    x &= 0xff;
-    y &= 0xff;
+    x = w.coords().t8(x);
+    y = w.coords().t8(y);
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 4; ++c, bit <<= 1) {
             const int tx = x + c, ty = y + r;
@@ -1949,8 +1985,8 @@ bool AiController::canAIPlaceConcrete(int type, int x, int y) {
 }
 
 bool AiController::concreteAlready(int x, int y) {
-    x &= 0xff;
-    y &= 0xff;
+    x = w.coords().t8(x);
+    y = w.coords().t8(y);
     if (x >= w.width_ - 2 || y >= w.height_ - 2) return false;
     bool all = true;
     for (int yy = y; yy < y + 2; ++yy)
@@ -1965,7 +2001,7 @@ bool AiController::noFriendlyUnits(int type, int x, int y) {
     bool r = true;
     for (int rr = 0; rr < 4; ++rr)
         for (int c = 0; c < 4; ++c, bit <<= 1) {
-            const int tx = c + (x & 0xff), ty = (y & 0xff) + rr;
+            const int tx = c + w.coords().t8(x), ty = w.coords().t8(y) + rr;
             if (!(mask & bit) || tx >= w.width_ || ty >= w.height_) continue;
             const std::uint32_t f = w.cell(tx, ty).flags;
             if ((f & cell_flags::kBuildOn) && (f & 0x3f8) && static_cast<int>(f & 7) == s) r = false;
@@ -2000,8 +2036,8 @@ bool AiController::findNewPosition(int& ox, int& oy, int type) {
     for (int i = 0; i < B(0xf0c); ++i) {
         const std::ptrdiff_t e = static_cast<std::ptrdiff_t>(kInitPos) + i * 16;
         if (B(e + 0xd) == 0 && B(e + 0xc) == (type & 0xff)) {
-            lx = B(e);
-            ly = B(e + 1);
+            lx = C(e);
+            ly = C(e + 1);
             if (canAIPlaceBuilding(type, lx, ly)) { found = true; ox = lx; oy = ly; }
         }
     }
@@ -2011,7 +2047,7 @@ bool AiController::findNewPosition(int& ox, int& oy, int type) {
         const std::ptrdiff_t e = static_cast<std::ptrdiff_t>(kInitPos) + i * 16;
         if (B(e + 0xd) == 0 && B(e + 0xc) == (type & 0xff)) {
             findAlternativePlace(lx, ly);
-            if (canAIPlaceBuilding(type, lx, ly)) { r = true; ox = lx & 0xff; oy = ly & 0xff; }
+            if (canAIPlaceBuilding(type, lx, ly)) { r = true; ox = w.coords().t8(lx); oy = w.coords().t8(ly); }
         }
     }
     return r;
@@ -2019,21 +2055,46 @@ bool AiController::findNewPosition(int& ox, int& oy, int type) {
 
 bool AiController::findRandomPosition(int& ox, int& oy, int type, int tries) {
     if (S.firstBuilding == -1) return false;
-    const int x0 = (S.baseMinX - 4 < 1) ? 0 : (S.baseMinX - 4) & 0xff;
-    const int y0 = (S.baseMinY - 4 < 1) ? 0 : (S.baseMinY - 4) & 0xff;
-    const int x1 = std::min(S.baseMaxX + 2, w.width_ - 1) & 0xff;
-    const int y1 = std::min(S.baseMaxY + 2, w.height_ - 1) & 0xff;
+    const int x0 = (S.baseMinX - 4 < 1) ? 0 : w.coords().t8(S.baseMinX - 4);
+    const int y0 = (S.baseMinY - 4 < 1) ? 0 : w.coords().t8(S.baseMinY - 4);
+    const int x1 = w.coords().t8(std::min(S.baseMaxX + 2, w.width_ - 1));
+    const int y1 = w.coords().t8(std::min(S.baseMaxY + 2, w.height_ - 1));
     std::uint32_t best = 0;
     for (int k = tries & 0xff; k != 0; --k) {
         const std::uint32_t dx = static_cast<std::uint32_t>(x1 - x0), dy = static_cast<std::uint32_t>(y1 - y0);
         const std::uint32_t r1 = rnd();
-        const int x = static_cast<std::uint8_t>((dx ? r1 % dx : 0) + x0);
+        const int x = w.coords().t8((dx ? r1 % dx : 0) + x0);
         const std::uint32_t r2 = rnd();
-        const int y = static_cast<std::uint8_t>((dy ? r2 % dy : 0) + y0);
+        const int y = w.coords().t8((dy ? r2 % dy : 0) + y0);
         const std::uint32_t v = canAIPlaceBuilding(type, x, y);
         if (best < v) { ox = x; oy = y; best = v; }
     }
     return best != 0;
+}
+
+// Modern skirmishes with independent queues. The stock plan stops at
+// one of each. Only buy a second line for a working, supplied base.
+bool AiController::expandProduction(int type) const {
+    const auto& b = bt(type);
+    const int g = b.buildingGroup;
+    const bool infantry = g == gid(group_ids::kBarracksQueue);
+    if (!infantry && g != gid(group_ids::kLightFactoryQueue) && g != gid(group_ids::kHeavyFactoryQueue)) return false;
+    if (!groupCount(gid(group_ids::kRefinery)) || !S.harvesterCount ||
+        S.powerDemand + std::max<int>(0, b.powerConsumption) > S.powerOutput) return false;
+    // Do not spend the opening vehicle budget on more infantry.
+    if (infantry && !groupCount(gid(group_ids::kHeavyFactoryQueue)) && !groupCount(gid(group_ids::kLightFactoryQueue)))
+        for (int id : S.buildingIcons)
+            if (bt(id).buildingGroup == gid(group_ids::kHeavyFactoryQueue) ||
+                bt(id).buildingGroup == gid(group_ids::kLightFactoryQueue)) return false;
+    for (const auto& line : w.factoryLines(s)) {
+        const auto& q = line.head;
+        if (q.type < 0 || q.onHold || !q.progress || q.progress >= kBuildDone || !w.productionBuilding(s, line.factory))
+            continue;
+        if (bt(S.buildings[line.factory].type).buildingGroup != g) continue;
+        // Budget for the building and one order on each line.
+        return credits() >= w.buildingCost(type, 0, s) + 2 * w.unitCost(q.type, s);
+    }
+    return false;
 }
 
 int AiController::bestBuildingToBuild() {
@@ -2042,8 +2103,12 @@ int AiController::bestBuildingToBuild() {
     for (int t : S.buildingIcons) {
         const int g = T.buildings[t].buildingGroup;
         const std::uint32_t cnt = groupCount(g);
-        const float f = static_cast<float>(static_cast<double>(static_cast<std::int32_t>(cnt + 1)) / F(0x16cc + g * 4));
-        if ((D(0x1068) < credits() || B(9) != 0) && fpuC0(f, best) && cnt < D(0x185c + g * 4) &&
+        const auto limit = D(0x185c + g * 4);
+        const bool extra = w.modernAi_ && w.factoryQueues_ && w.skirmish && B(3) && cnt == 1 && limit == 1 &&
+                           F(0x16cc + g * 4) > 0 && expandProduction(t);
+        const int weight = extra && g != gid(group_ids::kBarracksQueue) ? 1 : static_cast<int>(cnt + 1);
+        const float f = static_cast<float>(static_cast<double>(weight) / F(0x16cc + g * 4));
+        if ((D(0x1068) < credits() || B(9) != 0) && fpuC0(f, best) && (cnt < limit || extra) &&
             T.buildings[w.sideVersionOfBuilding(S, g, false) & 0xff].specialBehavior != building_behaviour::kConcrete &&
             (B(3) != 0 || needBuilding(g))) {
             pick = g;
@@ -2078,7 +2143,7 @@ void AiController::pickNextPiece() {
 
 void AiController::placeBuiltBuilding() {
     const int conc = S.buildingIcons.empty() ? 0xff : (S.buildingIcons[0] & 0xff);
-    const int bx = B(0x1d47), by = B(0x1d48);
+    const int bx = C(0x1d47), by = C(0x1d48);
     if (B(0x1d50) == 0) {
         if (canAIPlaceBuilding(B(0x1d4a), bx, by)) {
             if (S.buildingQueue.type == B(0x1d4a) && !S.buildingQueue.placing) {
@@ -2097,8 +2162,8 @@ void AiController::placeBuiltBuilding() {
         if (c < 0x33) return;
         int nx, ny;
         if (findRandomPosition(nx, ny, B(0x1d4a), 8)) {
-            SB(0x1d47, nx);
-            SB(0x1d48, ny);
+            SC(0x1d47, nx);
+            SC(0x1d48, ny);
         }
         return;
     }
@@ -2142,30 +2207,39 @@ void AiController::rebuildBuildings() {
         int x = 0, y = 0;
         const bool ok = B(3) == 0 ? findNewPosition(x, y, type) : findRandomPosition(x, y, type, 8);
         if (!ok || S.buildingQueue.type != -1) return;
-        SB(0x1d47, x);
-        SB(0x1d48, y);
+        SC(0x1d47, x);
+        SC(0x1d48, y);
         SB(0x1d4a, type);
         SB(0x1d49, 1);
         SD(0x1d4c, 0);
-        buildingPickOrder(conc);
-        SB(0x1d50, 1);
-        SD(0xf2c, static_cast<std::uint32_t>(x & 0xff));
-        SD(0xf34, static_cast<std::uint32_t>((x & 0xff) + 2));
-        SD(0xf30, static_cast<std::uint32_t>(y & 0xff));
-        SD(0xf38, static_cast<std::uint32_t>((y & 0xff) + 2));
+        if (w.noBuildingDecay_) {  // not original: "Concrete: Not needed" - no slabs first, the building itself
+            buildingPickOrder(type);
+            SB(0x1d50, 0);
+        } else {
+            buildingPickOrder(conc);
+            SB(0x1d50, 1);
+        }
+        SD(0xf2c, static_cast<std::uint32_t>(w.coords().t8(x)));
+        SD(0xf34, static_cast<std::uint32_t>(w.coords().t8(x) + 2));
+        SD(0xf30, static_cast<std::uint32_t>(w.coords().t8(y)));
+        SD(0xf38, static_cast<std::uint32_t>(w.coords().t8(y) + 2));
         const auto& t = bt(type);
+        const bool slabs = !w.noBuildingDecay_;  // (the area to clear still grows; only the slab bits are skipped)
         if (t.artWidth > 0x40) {
-            SB(0x1d50, B(0x1d50) | 2);
+            if (slabs) SB(0x1d50, B(0x1d50) | 2);
             SD(0xf34, D(0xf34) + 2);
         }
         if (t.artHeight > 0x40) {
-            SB(0x1d50, B(0x1d50) | 4);
+            if (slabs) SB(0x1d50, B(0x1d50) | 4);
             SD(0xf38, D(0xf38) + 2);
-            if (t.artWidth > 0x40) SB(0x1d50, B(0x1d50) | 8);
+            if (t.artWidth > 0x40 && slabs) SB(0x1d50, B(0x1d50) | 8);
         }
         return;
     }
-    kickUnitsOutOfArea(B(0xf2c), B(0xf30), B(0xf34), B(0xf38), nullptr);
+    if (w.coords().large())  // maps above 255: the whole stored values (the original reads their low bytes)
+        kickUnitsOutOfArea(int(D(0xf2c)), int(D(0xf30)), int(D(0xf34)), int(D(0xf38)), nullptr);
+    else
+        kickUnitsOutOfArea(B(0xf2c), B(0xf30), B(0xf34), B(0xf38), nullptr);
     if (buildStuck()) return;
     if (S.buildingQueue.type != -1 && S.buildingQueue.progress == kBuildDone && !S.buildingQueue.placing)
         placeBuiltBuilding();
@@ -2181,8 +2255,8 @@ void AiController::getInitialBuildingPositions() {
         if (t.specialBehavior == building_behaviour::kWall) return;
         const std::ptrdiff_t e = static_cast<std::ptrdiff_t>(kInitPos) + B(0xf0c) * 16;
         SB(e + 0xc, b.type);
-        SB(e + 0, (b.posX >> 16) / 32);
-        SB(e + 1, static_cast<std::uint8_t>((b.posY >> 16) / 32) - (t.artHeight >> 5));
+        SC(e + 0, (b.posX >> 16) / 32);
+        SC(e + 1, w.coords().t8((b.posY >> 16) / 32) - (t.artHeight >> 5));
         SW(e + 2, b.index);
         SB(e + 0xd, 1);
         SD(0x185c + t.buildingGroup * 4, D(0x185c + t.buildingGroup * 4) + 1);
@@ -2208,8 +2282,8 @@ void AiController::doUnitFacings() {
     findBestBasePosition(x, y);
     if (S.primaryBuilding[0] == kNoIndex) return;
     forUnits([&](Unit& u) {
-        const int dy = u.posY - (y & 0xff) * 0x200000;
-        const int dx = (x & 0xff) * 0x200000 - u.posX;
+        const int dy = u.posY - w.coords().t8(y) * 0x200000;
+        const int dx = w.coords().t8(x) * 0x200000 - u.posX;
         const int a = atan4096(dx / 0x10000, dy / 0x10000);
         const int f = static_cast<std::uint8_t>(a / 128);
         u.facing = f;
@@ -2269,8 +2343,8 @@ void AiController::doProtection() {
         gSD(pg, gTime, 10000);
         gSB(pg, gSub, 4);
         gSW(pg, gTargetIndex, 0xffff);
-        gSB(pg, gX, posTile(u.posX));
-        gSB(pg, gY, posTile(u.posY));
+        gSC(pg, gX, posTile(u.posX));
+        gSC(pg, gY, posTile(u.posY));
     }
 }
 
@@ -2301,7 +2375,7 @@ void AiController::doDefendChecks() {
         const std::ptrdiff_t ar = static_cast<std::ptrdiff_t>(kAreas) + i * static_cast<std::ptrdiff_t>(kAreaSize);
         const std::uint32_t every = D(ar + 0xc);
         if (every == 0 || w.gameTicks_ % every != 0) continue;
-        const int cx = (B(ar + 1) - B(ar)) / 2 + B(ar), cy = (B(ar + 3) - B(ar + 2)) / 2 + B(ar + 2);
+        const int cx = (C(ar + 1) - C(ar)) / 2 + C(ar), cy = (C(ar + 3) - C(ar + 2)) / 2 + C(ar + 2);
         const int dg = static_cast<std::int8_t>(defendGroupId(i));
         const std::int32_t want = static_cast<std::int32_t>(D(ar + 8));
         if (dg == -1) {
@@ -2312,7 +2386,7 @@ void AiController::doDefendChecks() {
             if (gD(ng, gStrength) == 0) { gSB(ng, gUsed, 0); continue; }
             clearUnits();
             selectGroup(ng, false);
-            sendGroupToPoint(cx & 0xff, cy & 0xff, ng);
+            sendGroupToPoint(w.coords().t8(cx), w.coords().t8(cy), ng);
             gSB(ng, gTask, kTaskDefendArea);
             gSB(ng, gArea, i);
             gSW(ng, gTargetIndex, 0xffff);
@@ -2328,7 +2402,7 @@ void AiController::doDefendChecks() {
             createSplinterGroup(base, ng, static_cast<std::uint32_t>(need));
             if (gD(ng, gStrength) != 0) {
                 selectGroup(ng, false);
-                sendGroupToPoint(cx & 0xff, cy & 0xff, ng);
+                sendGroupToPoint(w.coords().t8(cx), w.coords().t8(cy), ng);
                 mergeGroups(ng, dg);
             }
             gSB(ng, gUsed, 0);
@@ -2428,8 +2502,8 @@ void AiController::doSpecialWeapons() {
         if (!b) { mergeGroups(g, B(0x1d3c)); return; }
         gSW(g, gTargetIndex, b->index);
         gSB(g, gTargetSide, target);
-        gSB(g, gX, (b->posX >> 16) / 32);
-        gSB(g, gY, (b->posY >> 16) / 32);
+        gSC(g, gX, (b->posX >> 16) / 32);
+        gSC(g, gY, (b->posY >> 16) / 32);
         gSB(g, gSub, 2);
         gSD(g, gTries, 0);
         gSB(g, gTask, kTaskEngineers);
@@ -2458,7 +2532,7 @@ void AiController::doSpecialWeapons() {
             if (beh == 10) return;  // (death hand: no order without a unit/building target)
             px = py = 0;
         }
-        w.orders_.push_back({World::Order::SpecialWeapon, s, kNoIndex, (px / 32) & 0xff, (py / 32) & 0xff, s, beh});
+        w.orders_.push_back({World::Order::SpecialWeapon, s, kNoIndex, w.coords().t8(px / 32), w.coords().t8(py / 32), s, beh});
         S.unitQueue[slot].placing = true;
         return;
     }
@@ -2468,7 +2542,7 @@ void AiController::doSpecialWeapons() {
         if (!itemReady(beh, slot) || S.unitQueue[slot].placing) return;
         int kind = 0, px = 0, py = 0;
         if (!bestTarget(bestSideToAttack(), 9, kind, px, py) || (kind != 1 && kind != 2)) return;
-        w.orders_.push_back({World::Order::SpecialWeapon, s, kNoIndex, (px / 32) & 0xff, (py / 32) & 0xff, s, beh});
+        w.orders_.push_back({World::Order::SpecialWeapon, s, kNoIndex, w.coords().t8(px / 32), w.coords().t8(py / 32), s, beh});
         S.unitQueue[slot].placing = true;
         return;
     }
@@ -2572,10 +2646,10 @@ void AiController::activate() {
         SB(0x1d52, 0xff);
     } else {
         const std::ptrdiff_t ar = static_cast<std::ptrdiff_t>(kAreas) + B(0x1d51) * static_cast<std::ptrdiff_t>(kAreaSize);
-        SB(ar + 2, S.baseMinY);
-        SB(ar + 3, S.baseMaxY);
-        SB(ar + 0, S.baseMinX);
-        SB(ar + 1, S.baseMaxX);
+        SC(ar + 2, S.baseMinY);
+        SC(ar + 3, S.baseMaxY);
+        SC(ar + 0, S.baseMinX);
+        SC(ar + 1, S.baseMaxX);
         SD(ar + 8, 1000);
         SD(ar + 0xc, 100);
         SD(ar + 0x10, 0xffffffff);
@@ -2659,7 +2733,9 @@ void AiController::update() {
     if (B(4) != 0) buyUnitsFromStarport();
     autoBerserkCheck();
     if (B(0x1e) == 2 || B(0x1e) == 1) {
-        forBuildings([&](Building& b) {
+        // "AI: Modern" (not original): a berserk side still sends every group hunting, but does not sell its base.
+        // (protocol 44: a Modern AI behaviour change)
+        if (!w.modernAi_) forBuildings([&](Building& b) {
             if ((b.flags & 0x4000006) == 0 && (rnd() & 0x1f) == 0 &&
                 T.buildings[b.type].specialBehavior != building_behaviour::kWall) {
                 sellOrder(b.index);  // GenerateBuildingSellOrder
@@ -2675,8 +2751,8 @@ void AiController::update() {
             gSB(g, gTargetSide, 0);  // (the original writes group[g+1] byte 0 = this group's target side)
             int x, y;
             groupAverage(g, x, y);
-            gSB(g, gX, x);
-            gSB(g, gY, y);
+            gSC(g, gX, x);
+            gSC(g, gY, y);
         }
     }
     clearUnits();

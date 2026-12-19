@@ -52,6 +52,9 @@ public:
     GroundClutter& operator=(const GroundClutter&) = delete;
 
     // A new map / terrain: places everything (terrain built, designed: its palette). density 1 = High, 0.5 = Low.
+    // Decoration props (render/decor_props.hpp): cells under a drawn prop (w * h; nullptr = none) get no clutter.
+    // Before build().
+    void setPropMask(const std::vector<std::uint8_t>* mask) { propMask_ = mask; }
     void build(const game::World& w, const Terrain& t, const DesignedTerrain& d, float density);
     // The terrain's heights changed (building foundations): the pieces follow the ground.
     void refreshHeights(const Terrain& t);
@@ -95,6 +98,7 @@ public:
     };
 
 private:
+    const std::vector<std::uint8_t>* propMask_ = nullptr;
     explicit GroundClutter(SDL_GPUDevice* dev) : dev_(dev) {}
     bool load(const std::string& dir);
     bool init(SDL_GPUTextureFormat color, SDL_GPUTextureFormat depth, SDL_GPUSampleCount samples, int aniso);

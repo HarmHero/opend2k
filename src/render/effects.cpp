@@ -73,7 +73,6 @@ float noise2(float x, float y, std::uint32_t seed) {
 
 Effects::Effects(SDL_Renderer* r, const formats::Templates& templates) : r_(r), t_(templates) {
     buildTextures();
-    buildCraterTexture();
     classify();
     particles_.reserve(kMaxParticles);
     treads_.assign(kMaxTreads, Tread{});
@@ -82,7 +81,6 @@ Effects::Effects(SDL_Renderer* r, const formats::Templates& templates) : r_(r), 
 Effects::~Effects() {
     if (atlasTex_) SDL_DestroyTexture(atlasTex_);
     if (vignette_) SDL_DestroyTexture(vignette_);
-    if (craterTex_) SDL_DestroyTexture(craterTex_);
 }
 
 void Effects::reset() {
@@ -122,6 +120,7 @@ void Effects::reset() {
     grenadeTargets_.clear();
     captures_.clear();
     primed_ = false;
+    detonations_.clear();
     trauma_ = shakeX_ = shakeY_ = 0;
     budget_.reset();
 }
@@ -272,6 +271,20 @@ void Effects::buildTextures() {
                     const float d = std::sqrt(qx * qx + qy * qy) - 0.3f;
                     a = std::clamp(-d * 14 + 0.5f, 0.0f, 1.0f);
                     lum = std::clamp(0.72f - 0.45f * v + 0.18f * std::exp(-((v + 0.2f) * (v + 0.2f)) * 30), 0.3f, 1.0f);
+                    break;
+                }
+                case kPit: {  // A rippled lip above a dark, broken bowl in the sand.
+                    const float coarse = noise2(4 * u + 2, 4 * v + 3, 227) - 0.5f;
+                    const float fine = noise2(15 * u + 13, 15 * v + 7, 229) - 0.5f;
+                    const float grit = hashf(233, unsigned(x + y * kTexCell)) - 0.5f;
+                    const float angle = std::atan2(v, u);
+                    const float rays = std::pow(0.5f + 0.5f * std::cos(23 * angle + 4 * coarse + fine), 5.0f);
+                    const float rad = r + 0.19f * coarse + 0.07f * fine + 0.035f * grit;
+                    const float rim = std::exp(-std::pow((rad - 0.55f) * 12, 2.0f));
+                    const float light = std::clamp(0.58f - (u + v) * 0.56f + fine, 0.0f, 1.0f);
+                    const float base = std::clamp(0.045f + 0.36f * rad + 0.21f * fine + 0.18f * grit, 0.035f, 0.55f);
+                    lum = base + rim * (0.18f + light * 0.55f);
+                    a = (1 - smooth01(0.48f, 0.83f + 0.13f * rays, rad)) * (0.96f - 0.13f * grit);
                     break;
                 }
                 case kScorch: {  // irregular burnt blotch with a few splash rays
@@ -678,6 +691,13 @@ void Effects::emitContinuous(const game::World& w, const TileAtlas& atlas, float
             if (cloakedFrom(u, w.viewSide())) {  // invisible to us: no tread marks, no dust (the trail ends)
                 v.trail = 0, v.pend = false, v.angleSet = false;
                 continue;
+            }
+            // The final green sparks gather into a white-hot point before the shell tears.
+            if (u.state == game::UnitState::Selfdestruct && u.byte29 <= 26 && tp.specialBehavior == game::behaviour::kDevastator &&
+                inView(x, y) && !shrouded(x, y)) {
+                const float f = 1 - smooth01(0, 27, float(u.byte29));
+                const float gain = f * (0.9f + 0.1f * std::sin(time_ * 21));
+                lights_.push_back({x, y - 14, 45 + 61 * f, rgba(125, 255, 188, int(125 * gain)), 14});
             }
             const bool wheels = wheeled_[u.type] != 0;
             // Track marks: a trail node every 4 px driven or ~7 degrees turned (on the spot too: a scuffed
@@ -1476,6 +1496,22 @@ void Effects::buildMarks() {
             marks_.push_back({m.x, m.y, r, r * 0.82f, 0, kShock, Blend::Alpha, withAlpha(lerpColour(m.c, rgba(255, 242, 214, 255), 0.5f), int(230 * a))});
             break;
         }
+        case 8: {  // the Devastator leaves a pit, tinted with the local ground colour
+            const float a = m.strength * smooth01(0.02f, 0.47f, m.age) * (1 - smooth01(0.55f, 1.0f, u));
+            if (a < 0.01f) break;
+            const float wide = 0.39f + 0.09f * hashf(m.seed, 47);
+            marks_.push_back({m.x, m.y, 0.5f * m.size, wide * m.size, 0.63f * std::sin(m.rot), kPit, Blend::Alpha,
+                              withAlpha(lerpColour(m.c, rgba(174, 123, 80, 255), 0.36f), int(251 * a))});
+            // Break the rim along one side with streaks of thrown soot.
+            for (int j = 0; j < 5; ++j) {
+                const float angle = m.rot + j * 0.47f + 0.37f * hashf(m.seed, 51 + j);
+                const float r = m.size * (0.25f + 0.15f * hashf(m.seed, 61 + j));
+                marks_.push_back({m.x + std::cos(angle) * r, m.y + std::sin(angle) * r * 0.86f,
+                                  0.19f * m.size, (0.03f + 0.06f * hashf(m.seed, 71 + j)) * m.size, angle,
+                                  kScorch, Blend::Alpha, rgba(37, 25, 16, int(149 * a))});
+            }
+            break;
+        }
         case 3: {  // dust ring: the ground's dust kicked out along the surface
             const float e = 1 - (1 - u) * (1 - u) * (1 - u);
             const float r = m.size * 0.5f * (0.2f + 0.8f * e);
@@ -1486,6 +1522,60 @@ void Effects::buildMarks() {
         default: break;
         }
     }
+}
+
+// Enhanced 2D can have original tiles, a pack or a baked terrain. Keep the
+// texture visible under the moving slopes, and shear their projection a little
+// towards the camera, with light from the upper left and shade behind the lip.
+void Effects::drawWormSand(const Camera& cam, SDL_Texture* ground) {
+    float w = 1, hh = 1;
+    if (ground) {
+        SDL_GetTextureSize(ground, &w, &hh);
+        SDL_SetTextureScaleMode(ground, SDL_SCALEMODE_LINEAR);
+    }
+    SDL_BlendMode prev;
+    SDL_GetRenderDrawBlendMode(r_, &prev);
+    SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
+    const float z = cam.zoom, ox = std::round(cam.x * z), oy = std::round(cam.y * z);
+    static thread_local std::vector<int> indices;
+    forWormSand([&](const wormsign::Sand& bank) {
+        indices.clear();
+        vAlpha_.resize(bank.heights.size());
+        if (ground) vGround_.resize(bank.heights.size());
+        for (int j = 0; j < bank.rows; ++j) {
+            for (int i = 0; i < bank.width; ++i) {
+                const int a = j * bank.width + i;
+                const float h = bank.heights[std::size_t(a)];
+                const float x = bank.x0 + i * bank.step, y = bank.y0 + j * bank.step;
+                const float dx = (bank.at(std::min(i + 1, bank.width - 1), j) - bank.at(std::max(i - 1, 0), j)) / (2 * bank.step);
+                const float dy = (bank.at(i, std::min(j + 1, bank.rows - 1)) - bank.at(i, std::max(j - 1, 0))) / (2 * bank.step);
+                const float lit = (0.82f + 0.55f * dx + 0.54f * dy) / std::sqrt(1 + dx * dx + dy * dy);
+                const float shade = std::max(0.f, bank.height(x - 5, y - 4) - h - 1) * 0.030f;
+                const float grain = hashf(std::uint32_t(int(x) + 1543 * int(y)), 13) - 0.5f;
+                const float k = lit - 0.82f + h * 0.020f - shade + grain * std::min(h * 0.032f, 0.12f);
+                SDL_FColor c = k > 0 ? SDL_FColor{1, 0.95f, 0.73f, std::min(0.64f, k * 1.33f)}
+                                     : SDL_FColor{0.25f, 0.15f, 0.073f, std::min(0.46f, -k * 0.55f)};
+                const SDL_FPoint point{x * z - ox, (y - h * wormsign::Sand::kLift2D) * z - oy};
+                if (ground) {
+                    // Let loose grains slide back down the slope. A rigid
+                    // projection pulls spice into long stripes on steep banks.
+                    const float u = ((x + 1.25f * dx / (1 + std::abs(dx))) * z - ox) / w;
+                    const float v = ((y - h * 0.28f + 0.81f * dy / (1 + std::abs(dy))) * z - oy) / hh;
+                    vGround_[std::size_t(a)] = {point, {1, 1, 1, 1}, {std::clamp(u, 0.f, 1.f), std::clamp(v, 0.f, 1.f)}};
+                }
+                vAlpha_[std::size_t(a)] = {point, c, {}};
+                if (!i || !j) continue;
+                const int b = a - bank.width;
+                if (c.a + vAlpha_[std::size_t(a - 1)].color.a + vAlpha_[std::size_t(b)].color.a +
+                        vAlpha_[std::size_t(b - 1)].color.a > 0.002f)
+                    indices.insert(indices.end(), {b - 1, b, a - 1, a - 1, b, a});
+            }
+        }
+        if (indices.empty()) return;
+        if (ground) SDL_RenderGeometry(r_, ground, vGround_.data(), int(vGround_.size()), indices.data(), int(indices.size()));
+        SDL_RenderGeometry(r_, nullptr, vAlpha_.data(), int(vAlpha_.size()), indices.data(), int(indices.size()));
+    });
+    SDL_SetRenderDrawBlendMode(r_, prev);
 }
 
 void Effects::drawMarks(const Camera& cam) {
@@ -1600,7 +1690,22 @@ void Effects::buildHaze(std::vector<SDL_Vertex>& v, std::vector<int>& idx, const
     }
 }
 
-void Effects::step(float dt) {
+bool Effects::followMuzzle(const game::World& w, Particle& p) {
+    const auto src = p.attached;
+    if (!anchors_ || !anchors_->liveVehicle(src.side, src.unit) || src.side >= w.sides().size()) return false;
+    const auto& side = w.sides()[src.side];
+    if (std::size_t(src.unit) >= side.units.size() || side.links[src.unit].kind != game::SlotKind::Unit) return false;
+    const auto& u = side.units[src.unit];
+    if (!u.alive || u.type != src.type || u.state == game::UnitState::Dead) return false;
+    muzzleTmp_.clear();
+    const auto* prefix = src.markers ? "fx_flash_" : "fx_muzzle";
+    if (!anchors_->unitAnchors(w, src.side, src.unit, prefix, muzzleTmp_)) return false;
+    const auto* a = vehicleFlashPoint(muzzleTmp_, src);
+    const float offset = p.tex == kMuzzle ? .42f * p.len : 3.f;
+    return a && followProjectedFlash(p.x, p.y, p.z, p.rot, *a, offset);
+}
+
+void Effects::step(const game::World& w, float dt) {
     // Dead particles are dropped with the survivors kept in order: the draw order is the spawn order
     // (2D draws the list as it is; 3D breaks depth ties by it). Moving the last particle into a dead
     // one's slot (swap-remove) put a fresh puff under older ones from one frame to the next - with
@@ -1609,8 +1714,10 @@ void Effects::step(float dt) {
     for (std::size_t i = 0; i < particles_.size(); ++i) {
         Particle& p = particles_[i];
         const float before = p.age;
-        p.age += dt;
+        // Even a long frame must show the instant the barrel lights.
+        p.age += p.attached.unit >= 0 && before == 0 ? std::min(dt, .001f) : dt;
         if (p.age >= p.life || (p.cut > 0 && p.age >= p.cut)) continue;
+        if (p.attached.unit >= 0 && !followMuzzle(w, p)) continue;
         if (p.age >= 0) {
             // A delayed particle that starts within this step moves only for the part of the step
             // after its start (a staggered stream stays a stream at low frame rates, not clumps).
@@ -1792,7 +1899,6 @@ void Effects::smoothLights(float dt, bool first) {
 
 void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW, int viewH,
                      bool showShroud) {
-    craterAtlas_ = &atlas;
     areaK_ = FxBudget::areaK(float(viewW) / cam.zoom, float(viewH) / cam.zoom);
     events_.clear();
     lights_.clear();
@@ -1805,7 +1911,7 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
         for (int k = 0; k < 40; ++k) {
             lights_.clear();
             emitContinuous(w, atlas, 0.05f, cam, viewW, viewH, showShroud, true);
-            step(0.05f);
+            step(w, 0.05f);
             time_ += 0.05f;
         }
         lights_.clear();
@@ -1821,6 +1927,7 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
     };
 
     capColumns(dt, cam, viewW, viewH);
+    updateDetonations(w, atlas, dt, cam, viewW, viewH, showShroud);
     updateWrecks(w, atlas, dt, cam, viewW, viewH, showShroud);
     updateBlooms(w, atlas, dt, cam, viewW, viewH, showShroud, first);
     updateWorms(w, atlas, dt, cam, viewW, viewH, showShroud);  // (render/effects_events.cpp)
@@ -1896,6 +2003,15 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
                 !shrouded(x, y))
                 hulkFlashes_.emplace_back(x, y);
             if (!inView(x, y) || shrouded(x, y)) continue;
+            // The self-destruct animation is also "Huge". It owns the blast even inside
+            // a collapsing building. Never replay a launch on loading an old animation.
+            if (fresh && !first && c == ExClass::Huge) {
+                if (const auto* u = devastator::source(w, e)) {
+                    detonate(w, *u, atlas, cam, viewW, viewH, crowd(bursts, x, y));
+                    ss.done = true;
+                    continue;
+                }
+            }
             const Wreck* wk = c == ExClass::Huge ? inWreck(x, y) : nullptr;
             const bool wreck = wk != nullptr;
             if (c == ExClass::HarvDust) {  // (render/effects_events.cpp)
@@ -2028,6 +2144,8 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
                 // the firer (its position + ShootOffset); it is drawn from the gun's end instead,
                 // the offset shrinking to nothing by the time it reaches its target.
                 ss.ox = ss.oy = ss.oz = ss.d0 = 0;
+                ss.infantry = false;
+                ss.pairedFlash = false;
                 if (!first && b.firerIndex >= 0 && b.firerIndex < int(side.links.size()) &&
                     side.links[std::size_t(b.firerIndex)].kind == game::SlotKind::Unit) {
                     const auto& ls = lastShot_[std::size_t(s)];
@@ -2036,7 +2154,9 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
                     bool have = false;
                     if (b.firerIndex < int(ls.size()) && ls[std::size_t(b.firerIndex)].valid &&
                         ls[std::size_t(b.firerIndex)].tick + 2 >= now) {
-                        m = ls[std::size_t(b.firerIndex)].at;
+                        const auto& shot = ls[std::size_t(b.firerIndex)];
+                        m = shot.at;
+                        ss.pairedFlash = shot.pairedFlash;
                         have = true;
                     } else if (muzzlePoints(w, s, b.firerIndex, muzzleTmp_)) {
                         m = muzzleTmp_[0];
@@ -2048,11 +2168,19 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
                         ss.oy = m.y - y;
                         ss.oz = m.z - z;
                         ss.d0 = d0;
+                        const int type = side.units[std::size_t(b.firerIndex)].type;
+                        ss.infantry = type >= 0 && type < formats::kMaxUnitTypes && t_.bin.units[type].isInfantry;
                     }
                 }
             }
+            float reveal = 1;
             if (ss.d0 > 0) {
-                const float k = std::clamp(std::hypot(float(b.targetX) - x, float(b.targetY) - y) / ss.d0, 0.0f, 1.0f);
+                const float remaining = std::hypot(float(b.targetX) - x, float(b.targetY) - y);
+                const float k = std::clamp(remaining / ss.d0, 0.0f, 1.0f);
+                // Grow the trail outside the launcher. At ignition a full
+                // length streak would cross the soldier or the Quad's deck.
+                if (ss.infantry || ss.pairedFlash)
+                    reveal = std::clamp((ss.d0 - remaining) / 16.f, 0.f, 1.f);
                 x += ss.ox * k;
                 y += ss.oy * k;
                 z = std::max(0.0f, z + ss.oz * k);
@@ -2106,6 +2234,7 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
             if (recordEvents_ && c != WeaponClass::Gun && c != WeaponClass::Sonic) {  // the cinematic particles
                 FxEvent fe;
                 fe.kind = FxEvent::Projectile;
+                fe.scale = ss.pairedFlash ? 0.f : reveal;
                 fe.x = x;
                 fe.y = y;
                 fe.z = z;
@@ -2127,11 +2256,14 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
                     vx = float(b.targetX) - x;
                     vy = float(b.targetY) - y;
                 }
-                projectileLook(c, x, y, z, vx, vy, vz, side.house, i);
+                projectileLook(c, x, y, z, vx, vy, vz, side.house, i, reveal);
             }
             float spacing = 0;
             switch (c) {
-            case WeaponClass::Rocket: spacing = 3; lights_.push_back({x, sy, 34, rgba(255, 150, 60, 120), z}); break;
+            case WeaponClass::Rocket:
+                spacing = 3;
+                if (reveal > 0) lights_.push_back({x, sy, 34 * reveal, rgba(255, 150, 60, 120), z});
+                break;
             case WeaponClass::Artillery: spacing = 6; lights_.push_back({x, sy, 20, rgba(255, 190, 110, 90), z}); break;
             case WeaponClass::Cannon: spacing = 8; lights_.push_back({x, sy, 22, rgba(255, 210, 140, 110), z}); break;
             case WeaponClass::Sonic: spacing = 11; lights_.push_back({x, sy, 46, rgba(120, 200, 255, 130), z}); break;
@@ -2408,7 +2540,7 @@ void Effects::update(const game::World& w, const TileAtlas& atlas, float dt, con
     }
     buildBeams();
     updateWormArcs(dt);  // the wormsign channels (render/effects_events.cpp)
-    if (dt > 0) step(dt);
+    if (dt > 0) step(w, dt);
     budget_.step(dt, areaK_);  // effects intensity: the busy level (render/fx_budget.hpp)
     // D2K_FX_BUDGET_LOG=1: the busy level once a second (effect time).
     static const bool budgetLog = std::getenv("D2K_FX_BUDGET_LOG") != nullptr;

@@ -11,8 +11,7 @@
 //   possible) and then runs its end command. Everything else goes to command().
 // - Keyboard: Enter presses the page's EnterActions button (else its OK/Yes/Done/... button),
 //   Esc its Cancel/No/Resume/... button.
-// - The OPTIONS page (options.uil: game speed, scroll rate, music and SFX volume) maps onto our
-//   Settings here, because both the front end and the game show it.
+// - Both front ends route settings commands to the shared Options screens.
 
 #include "platform/campaign_screens.hpp"
 #include "platform/uil_view.hpp"
@@ -78,13 +77,6 @@ protected:
     UilState& state(const std::string& menu) { return states_[menu]; }
     virtual const formats::UilPage* page(const std::string& menu) const;
 
-    // OPTIONS page (options.uil): Settings <-> the value bars.
-    // Our two check rows (Extended production queue, Cheats) get their labels here.
-    void enterOptions(UilState& s);
-    void applyOptions(const UilEvents& ev, UilState& s);
-    void optionsOverrides(UilOverrides& ov) const;
-    // D2kCycleResolution: the next Settings::resolutionChoices() entry (Original-mode resolution).
-    void cycleResolution();
     // Word-wraps `s` (paragraphs at '\n') to lines of at most `w` page pixels in the UI font.
     std::vector<std::string> wrapLines(const std::string& s, float w) const;
 
@@ -101,8 +93,6 @@ protected:
     std::string movieMenu_;                  // MOVIE page now playing
     std::vector<std::string> movieCommands_;  // ... and its end commands
     bool textInput_ = false;  // SDL text input started for an edit box
-    mutable formats::UilPage optionsPage_;  // options.uil with our check rows (page())
-    mutable bool optionsBuilt_ = false;
 };
 
 }  // namespace d2k::platform

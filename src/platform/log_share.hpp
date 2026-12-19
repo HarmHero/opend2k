@@ -65,4 +65,17 @@ inline std::string logTextForSharing(std::string_view log, std::string_view home
     return redactHome(std::move(out), home);
 }
 
+// What Copy log puts on the clipboard (0.0.7, Tempgame / GitHub #73): after a crash the player starts the game again to
+// press the button, and the crashed run's log has just become opend2k.prev.log. So the previous run comes first (each
+// part shortened like logTextForSharing, 200 lines), then this run; without a previous log only this run, as before.
+inline constexpr std::size_t kLogSharePartLines = 200;
+inline std::string logsTextForSharing(std::string_view current, std::string_view previous, std::string_view home) {
+    if (previous.empty()) return logTextForSharing(current, home);
+    std::string out = "=== Previous run (opend2k.prev.log; a crash shows here) ===\n";
+    out += logTextForSharing(previous, home, kLogSharePartLines);
+    out += "=== This run (opend2k.log) ===\n";
+    out += logTextForSharing(current, home, kLogSharePartLines);
+    return out;
+}
+
 }  // namespace d2k::platform

@@ -201,10 +201,30 @@ bool Archive::open(const std::string& path, std::string& error) {
         }
         en.directory = !en.name.empty() && en.name.back() == '/';
         // Unix host (made-by high byte 3): mode in the high 16 bits of the external attributes.
-        if ((madeBy >> 8) == 3 && ((extAttr >> 16) & 0170000) == 0120000) en.symlink = true;
+        if ((madeBy >> 8) == 3) {
+            en.unixMode = extAttr >> 16;
+            if ((en.unixMode & 0170000) == 0120000) en.symlink = true;
+        }
         entries_.push_back(std::move(en));
         p += 46 + nameLen + extraLen + commentLen;
     }
+    return true;
+}
+
+bool Archive::dataOffset(const Entry& e, std::uint64_t& offset) {
+    std::uint8_t lh[30];
+    if (!readAt(e.localOffset, lh, 30) || le32(lh) != 0x04034b50) return false;
+    offset = e.localOffset + 30 + le16(lh + 26) + le16(lh + 28);
+    return offset + e.compressedSize <= fileSize_;
+}
+
+bool inflateRaw(const std::uint8_t* data, std::size_t n, std::size_t size, std::vector<std::uint8_t>& out) {
+    if (n > std::size_t(std::numeric_limits<int>::max()) || size >= std::size_t(std::numeric_limits<int>::max())) return false;
+    out.assign(size + 1, 0);  // one spare byte: a stream longer than announced is refused
+    const int got = stbi_zlib_decode_noheader_buffer(reinterpret_cast<char*>(out.data()), int(out.size()),
+                                                     reinterpret_cast<const char*>(data), int(n));
+    if (got < 0 || std::size_t(got) != size) return false;
+    out.resize(size);
     return true;
 }
 
@@ -311,6 +331,9 @@ ExtractResult extractAll(const std::string& zipPath, const std::string& destDir,
             r.error = "cannot write " + out.string() + " (" + std::to_string(out.string().size()) + " chars)";
             return r;
         }
+        o.close();
+        if (!kIsWindows && it.e->executable())
+            fs::permissions(out, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add, ec);
         done += it.e->size;
         r.bytes += data.size();
         ++r.files;

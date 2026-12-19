@@ -55,6 +55,22 @@ enum class TerrainStyle { Designed, Faithful };
 
 class PhotoTerrain;
 
+// A small second heightfield using the current terrain's material and lighting.
+// Bind it after the main grid in the colour, depth and shadow passes.
+struct TerrainPatch {
+    SDL_GPUBuffer* vb = nullptr;
+    SDL_GPUBuffer* ib = nullptr;
+    Uint32 count = 0;
+    int draw(SDL_GPURenderPass* pass) const {
+        if (!count) return 0;
+        SDL_GPUBufferBinding v{vb, 0}, i{ib, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &v, 1);
+        SDL_BindGPUIndexBuffer(pass, &i, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        SDL_DrawGPUIndexedPrimitives(pass, count, 1, 0, 0, 0);
+        return 1;
+    }
+};
+
 class DesignedTerrain {
 public:
     enum Material { kSand, kDunes, kRock, kCliff, kRough, kSpice, kConcrete, kMaterials };
@@ -94,6 +110,9 @@ public:
     // classified (the map then gets the Designed layout). reimagined (3D): the guide's heights for the
     // Reimagined relief (TerrainGuide::Params::reimagined; Terrain::setReimagined must match).
     const TerrainGuide* prepareGuide(const game::World& w, const render::TileAtlas* atlas, bool reimagined = false);
+    // Decoration props (render/decor_props.hpp): the cells under a drawn prop (w * h of the next world built; nullptr
+    // = none) - no boulder field there. Before prepareGuide().
+    void setPropMask(const std::vector<std::uint8_t>* mask) { propMask_ = mask; }
     // The faithful layout is in use (the style is Faithful and the guide could be built).
     bool faithfulActive() const { return style_ == TerrainStyle::Faithful && guide_.valid(); }
     // The sun of the faithful top-down bake: the original tiles are lit from the south-west.
@@ -128,6 +147,7 @@ public:
     void prepare(SDL_GPUCommandBuffer* cmd);
 
     struct Frame {
+        TerrainPatch patch;
         Mat4 viewProj;
         Vec3 eye, sun;
         float ambient = 0.62f, diffuse = 0.55f, darkest = 0.42f;
@@ -267,6 +287,7 @@ private:
     // Faithful (Terrain v3).
     TerrainStyle style_ = TerrainStyle::Designed;
     TerrainGuide guide_;
+    const std::vector<std::uint8_t>* propMask_ = nullptr;
     float faithU_[13][4] = {};                  // the map's part of the F3U block of terrain3_fs
     bool guideDirty_ = false;
 

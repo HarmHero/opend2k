@@ -1,6 +1,7 @@
 #include "formats/content_manifest.hpp"
 
 #include "formats/io.hpp"
+#include "formats/map.hpp"
 #include "formats/mission_ini.hpp"
 #include "formats/rules106.hpp"
 #include <atomic>
@@ -406,21 +407,6 @@ ContentManifest missionContent(const std::string& dataDir, const std::vector<std
     return m;
 }
 
-int mapStartPositions(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return 0;
-    std::uint8_t hd[4];
-    in.read(reinterpret_cast<char*>(hd), 4);
-    if (in.gcount() != 4) return 0;
-    const std::size_t cells = static_cast<std::size_t>(hd[0] | (hd[1] << 8)) * static_cast<std::size_t>(hd[2] | (hd[3] << 8));
-    if (cells == 0 || cells > 512 * 512) return 0;
-    std::vector<std::uint8_t> b(cells * 4);
-    in.read(reinterpret_cast<char*>(b.data()), static_cast<std::streamsize>(b.size()));
-    if (static_cast<std::size_t>(in.gcount()) != b.size()) return 0;
-    int n = 0;
-    for (std::size_t i = 0; i < cells; ++i)
-        if ((b[i * 4 + 2] | (b[i * 4 + 3] << 8)) == 0x17) ++n;
-    return std::min(n, 8);
-}
+int mapStartPositions(const std::string& path) { return inspectMap(path).starts; }
 
 }  // namespace d2k::formats

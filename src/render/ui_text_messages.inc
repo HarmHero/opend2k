@@ -1,6 +1,6 @@
 // Messages from the network, lobby and save game code (src/net, src/game/savegame.cpp, platform/saves.cpp, shown through
-// platform::trNet / saveErrorText) and the extra rows of the original OPTIONS page (uil_pages.cpp), made translatable by
-// GitHub PR #72 (zhouyq). {English, French, German, Spanish, Russian}: "" = the English text until translated.
+// platform::trNet / saveErrorText) and legacy menu labels, made translatable by GitHub PR #72 (zhouyq).
+// {English, French, German, Spanish, Russian}: "" = the English text until translated.
     {"%s's game", "", "", "", ""},
     {"two players have the same start position", "", "", "", ""},
     {"Waiting for %s to be ready", "", "", "", ""},

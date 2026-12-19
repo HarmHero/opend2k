@@ -68,6 +68,11 @@ public:
     // drawBeyondGround, look.map[2] = 2) needs the shader's distance-thickening storm.
     bool shaderPath();
 
+    // Shader-free path only. Read the red channel of the same CPU mask,
+    // tint remembered ground first and then lay the dense storm on top.
+    bool drawExplored(const std::vector<std::uint32_t>& pixels, int tw, int th, const SDL_FRect& dst, const SDL_FRect& view,
+                      const HazeLook& look);
+
 private:
     struct Mips {
         SDL_Texture* t[4] = {};  // a fine layer and its half-size levels
@@ -101,6 +106,8 @@ private:
     Mips veilStreak_;                   // the streaks of the dust blown out over the ground (alpha)
     std::vector<float> bigH_, bigGu_, bigGv_;  // the big shapes' height and slope (the wind's frame), for bakeRelief
     int bakedLight_ = -1000000;         // the light the relief layers were baked for
+    SDL_Texture* explored_ = nullptr;
+    std::vector<std::uint32_t> exploredPixels_;
     SDL_Texture* target_ = nullptr;   // the view-sized target: the storm with the edge's coverage as alpha
     SDL_Texture* scratch_ = nullptr;  // a second one: the edge's dust before it is broken up (not on the software renderer)
     int targetW_ = 0, targetH_ = 0;

@@ -275,8 +275,15 @@ std::unique_ptr<ArtPack> ArtPack::open(const std::string& name) {
             std::ifstream hs(fs::path(data) / "hotspots.txt");
             while (std::getline(hs, line)) {
                 line = trim(line);
-                if (line.empty() || line[0] == '#' || line[0] == ';') continue;
                 int n = 0, x = 0, y = 0;
+                if (line.starts_with("#@fx_muzzle ")) {
+                    FrameTip t{};
+                    if (std::sscanf(line.c_str(), "#@fx_muzzle %d %f %f %f", &n, &t.x, &t.y, &t.z) == 4 &&
+                        n >= 0 && std::abs(t.x) < 64 && std::abs(t.y) < 64 && t.z >= 0 && t.z < 64)
+                        p->frameTips_[n] = t;
+                    continue;
+                }
+                if (line.empty() || line[0] == '#' || line[0] == ';') continue;
                 if (std::sscanf(line.c_str(), "%d %d %d", &n, &x, &y) == 3 && n >= 0) p->hotspots_[n] = {x, y};
             }
         }
@@ -346,6 +353,12 @@ bool ArtPack::hotspot(int frame, int& x, int& y) const {
     x = it->second.first;
     y = it->second.second;
     return true;
+}
+
+const ArtPack::FrameTip* ArtPack::frameTip(int frame) const {
+    if (frameTips_.empty() || !hasFrame(frame)) return nullptr;
+    const auto it = frameTips_.find(packFrame(frame));
+    return it == frameTips_.end() ? nullptr : &it->second;
 }
 
 bool ArtPack::loadFrame(int frame, ArtImage& base, ArtImage& house, ArtImage& shadow) const {

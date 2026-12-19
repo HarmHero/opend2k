@@ -1,5 +1,6 @@
 #include "platform/safe_fs.hpp"
 #include "platform/settings.hpp"
+#include "game/start_kit.hpp"
 #include "formats/language.hpp"
 #include "formats/utf8_bom.hpp"
 #include "platform/user_data.hpp"
@@ -42,6 +43,23 @@ int Settings::gameTicksPerSecond(int gameSpeed) {
     if (gameSpeed <= 78) return 20;
     if (gameSpeed <= 94) return 25;
     return 60;
+}
+
+int Settings::speedStep(int gameSpeed) {
+    const int rate = gameTicksPerSecond(gameSpeed);
+    for (int i = 0; i < int(speedValues.size()); ++i)
+        if (gameTicksPerSecond(speedValues[i]) == rate) return i;
+    return 4;  // normal speed
+}
+
+const std::vector<std::string>& Settings::speedLabels() {
+    static const auto labels = [] {
+        std::vector<std::string> values;
+        for (int speed : speedValues)
+            values.push_back(std::to_string(gameTicksPerSecond(speed) * 100 / 20) + "%");
+        return values;
+    }();
+    return labels;
 }
 
 const std::vector<std::string>& Settings::resolutionChoices() {
@@ -104,28 +122,31 @@ Settings Settings::load() {
     if (file.empty()) return s;
     std::ifstream in(file);
     // Portable build (platform/user_data.hpp): its settings-default.ini starts a new player.
+    bool firstStart = false;
     if (!in)
         if (const std::string def = portablePath("settings-default.ini"); !def.empty()) {
             in.open(def);
             if (in) SDL_Log("Portable mode: first start with %s", def.c_str());
+            firstStart = bool(in);
         }
     if (!in) {
         // A new player (no settings.ini yet): the Enhanced preset (owner decision 2026-11-09), with
         // EDR output where the display has it.
         s.applyPreset(GraphicsPreset::Enhanced);
         s.hdrOutput = true;
-        s.firstRunArtPackAsked = false;  // the welcome page once the game data is there
-        s.controlsChosen = false;        // then the controls question
+        s.firstRunArtPackAsked = false;  // run the setup guide once the game data is there
+        s.controlsChosen = false;        // the Controls step follows the chosen preset
         return s;
     }
-    return read(in);
+    return read(in, firstStart);
 }
 
-Settings Settings::read(std::istream& in) {
+Settings Settings::read(std::istream& in, bool newPlayer) {
     Settings s;
     formats::skipUtf8Bom(in);  // Notepad / PowerShell 5 "UTF-8" (formats/utf8_bom.hpp)
     std::string line;
     bool sawGraphics = false, legacyHq = false, sawShroud = false, sawLighting = false, sawQuality = false, sawCycleDefault = false, sawLimits = false, sawAttackMove = false, sawTacticalPause = false, sawAnnouncer = false, sawSmoothCamera = false, sawUpgradeReminder = false, sawSmoothDriving = false, sawPlacement = false, sawPlacementRev = false, sawReimagined = false, sawMovement = false, sawStarportRetry = false, sawBuildTopRow = false, sawWallRepair = false, sawLastHarvesters = false, sawShowLastEnemies = false, sawWormsEatThumpers = false, sawFreeHarvester = false, sawModernAiRev = false, sawWildlife = false, sawWildlifeRev = false, sawInfantryRev = false, sawFpsRev = false, sawMinimapRev = false, sawAutoSave = false;
+    bool sawSidebarLayout = false, sawProducerDock = false, sawProductionMenu = false;
     int legacyWorldScale = 0;  // "stereoWorldScale" (0.0.6-test1), folded into stereoSeparation at the end
     auto toF = [](const std::string& v, float def) {
         try { return std::clamp(std::stof(v), 0.0f, 1.0f); } catch (...) { return def; }
@@ -144,8 +165,12 @@ Settings Settings::read(std::istream& in) {
         if (k == "mpLobbyMission") { s.mpLobbyMission = v; continue; }
         if (k == "cursorSize") { s.cursorSize = v == "100" || v == "150" || v == "200" || v == "300" ? v : std::string("auto"); continue; }
         if (k == "shiftAddsGroup") { s.shiftAddsGroup = v != "0"; continue; }
+        if (k == "shiftQueue") { s.shiftQueue = v != "0"; continue; }
+        if (k == "attackMoveConfirm") { s.attackMoveConfirm = v == "left" ? Settings::AttackMoveConfirm::LeftClick : Settings::AttackMoveConfirm::RightClick; continue; }
+        if (k == "targetLines") { s.targetLines = v == "0" || v == "off" ? Settings::TargetLines::Off : v == "always" ? Settings::TargetLines::Always : Settings::TargetLines::Brief; continue; }
         if (k == "doubleClickSelect") { s.doubleClickRadius = doubleClickRadiusFrom(v); continue; }
         if (k == "doubleClickOriginal") { s.doubleClickOriginal = v == "1"; continue; }
+        if (k == "repairButtons") { s.repairButtons = v == "1"; continue; }
         if (k == "boxSelectHarvesters") { s.boxSelectHarvesters = v != "0"; continue; }
         if (k == "dragScroll") { s.dragScroll = v == "push" ? DragScroll::Push : v == "off" ? DragScroll::Off : DragScroll::Grab; continue; }
         if (parseKeySetting(s.keys, k, v)) continue;  // keys.base / key.<action> (platform/keybindings.hpp)
@@ -155,6 +180,7 @@ Settings Settings::read(std::istream& in) {
         if (k == "autoSave") { const int m = toI(v, 0); s.autoSave = m == 5 || m == 10 || m == 15 ? m : 0; sawAutoSave = true; continue; }
         bool rest = false;
         if (k == "dataDir") s.dataDir = expandPortablePath(v);
+        else if (k == "menuStyle") s.menuStyle = parseMenuStyle(v);
         else if (k == "graphics") { s.graphics = parseGraphics(v); sawGraphics = true; }
         else if (k == "graphicsPreset") s.graphicsPreset = graphicsPresetFrom(v);
         else if (k == "hq") legacyHq = v == "1";  // before the Original/Enhanced switch
@@ -165,6 +191,7 @@ Settings Settings::read(std::istream& in) {
         else if (k == "artPackUpdateCheck") s.artPackUpdateCheck = v != "0";
         else if (k == "artPackManifestUrl") s.artPackManifestUrl = v;
         else if (k == "firstRunArtPackAsked") s.firstRunArtPackAsked = v != "0";
+        else if (k == "setupGuideVersion") s.setupGuideVersion = v.substr(0, 64);
         else if (k == "appUpdateUrl") s.appUpdateUrl = v;
         else if (k == "terrain3d") s.terrain3d = terrain3dFrom(v);
         else if (k == "terrain2d") s.terrain2d = terrain2dFrom(v);
@@ -181,6 +208,7 @@ Settings Settings::read(std::istream& in) {
         else if (k == "mapSurroundings") s.mapSurroundings = v == "on" || v == "1";
         else if (k == "mapSurroundingsFull") s.mapSurroundingsFull = v == "on" || v == "1";
         else if (k == "naturalGrade") s.naturalGrade = v == "on" || v == "1";
+        else if (k == "epicSandworm") s.epicSandworm = v == "on" || v == "1";
         else if (k == "vehicleWrecks") s.vehicleWrecks = v == "on" || v == "1";
         else if (k == "headlights") s.headlights = headlightsFrom(v);
         else if (k == "photoTerrain") s.photoTerrain = v == "on" || v == "1";
@@ -221,7 +249,23 @@ Settings Settings::read(std::istream& in) {
         else if (k == "vehicleAnimation") s.vehicleAnimation = v == "original" ? VehicleAnimation::Original : VehicleAnimation::Modern;
         else if (k == "shroudLook") s.shroudLook = v == "sandstorm" ? ShroudLook::Sandstorm : ShroudLook::Black;
         else if (k == "stormLightning") s.stormLightning = v == "on" || v == "1";
+        else if (k == "unitSilhouettes") s.unitSilhouettes = v == "on" || v == "1";
+        else if (k == "decorProps") s.decorProps = v == "on" || v == "1";
+        else if (k == "boldSelection") s.boldSelection = v == "on" || v == "1";
+        else if (k == "infantryHalo") s.infantryHalo = v == "on" || v == "1";
+        else if (k == "wormHealthBar") s.wormHealthBar = v == "on" || v == "1";
+        else if (k == "unitNames") s.unitNames = v == "on" || v == "1";
+        else if (k == "modelVersion") s.modelVersion = modelVersionFrom(v);
+        else if (k == "lowPolySoldiers") { if (v == "on" || v == "1") s.modelVersion = ModelVersion::Previous; }  // (0.0.7 dev builds)
+        else if (k == "softMapEdge") s.softMapEdge = v == "on" || v == "1";
         else if (k == "shroud") { s.shroud = v == "classic" ? Shroud::Classic : Shroud::Soft; sawShroud = true; }
+        else if (k == "productionMenu") { s.setProductionMenu(v); sawProductionMenu = true; }
+        else if (k == "compactSidebar") { s.setSidebarLayout(v == "1" ? "compact" : "full"); sawSidebarLayout = true; }  // legacy preference
+        else if (k == "sidebarLayout") { s.setSidebarLayout(v); sawSidebarLayout = true; }
+        else if (k == "producerShortcuts") { s.setProducerDock(v); sawProducerDock = true; }
+        else if (k == "fieldOrdersHintShown") s.fieldOrdersHintShown = v == "1";
+        else if (k == "minimapLook") s.detailedMinimap = v != "original";
+        else if (k == "compactTransparency") s.compactTransparency = panelTransparencyFrom(v);
         else if (k == "panelTransparency") s.panelTransparency = panelTransparencyFrom(v);
         else if (k == "healthBars") s.healthBars = v == "hover" ? HealthBars::Hover : v == "always" ? HealthBars::Always : v == "damaged-all" ? HealthBars::DamagedAll : v == "damaged" ? HealthBars::Damaged : HealthBars::Selected;
         else if (k == "groupNumbers") s.groupNumbers = groupNumbersFrom(v);
@@ -251,7 +295,10 @@ Settings Settings::read(std::istream& in) {
             else if (k == "unitReadySpeech") s.unitReadySpeech = v == "order" ? UnitReadySpeech::OrderComplete : UnitReadySpeech::EveryUnit;
             else if (k == "cheats") s.cheats = v != "0";
             else if (k == "rallyPoints") s.rallyPoints = v != "0";
+            else if (k == "editorAiAssistant") s.editorAiAssistant = v == "1";
             else if (k == "infantryTurns") s.infantryTurns = v == "moving";
+            else if (k == "factoryQueues") s.factoryQueues = v == "1" || v == "on";
+            else if (k == "veterancy") s.veterancy = v == "1" || v == "on";
             else if (k == "unitMovement") { s.modernMovement = v == "modern"; sawMovement = true; }
             else if (k == "starportRetry") { s.starportRetry = v != "0"; sawStarportRetry = true; }
             else if (k == "buildTopRow") { s.buildTopRow = v != "0"; sawBuildTopRow = true; }
@@ -262,10 +309,19 @@ Settings Settings::read(std::istream& in) {
             else if (k == "mouseConfine") s.mouseConfine = v == "1" || v == "on";
             else if (k == "wormsEatThumpers") { s.wormsEatThumpers = v != "0"; sawWormsEatThumpers = true; }
             else if (k == "freeHarvester") { s.freeHarvester = v != "0"; sawFreeHarvester = true; }
+            else if (k == "noBuildingDecay") s.noBuildingDecay = v == "1";
+            else if (k == "fireOnTheMove") s.fireOnTheMove = v == "1";
+            else if (k == "buildSpeed") { const int n = toI(v, 100); s.buildSpeed = n == 150 || n == 200 || n == 300 ? n : 100; }
+            else if (k == "noMpOnlyUnits") s.noMpOnlyUnits = v == "1";
+            else if (k == "idleHarvesters") s.idleHarvesters = v == "1";
+            else if (k == "sharedStarts") s.sharedStarts = v == "1";
+            else if (k == "pushInfantry") s.pushInfantry = v == "1";
+            else if (k == "fogOfWar") s.fogOfWar = v == "1";
             else if (k == "coopEnemyStrength") s.coopEnemyStrength = std::clamp(std::atoi(v.c_str()), 0, 2);
             else if (k == "modernAi") s.modernAi = v != "0";
+            else if (k == "aiScaleToPlayer") s.aiScaleToPlayer = v == "1";
             else if (k == "modernAiRev") sawModernAiRev = true;
-            else if (k == "starportOrderLimit") { const int n = toI(v, 6); s.starportOrderLimit = n == 10 || n == 15 || n == 20 || n == 0 ? n : 6; }
+            else if (k == "starportOrderLimit") { const int n = toI(v, 6); s.starportOrderLimit = n == 10 || n == 15 || n == 20 || n == 0 || n == 255 ? n : 6; }
             else if (k == "cdRules") s.cdRules = v == "1.00" ? Settings::CdRules::Installed : v == "1.06" ? Settings::CdRules::V106 : Settings::CdRules::Auto;
             else if (k == "scrollDevice") s.scrollDevice = scrollDeviceFrom(v);
             else if (k == "rightDragKeepsSelection") s.rightDragKeepsSelection = v != "0";
@@ -312,6 +368,10 @@ Settings Settings::read(std::istream& in) {
             else if (k == "skirmishTech") s.skirmishTech = std::clamp(toI(v, 7), 1, 9);
             else if (k == "skirmishCredits") s.skirmishCredits = std::clamp(toI(v, 5000), 0, 100000);
             else if (k == "skirmishDifficulty") s.skirmishDifficulty = std::clamp(toI(v, 1), 0, 2);
+            else if (k == "skirmishKit") {
+                const int kit = toI(v, 0);
+                s.skirmishKit = kit >= 0 && kit < game::kStartKitLevels ? kit : 0;
+            }
             else if (k == "skirmishUnits") s.skirmishUnits = std::clamp(toI(v, 10), 0, 10);
             else if (k == "skirmishWorms") s.skirmishWorms = std::clamp(toI(v, 0), 0, 3);
             else if (k == "skirmishColour") s.skirmishColour = std::clamp(toI(v, 0), 0, 7);
@@ -322,9 +382,10 @@ Settings Settings::read(std::istream& in) {
                 std::size_t i = 0, at = 0;
                 while (i < s.skirmishAiSlots.size() && at <= v.size()) {
                     const std::size_t end = std::min(v.find(';', at), v.size());
-                    int h = -1, c = -1, t = 0, d = -1;
-                    if (std::sscanf(v.substr(at, end - at).c_str(), "%d,%d,%d,%d", &h, &c, &t, &d) == 4)
-                        s.skirmishAiSlots[i] = {std::clamp(h, -1, 3), std::clamp(c, -1, 7), std::clamp(t, 0, 4), std::clamp(d, -1, 2)};
+                    int h = -1, c = -1, t = 0, d = -1, credits = -1;
+                    if (std::sscanf(v.substr(at, end - at).c_str(), "%d,%d,%d,%d,%d", &h, &c, &t, &d, &credits) >= 4)
+                        s.skirmishAiSlots[i] = {std::clamp(h, -1, 3), std::clamp(c, -1, 7), std::clamp(t, 0, 4),
+                                                std::clamp(d, -1, 2), std::clamp(credits, -1, 100000)};
                     ++i;
                     at = end + 1;
                 }
@@ -341,6 +402,14 @@ Settings Settings::read(std::istream& in) {
     }
     if (!sawGraphics && legacyHq) s.graphics = Graphics::Enhanced;
     if (!sawShroud) s.shroud = s.effects == Effects::Modern ? Shroud::Soft : Shroud::Classic;
+    // Field orders, Quick orders below the radar and the production menu are a NEW player's defaults (owner and
+    // Astra, 0.0.7). An existing settings.ini that never stored one of these keys keeps what it had before: the Full
+    // sidebar, no Quick orders, the Auto production menu (a first start's template takes the new defaults).
+    if (!newPlayer) {
+        if (!sawSidebarLayout) s.sidebarLayout = SidebarLayout::Full;
+        if (!sawProducerDock) s.producerDock = ProducerDock::Off;
+        if (!sawProductionMenu) s.productionMenu = ProductionPopup::Auto;
+    }
     // The terrain of the Enhanced / 3D presets became "Designed (faithful)" (owner decision
     // 2026-11-11). A file that names one of those presets and holds exactly its values from
     // before - the terrain "designed" - follows the preset to its new terrain; a file on Custom
@@ -505,6 +574,14 @@ void Settings::applyPreset(GraphicsPreset p) {
         showLastEnemies = false;  // nor points at the last enemies
         wormsEatThumpers = false;  // the original worm only sits at a thumper
         freeHarvester = false;  // the original: only a new refinery's free harvester (and mission scripts)
+        noBuildingDecay = false;  // the original decays buildings off concrete to half health (Slon's rule)
+        fireOnTheMove = false;  // the original fires only from a tile centre (Slon's rule)
+        buildSpeed = 100;  // the original production speed (0.0.7 rules: none of them in any preset)
+        noMpOnlyUnits = false;
+        idleHarvesters = false;
+        sharedStarts = false;
+        pushInfantry = false;  // the original refuses a building over any unit
+        fogOfWar = false;  // the original shroud only (game/fog.hpp)
         modernAi = false;  // the original computer player
         starportOrderLimit = 6;  // the original's 6 units per starport order (no preset raises it: balance)
         modernMovement = false;  // the original tile-by-tile movement (a per-game rule, new games)
@@ -636,6 +713,7 @@ bool Settings::save() const {
 void Settings::write(std::ostream& out) const {
     out << "# d2k-mac settings\n"
         << "dataDir=" << contractPortablePath(dataDir) << "\n"
+        << "menuStyle=" << (menuStyle == MenuStyle::Auto ? "auto" : menuStyle == MenuStyle::Original ? "original" : "enhanced") << "\n"
         << "graphics=" << graphicsName(graphics) << "\n"
         << "graphicsPreset=" << graphicsPresetName(activePreset()) << "\n"
         << "artPack=" << artPack << "\n"
@@ -645,6 +723,7 @@ void Settings::write(std::ostream& out) const {
         << "artPackUpdateCheck=" << (artPackUpdateCheck ? 1 : 0) << "\n"
         << "artPackManifestUrl=" << artPackManifestUrl << "\n"
         << "firstRunArtPackAsked=" << (firstRunArtPackAsked ? 1 : 0) << "\n"
+        << "setupGuideVersion=" << setupGuideVersion << "\n"
         << "appUpdateUrl=" << appUpdateUrl << "\n"
         << "terrain3d=" << terrain3dName(terrain3d) << "\n"
         << "terrain2d=" << terrain2dName(terrain2d) << "\n"
@@ -661,6 +740,7 @@ void Settings::write(std::ostream& out) const {
         << "mapSurroundings=" << (mapSurroundings ? "on" : "off") << "\n"
         << "mapSurroundingsFull=" << (mapSurroundingsFull ? "on" : "off") << "\n"
         << "naturalGrade=" << (naturalGrade ? "on" : "off") << "\n"
+        << "epicSandworm=" << (epicSandworm ? "on" : "off") << "\n"
         << "vehicleWrecks=" << (vehicleWrecks ? "on" : "off") << "\n"
         << "headlights=" << headlightsName(headlights) << "\n"
         << "photoTerrain=" << (photoTerrain ? "on" : "off") << "\n"
@@ -702,10 +782,25 @@ void Settings::write(std::ostream& out) const {
         << "shroud=" << shroudName(shroud) << "\n"
         << "shroudLook=" << shroudLookName(shroudLook) << "\n"
         << "stormLightning=" << (stormLightning ? "on" : "off") << "\n"
+        << "unitSilhouettes=" << (unitSilhouettes ? "on" : "off") << "\n"
+        << "decorProps=" << (decorProps ? "on" : "off") << "\n"
+        << "boldSelection=" << (boldSelection ? "on" : "off") << "\n"
+        << "infantryHalo=" << (infantryHalo ? "on" : "off") << "\n"
+        << "wormHealthBar=" << (wormHealthBar ? "on" : "off") << "\n"
+        << "unitNames=" << (unitNames ? "on" : "off") << "\n"
+        << "modelVersion=" << modelVersionName(modelVersion) << "\n"
+        << "softMapEdge=" << (softMapEdge ? "on" : "off") << "\n"
         << "healthBars=" << healthBarsName(healthBars) << "\n"
         << "groupNumbers=" << groupNumbersName(groupNumbers) << "\n"
         << "infantryScale=" << infantryScale << "\n"
         << "infantryRev=1\n"
+        << "productionMenu=" << (productionMenu == ProductionPopup::Auto ? "auto" :
+                                 productionMenu == ProductionPopup::On ? "1" : "0") << "\n"
+        << "sidebarLayout=" << sidebarLayoutName() << "\n"
+        << "producerShortcuts=" << producerDockName() << "\n"
+        << "fieldOrdersHintShown=" << (fieldOrdersHintShown ? 1 : 0) << "\n"
+        << "minimapLook=" << (detailedMinimap ? "detailed" : "original") << "\n"
+        << "compactTransparency=" << panelTransparencyName(compactTransparency) << "\n"
         << "panelTransparency=" << panelTransparencyName(panelTransparency) << "\n"
         << "fullscreen=" << (fullscreen ? 1 : 0) << "\n"
         << "fullscreenScale=" << fullscreenScale << "\n"
@@ -728,7 +823,10 @@ void Settings::write(std::ostream& out) const {
         << "unitReadySpeech=" << (unitReadySpeech == UnitReadySpeech::OrderComplete ? "order" : "every") << "\n"
         << "cheats=" << (cheats ? 1 : 0) << "\n"
         << "rallyPoints=" << (rallyPoints ? 1 : 0) << "\n"
+        << "editorAiAssistant=" << (editorAiAssistant ? 1 : 0) << "\n"
         << "infantryTurns=" << (infantryTurns ? "moving" : "original") << "\n"
+        << "factoryQueues=" << (factoryQueues ? 1 : 0) << "\n"
+        << "veterancy=" << (veterancy ? 1 : 0) << "\n"
         << "unitMovement=" << (modernMovement ? "modern" : "original") << "\n"
         << "starportRetry=" << (starportRetry ? 1 : 0) << "\n"
         << "buildTopRow=" << (buildTopRow ? 1 : 0) << "\n"
@@ -739,9 +837,18 @@ void Settings::write(std::ostream& out) const {
         << "mouseConfine=" << (mouseConfine ? 1 : 0) << "\n"
         << "wormsEatThumpers=" << (wormsEatThumpers ? 1 : 0) << "\n"
         << "freeHarvester=" << (freeHarvester ? 1 : 0) << "\n"
+        << "noBuildingDecay=" << (noBuildingDecay ? 1 : 0) << "\n"
+        << "fireOnTheMove=" << (fireOnTheMove ? 1 : 0) << "\n"
+        << "buildSpeed=" << buildSpeed << "\n"
+        << "noMpOnlyUnits=" << (noMpOnlyUnits ? 1 : 0) << "\n"
+        << "idleHarvesters=" << (idleHarvesters ? 1 : 0) << "\n"
+        << "sharedStarts=" << (sharedStarts ? 1 : 0) << "\n"
+        << "pushInfantry=" << (pushInfantry ? 1 : 0) << "\n"
+        << "fogOfWar=" << (fogOfWar ? 1 : 0) << "\n"
         << "coopEnemyStrength=" << std::clamp(coopEnemyStrength, 0, 2) << "\n"
         << "modernAi=" << (modernAi ? 1 : 0) << "\n"
         << "modernAiRev=1\n"
+        << "aiScaleToPlayer=" << (aiScaleToPlayer ? 1 : 0) << "\n"
         << "starportOrderLimit=" << starportOrderLimit << "\n"
         << "cdRules=" << (cdRules == CdRules::Installed ? "1.00" : cdRules == CdRules::V106 ? "1.06" : "auto") << "\n"
         << "attackMove=" << (attackMove ? 1 : 0) << "\n"
@@ -756,8 +863,12 @@ void Settings::write(std::ostream& out) const {
         << "upgradeReminder=" << (upgradeReminder ? 1 : 0) << "\n"
         << "cursorSize=" << cursorSize << "\n"
         << "shiftAddsGroup=" << (shiftAddsGroup ? 1 : 0) << "\n"
+        << "shiftQueue=" << (shiftQueue ? 1 : 0) << "\n"
+        << "attackMoveConfirm=" << (attackMoveConfirm == AttackMoveConfirm::LeftClick ? "left" : "right") << "\n"
+        << "targetLines=" << (targetLines == TargetLines::Off ? "off" : targetLines == TargetLines::Always ? "always" : "brief") << "\n"
         << "doubleClickSelect=" << (doubleClickRadius > 0 ? std::to_string(doubleClickRadius) : std::string("screen")) << "\n"
         << "doubleClickOriginal=" << (doubleClickOriginal ? 1 : 0) << "\n"
+        << "repairButtons=" << (repairButtons ? 1 : 0) << "\n"
         << "boxSelectHarvesters=" << (boxSelectHarvesters ? 1 : 0) << "\n"
         << "dragScroll=" << (dragScroll == DragScroll::Push ? "push" : dragScroll == DragScroll::Off ? "off" : "grab") << "\n"
         << "autoSave=" << autoSave << "\n"
@@ -791,6 +902,7 @@ void Settings::write(std::ostream& out) const {
         << "skirmishTech=" << skirmishTech << "\n"
         << "skirmishCredits=" << skirmishCredits << "\n"
         << "skirmishDifficulty=" << skirmishDifficulty << "\n"
+        << "skirmishKit=" << skirmishKit << "\n"
         << "skirmishUnits=" << skirmishUnits << "\n"
         << "skirmishWorms=" << skirmishWorms << "\n"
         << "skirmishColour=" << skirmishColour << "\n"
@@ -801,7 +913,7 @@ void Settings::write(std::ostream& out) const {
                std::string out;
                for (const SkirmishAiSlot& a : skirmishAiSlots)
                    out += (out.empty() ? "" : ";") + std::to_string(a.house) + "," + std::to_string(a.color) + "," + std::to_string(a.team) + "," +
-                          std::to_string(a.difficulty);
+                          std::to_string(a.difficulty) + "," + std::to_string(a.credits);
                return out;
            }() << "\n"
         << "playerName=" << playerName << "\n"

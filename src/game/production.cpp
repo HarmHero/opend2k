@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <span>
 
 namespace d2k::game {
 
@@ -135,6 +136,9 @@ std::uint32_t World::unitBuildSpeedPercent(int type, int side) const {
         v = 100;
     } else if (beh == behaviour::kDeathHand) {
         if (s.powerPercent >= 100) v = 100;
+    } else if (separateUnit(type)) {
+        // The job has one validated producer. Only power and difficulty modify its rate.
+        v = powerScale(100, s.powerPercent);
     } else {
         const std::uint8_t g = static_cast<std::uint8_t>(t.prereq1BuildingGroup);
         const std::uint8_t g2 = g == gid(T, group_ids::kAtHiTechQueue) ? gid(T, group_ids::kHiTechQueue) : g;
@@ -145,6 +149,23 @@ std::uint32_t World::unitBuildSpeedPercent(int type, int side) const {
         v = powerScale(v, s.powerPercent);
     }
     return (difficultySpeedPercent(side) * v) / 100;
+}
+
+// "Multiplayer-only units" (not original option; DaveKing12345, GitHub #88): Off leaves the multiplayerOnly templates
+// out of every sidebar. The world is set up before the frontend applies the rule, so the icons are rebuilt here (at
+// the start nothing is queued: updateIcons has nothing to refund).
+void World::setNoBuildingDecay(bool off) {
+    const bool v = mp_.active ? (mp_.rules & mp_rules::kNoBuildingDecay) != 0 : off;
+    if (v == noBuildingDecay_) return;
+    noBuildingDecay_ = v;
+    for (int s = 0; s < kMaxSides; ++s) updateIcons(s);  // concrete leaves / returns to the build lists
+}
+
+void World::setNoMpOnlyUnits(bool off) {
+    const bool v = mp_.active ? (mp_.rules & mp_rules::kNoMpOnlyUnits) != 0 : off;
+    if (v == noMpOnlyUnits_) return;
+    noMpOnlyUnits_ = v;
+    for (int s = 0; s < kMaxSides; ++s) updateIcons(s);
 }
 
 // GetBuildingBuildSpeedPercentage 0x442b10: by construction yard count.
@@ -226,10 +247,10 @@ void World::updateIcons(int side) {
             maxY = std::max(maxY, uy + 1);
         }
     }
-    s.baseMinY = minY < 1 ? 0 : (minY & 0xff);
-    s.baseMaxY = std::min(maxY, height_ - 1) & 0xff;
-    s.baseMinX = minX < 1 ? 0 : (minX & 0xff);
-    s.baseMaxX = std::min(maxX, width_ - 1) & 0xff;
+    s.baseMinY = minY < 1 ? 0 : coords().t8(minY);
+    s.baseMaxY = coords().t8(std::min(maxY, height_ - 1));
+    s.baseMinX = minX < 1 ? 0 : coords().t8(minX);
+    s.baseMaxX = coords().t8(std::min(maxX, width_ - 1));
     const std::uint8_t tech = static_cast<std::uint8_t>(s.techLevel);
     auto upgradesOf = [&](int g) { return g >= 0 && g < formats::kMaxBuildingTypes ? s.upgrades[g] : 0; };
     auto housesOf = [&](int g) { return g >= 0 && g < formats::kMaxBuildingTypes ? houses[g] : 0; };
@@ -271,6 +292,8 @@ void World::updateIcons(int side) {
     for (int i = 0; i < formats::kMaxBuildingTypes; ++i) {
         if (!s.buildable[i]) continue;
         const int v = sideVersionOfBuilding(s, T.buildings[i].buildingGroup, true);
+        // Not original: "Concrete: Not needed" offers no concrete slabs (every side; the AI then never orders any).
+        if (v >= 0 && noBuildingDecay_ && T.buildings[v].specialBehavior == building_behaviour::kConcrete) continue;
         if (v >= 0 && s.buildingIcons.size() < 60) s.buildingIcons.push_back(v);  // AddBuildingIcon 0x46c680
     }
     for (int i = 0; i < T.unitCount; ++i) {
@@ -288,6 +311,7 @@ void World::updateIcons(int side) {
             // the Thumper (special behaviour 14) additionally needs sandworms on (gNetWorms).
             if (!(skirmish || mp_.active)) ok = false;
             if (t.specialBehavior == 14 && !netWorms_) ok = false;
+            if (noMpOnlyUnits_) ok = false;  // not original: "Multiplayer-only units: Off" (DaveKing12345, GitHub #88)
         }
         if (!ok) continue;
         const int v = sideVersionOfUnit(s, t.unitGroup, true);
@@ -311,6 +335,14 @@ void World::updateIcons(int side) {
                 q.type = -1;
             }
     }
+    for (auto& line : factoryLines_[side]) {
+        auto& q = line.head;
+        if (q.type >= 0 && std::find(s.unitIcons.begin(), s.unitIcons.end(), q.type) == s.unitIcons.end()) {
+            returnCredits(side, q.paid);
+            s.buildings[line.factory].flags &= ~building_flags::kAnimPermanent;
+            q = {};
+        }
+    }
     if (isHuman(side)) {
         const int dh = gid(T, 19);  // Death Hand missile
         if (std::find(prevU.begin(), prevU.end(), dh) == prevU.end() &&
@@ -323,6 +355,7 @@ void World::updateIcons(int side) {
 bool World::canUnitBeBuilt(int side, int type, bool specialOk) const {
     const auto& T = rules_.templates->bin;
     if (specialOk && isSpecialWeapon(T.units[type].specialBehavior)) return true;
+    if (separateUnit(type)) return idleProducer(side, type) != kNoIndex;
     const int g = T.units[type].prereq1BuildingGroup;
     for (const auto& q : sides_[side].unitQueue) {
         if (q.type < 0) continue;
@@ -344,12 +377,24 @@ bool World::canSideUpgradeGroup(int side, int group) const {
            static_cast<std::uint8_t>(s.techLevel);
 }
 
+const Building* World::unitProducer(int side, int type) const {
+    if (side < 0 || side >= int(sides_.size()) || type < 0 || type >= rules_.templates->bin.unitCount) return nullptr;
+    int x, y, tx, ty;
+    if (const auto* free = findUnitExitBuilding(type, side, x, y, tx, ty, true)) return free;
+    return findUnitExitBuilding(type, side, x, y, tx, ty, false);
+}
+
+Building* World::findUnitExitBuilding(int type, int side, int& sx, int& sy, int& tx, int& ty, bool needFree, int factory) {
+    // All results point into this world's building pool. Only production can mutate the chosen building.
+    return const_cast<Building*>(static_cast<const World&>(*this).findUnitExitBuilding(type, side, sx, sy, tx, ty, needFree, factory));
+}
+
 // FindUnitExitBuilding 0x442c20: the factory a unit type leaves from (primary first, then any
 // building of the factory group the unit's house mask allows) and its exit tiles: spawn at
 // exit point 1, walk to exit point 2. needFree: the spawn tile must have no unit.
-Building* World::findUnitExitBuilding(int type, int side, int& sx, int& sy, int& tx, int& ty, bool needFree) {
+const Building* World::findUnitExitBuilding(int type, int side, int& sx, int& sy, int& tx, int& ty, bool needFree, int factory) const {
     const auto& T = rules_.templates->bin;
-    Side& s = sides_[side];
+    const Side& s = sides_[side];
     const auto& ut = T.units[type];
     const std::uint32_t g = static_cast<std::uint32_t>(ut.prereq1BuildingGroup);
     auto P = [&](int k) { return s.primaryBuilding[k]; };
@@ -364,21 +409,25 @@ Building* World::findUnitExitBuilding(int type, int side, int& sx, int& sy, int&
     else if (g == gid(T, group_ids::kOrdosPalace)) idx = P(10) != kNoIndex ? P(10) : P(9) != kNoIndex ? P(9) : P(8);
     else if (type != sardaukarDropType_ || type < 0) return nullptr;  // DebugFatal "Unit expects to arrive from unknown building"
     // (not original: the Sardaukar drop charges at any Imperial palace of the side, found below)
-    auto exits = [&](Building& b) {
+    auto exits = [&](const Building& b) {
         const auto& bt = buildingTemplate(b);
         const int x = div32(px16(b.posX)), y = div32(px16(b.posY) - bt.artHeight);
-        sx = static_cast<std::uint8_t>(bt.exitPoint1X + x);
-        sy = static_cast<std::uint8_t>(bt.exitPoint1Y + y);
-        tx = static_cast<std::uint8_t>(bt.exitPoint2X + x);
-        ty = static_cast<std::uint8_t>(bt.exitPoint2Y + y);
+        sx = coords().t8(bt.exitPoint1X + x);
+        sy = coords().t8(bt.exitPoint1Y + y);
+        tx = coords().t8(bt.exitPoint2X + x);
+        ty = coords().t8(bt.exitPoint2Y + y);
         return !needFree || !inBounds(sx, sy) || (cell(sx, sy).flags & kAnyUnit) == 0;
     };
+    if (factory != kNoIndex) {
+        if (!canProduceAt(side, type, factory)) return nullptr;
+        return exits(s.buildings[factory]) ? &s.buildings[factory] : nullptr;
+    }
     if (idx != kNoIndex) {
-        Building& b = s.buildings[static_cast<std::size_t>(idx) % s.buildings.size()];
+        const Building& b = s.buildings[static_cast<std::size_t>(idx) % s.buildings.size()];
         if ((ut.prereq1OwnerHouse & buildingTemplate(b).ownerHouse) && exits(b)) return &b;
     }
     for (int i = s.firstBuilding; i != -1; i = s.nextObject(i)) {
-        Building& b = s.buildings[i];
+        const Building& b = s.buildings[i];
         const auto& bt = buildingTemplate(b);
         if (bt.buildingGroup == g && (ut.prereq1OwnerHouse & bt.ownerHouse) && exits(b)) return &b;
     }
@@ -388,14 +437,28 @@ Building* World::findUnitExitBuilding(int type, int side, int& sx, int& sy, int&
 // =======================================================================================
 // Queue orders
 
+namespace {
+// Use the original algorithms for both layouts. A local line exposes a
+// single slot and its own ordered runs, including round-robin repetition.
+struct ProductionView {
+    std::span<ProductionSlot> unitQueue;
+    std::vector<AutoBuildEntry>& autoQueue;
+
+    ProductionView(Side& s, FactoryQueue* line)
+        : unitQueue(line ? std::span(&line->head, 1) : std::span<ProductionSlot>(s.unitQueue)),
+          autoQueue(line ? line->runs : s.autoQueue) {}
+};
+}  // namespace
+
 // ModelBuildUnitPick 0x455510 (order 0x27).
-void World::unitPick(int side, int type) {
+void World::unitPick(int side, int type, FactoryQueue* line) {
     if (type < 0 || type >= formats::kMaxUnitTypes) return;  // (an order from a mission script or a peer)
     const auto& T = rules_.templates->bin;
     Side& s = sides_[side];
+    const auto slots = ProductionView(s, line).unitQueue;
     const int beh = T.units[type].specialBehavior;
     const char* speech = T.units[type].isInfantry ? "TRAINING" : "BUILDING";
-    for (auto& q : s.unitQueue) {
+    for (auto& q : slots) {
         if (q.type != (type & 0xffff)) continue;
         if (!q.onHold) return;
         if (s.cash + s.spice == 0 && T.units[type].cost != 0) return;
@@ -403,9 +466,9 @@ void World::unitPick(int side, int type) {
         mentat(side, speech, false);
         return;
     }
-    if (!canUnitBeBuilt(side, type, true)) return;
-    auto it = std::find_if(s.unitQueue.begin(), s.unitQueue.end(), [](const ProductionSlot& q) { return q.type == -1; });
-    if (it == s.unitQueue.end()) return;  // DebugFatal "MAX_BUILDABLE_UNITS exceeded"
+    if (!line && !canUnitBeBuilt(side, type, true)) return;
+    auto it = std::find_if(slots.begin(), slots.end(), [](const ProductionSlot& q) { return q.type == -1; });
+    if (it == slots.end()) return;  // DebugFatal "MAX_BUILDABLE_UNITS exceeded"
     *it = ProductionSlot{};
     it->type = type & 0xff;
     if (s.cash + s.spice == 0) {
@@ -418,16 +481,17 @@ void World::unitPick(int side, int type) {
 
 // FUN_00455750 (order 0x28): first click puts it on hold, the second (or a finished item)
 // cancels with a refund. Quirk: only slots 0..7 are searched.
-void World::unitCancel(int side, int type) {
-    Side& s = sides_[side];
-    for (int i = 0; i < 8; ++i) {
-        ProductionSlot& q = s.unitQueue[i];
+void World::unitCancel(int side, int type, FactoryQueue* line) {
+    const auto slots = ProductionView(sides_[side], line).unitQueue;
+    for (int i = 0; i < (line ? 1 : 8); ++i) {
+        ProductionSlot& q = slots[i];
         if (q.type != (type & 0xffff)) continue;
+        if (line) sides_[side].buildings[line->factory].flags &= ~building_flags::kAnimPermanent;
         if (!q.onHold && q.progress != kBuildDone) {
             q.onHold = true;
             mentat(side, "ONHOLD", false);
         } else {
-            returnCredits(side, static_cast<std::int32_t>((q.progress * unitCost(type & 0xffff, side)) / kBuildDone));
+            returnCredits(side, line ? q.paid : static_cast<std::int32_t>((q.progress * unitCost(type & 0xffff, side)) / kBuildDone));
             q.type = -1;
             mentat(side, "CANCELLED", false);
         }
@@ -441,15 +505,15 @@ void World::unitCancel(int side, int type) {
 // (clicking a, b, c, a, b, c gives six runs of 1 and builds a, b, c, a, b, c; a, a, b gives a:2, b:1).
 // A type may appear in several runs. Per factory group (prereq1BuildingGroup, the original's
 // one-unit-per-group rule of w_CanUnitBeBuilt) the first run feeds the group's ProductionSlot whenever
-// it is free. An infinite run (a type set to build forever) stands for all of that type: it takes the
-// place of the type's first run, and goes to the back after each unit it starts, so infinite types
-// alternate round-robin and a finite run chosen after them gets its turn when it comes up. Removing one
+// it is free. The toggle replaces every run of a type with one infinite run. An Alt-click
+// adds one recurring turn instead, so two clicks on one type and one on another give 2:1.
+// Recurring turns rotate after production, including when a player adds to a busy line. Removing one
 // unit takes it from the type's LAST run. Starting a slot is free; the cost is paid progressively by
 // updateProduction as in the original, which stalls while the side cannot pay. The AI never queues
 // these orders.
 
 namespace {
-ProductionSlot* slotOfType(Side& s, int type) {
+ProductionSlot* slotOfType(ProductionView s, int type) {
     for (auto& q : s.unitQueue)
         if (q.type >= 0 && q.type == type) return &q;
     return nullptr;
@@ -459,31 +523,32 @@ const ProductionSlot* slotOfType(const Side& s, int type) {
         if (q.type >= 0 && q.type == type) return &q;
     return nullptr;
 }
-std::vector<AutoBuildEntry>::iterator autoEntry(Side& s, int type) {
+std::vector<AutoBuildEntry>::iterator autoEntry(ProductionView s, int type) {
     return std::find_if(s.autoQueue.begin(), s.autoQueue.end(), [&](const AutoBuildEntry& e) { return e.type == type; });
 }
 // The type's last run (removals take from the end of the click order).
-std::vector<AutoBuildEntry>::iterator autoLastEntry(Side& s, int type) {
+std::vector<AutoBuildEntry>::iterator autoLastEntry(ProductionView s, int type) {
     for (auto it = s.autoQueue.end(); it != s.autoQueue.begin();)
         if ((--it)->type == type) return it;
     return s.autoQueue.end();
 }
-bool autoIsInfinite(const Side& s, int type) {
+bool autoIsInfinite(ProductionView s, int type) {
     return std::any_of(s.autoQueue.begin(), s.autoQueue.end(),
-                       [&](const AutoBuildEntry& e) { return e.type == type && e.remaining == kAutoInfinite; });
+                       [&](const AutoBuildEntry& e) { return e.type == type && e.repeating(); });
 }
-int autoQueued(const Side& s, int type) {  // finite units of the type not yet started, over all its runs
-    int n = 0;
+int autoRoom(ProductionView s, int type) {
+    const bool running = slotOfType(s, type);
+    int n = running ? 1 : 0;
     for (const auto& e : s.autoQueue)
-        if (e.type == type && e.remaining != kAutoInfinite) n += e.remaining;
-    return n;
+        if (e.type == type && !(running && e.remaining == kAutoServing)) n += e.repeating() ? 1 : e.remaining;
+    return kAutoMaxCount - n;
 }
 // Neighbouring finite runs of one type become one (after a run between them was used up).
 void autoMergeRuns(std::vector<AutoBuildEntry>& q) {
     std::vector<AutoBuildEntry> out;
     out.reserve(q.size());
     for (const AutoBuildEntry& e : q) {
-        if (!out.empty() && out.back().type == e.type && out.back().remaining != kAutoInfinite && e.remaining != kAutoInfinite)
+        if (!out.empty() && out.back().type == e.type && !out.back().repeating() && !e.repeating())
             out.back().remaining += e.remaining;
         else
             out.push_back(e);
@@ -492,43 +557,46 @@ void autoMergeRuns(std::vector<AutoBuildEntry>& q) {
 }
 }  // namespace
 
-void World::autoAdd(int side, int type, int n) {
+void World::autoAdd(int side, int type, int n, FactoryQueue* line) {
     const auto& T = rules_.templates->bin;
-    Side& s = sides_[side];
-    if (n < 1 || std::find(s.unitIcons.begin(), s.unitIcons.end(), type) == s.unitIcons.end()) return;
+    ProductionView s(sides_[side], line);
+    if (n < 1 || std::find(sides_[side].unitIcons.begin(), sides_[side].unitIcons.end(), type) == sides_[side].unitIcons.end()) return;
     if (isSpecialWeapon(T.units[type].specialBehavior)) return;
     ProductionSlot* q = slotOfType(s, type);
     if (q && q->onHold) q->onHold = false;  // (a unit put on hold in Original queue mode)
-    const int running = q ? 1 : 0;
-    if (autoIsInfinite(s, type)) return;
+    const auto first = autoEntry(s, type);
+    if (first != s.autoQueue.end() && first->remaining == kAutoInfinite) return;
     // Click order: a click on the type of the queue's last run adds to that run, any other starts a new run at the
     // end. The cap (kAutoMaxCount) is per type, over all its runs and the unit in production.
-    const int add = std::min(n, kAutoMaxCount - running - autoQueued(s, type));
+    const int add = std::min(n, autoRoom(s, type));
     if (add > 0) {
-        if (!s.autoQueue.empty() && s.autoQueue.back().type == type) s.autoQueue.back().remaining += add;
+        if (!s.autoQueue.empty() && s.autoQueue.back().type == type && !s.autoQueue.back().repeating())
+            s.autoQueue.back().remaining += add;
         else s.autoQueue.push_back({type, add});
-    } else if (autoEntry(s, type) == s.autoQueue.end()) {
-        return;
-    }
+    } else return;
     mentat(side, T.units[type].isInfantry ? "TRAINING" : "BUILDING", false);
 }
 
-void World::autoInfinite(int side, int type) {
+void World::autoInfinite(int side, int type, FactoryQueue* line, bool cycle) {
     const auto& T = rules_.templates->bin;
-    Side& s = sides_[side];
+    ProductionView s(sides_[side], line);
     if (type < 0 || type >= formats::kMaxUnitTypes || isSpecialWeapon(T.units[type].specialBehavior)) return;
     const auto ofType = [&](const AutoBuildEntry& e) { return e.type == type; };
-    if (autoIsInfinite(s, type)) {  // off again: the type leaves the queue, its unit in production is cancelled
-        s.autoQueue.erase(std::remove_if(s.autoQueue.begin(), s.autoQueue.end(), ofType), s.autoQueue.end());
-        autoCancelSlot(side, type);
-        mentat(side, "CANCELLED", false);
+    if (!cycle && autoIsInfinite(s, type)) {
+        autoRemove(side, type, line, true);
         return;
     }
-    if (std::find(s.unitIcons.begin(), s.unitIcons.end(), type) == s.unitIcons.end()) return;
+    if (std::find(sides_[side].unitIcons.begin(), sides_[side].unitIcons.end(), type) == sides_[side].unitIcons.end()) return;
     if (ProductionSlot* q = slotOfType(s, type); q && q->onHold) q->onHold = false;
     // The infinite run takes the place of the type's first run (its other runs are folded into it), else the end.
     auto it = autoEntry(s, type);
-    if (it != s.autoQueue.end()) {
+    if (cycle) {
+        if (autoRoom(s, type) <= 0) return;
+        // A toggle from a controller or an older save can become part of the mix.
+        if (it != s.autoQueue.end() && it->remaining == kAutoInfinite)
+            it->remaining = slotOfType(s, type) ? kAutoServing : kAutoCycle;
+        s.autoQueue.push_back({type, kAutoCycle});
+    } else if (it != s.autoQueue.end()) {
         it->remaining = kAutoInfinite;
         const auto first = it - s.autoQueue.begin();
         s.autoQueue.erase(std::remove_if(s.autoQueue.begin() + first + 1, s.autoQueue.end(), ofType), s.autoQueue.end());
@@ -539,31 +607,40 @@ void World::autoInfinite(int side, int type) {
     mentat(side, T.units[type].isInfantry ? "TRAINING" : "BUILDING", false);
 }
 
-void World::autoRemove(int side, int type) {
+void World::autoRemove(int side, int type, FactoryQueue* line, bool all) {
     const auto& T = rules_.templates->bin;
-    Side& s = sides_[side];
+    ProductionView s(sides_[side], line);
     if (type < 0 || type >= formats::kMaxUnitTypes || isSpecialWeapon(T.units[type].specialBehavior)) return;
     auto it = autoLastEntry(s, type);  // the last queued unit of the type (click order)
+    if (all) {
+        if (it == s.autoQueue.end() && !slotOfType(s, type)) return;
+        std::erase_if(s.autoQueue, [type](const AutoBuildEntry& e) { return e.type == type; });
+        autoMergeRuns(s.autoQueue);
+        autoCancelSlot(side, type, line);
+        mentat(side, "CANCELLED", false);
+        return;
+    }
     if (it != s.autoQueue.end()) {
         // Infinite: the unit in production is finished, nothing more is started.
-        if (it->remaining == kAutoInfinite || --it->remaining <= 0) {
+        if (it->repeating() || --it->remaining <= 0) {
             s.autoQueue.erase(it);
             autoMergeRuns(s.autoQueue);
         }
         return;
     }
     if (slotOfType(s, type)) {  // only the unit in production is left: cancel it
-        autoCancelSlot(side, type);
+        autoCancelSlot(side, type, line);
         mentat(side, "CANCELLED", false);
     }
 }
 
 // Cancel the unit in production like the original's second cancel click (FUN_00455750):
 // refund progress * cost / 0x5a00.
-void World::autoCancelSlot(int side, int type) {
-    Side& s = sides_[side];
+void World::autoCancelSlot(int side, int type, FactoryQueue* line) {
+    ProductionView s(sides_[side], line);
     if (ProductionSlot* q = slotOfType(s, type)) {
-        returnCredits(side, static_cast<std::int32_t>((q->progress * unitCost(type, side)) / kBuildDone));
+        if (line) sides_[side].buildings[line->factory].flags &= ~building_flags::kAnimPermanent;
+        returnCredits(side, line ? q->paid : static_cast<std::int32_t>((q->progress * unitCost(type, side)) / kBuildDone));
         q->type = -1;
     }
 }
@@ -571,19 +648,28 @@ void World::autoCancelSlot(int side, int type) {
 // Per tick before the unit slots advance: drop entries whose type can no longer be built
 // (icon gone: prerequisite / factory lost; or no factory to leave from), then start the first
 // entry of every factory group whose slot is free.
-void World::updateAutoQueue(int side) {
+void World::updateAutoQueue(int side, FactoryQueue* line) {
     const auto& T = rules_.templates->bin;
-    Side& s = sides_[side];
+    ProductionView s(sides_[side], line);
+    // Keep the current turn at the front until its unit leaves. Moving it to
+    // the back at start would put it ahead of clicks from the next few ticks.
+    // At most one turn per production group can finish in a tick.
+    for (auto it = s.autoQueue.begin(); it != s.autoQueue.end();) {
+        if (it->remaining == kAutoServing && !slotOfType(s, it->type)) {
+            it->remaining = kAutoCycle;
+            std::rotate(it, it + 1, s.autoQueue.end());
+        } else ++it;
+    }
     std::vector<AutoBuildEntry> keep, back;
     keep.reserve(s.autoQueue.size());
     for (AutoBuildEntry e : s.autoQueue) {
         int sx = 0, sy = 0, tx = 0, ty = 0;
         if (e.type < 0 || e.type >= formats::kMaxUnitTypes || isSpecialWeapon(T.units[e.type].specialBehavior) ||
-            std::find(s.unitIcons.begin(), s.unitIcons.end(), e.type) == s.unitIcons.end() ||
-            (!findUnitExitBuilding(e.type, side, sx, sy, tx, ty, false) &&
+            std::find(sides_[side].unitIcons.begin(), sides_[side].unitIcons.end(), e.type) == sides_[side].unitIcons.end() ||
+            (!findUnitExitBuilding(e.type, side, sx, sy, tx, ty, false, line ? line->factory : kNoIndex) &&
              unitOverride(side, e.type) != BuildOverride::Allowed))
             continue;
-        if (canUnitBeBuilt(side, e.type, false)) {
+        if (line || canUnitBeBuilt(side, e.type, false)) {
             auto it = std::find_if(s.unitQueue.begin(), s.unitQueue.end(), [](const ProductionSlot& q) { return q.type == -1; });
             if (it != s.unitQueue.end()) {
                 *it = ProductionSlot{};
@@ -592,7 +678,8 @@ void World::updateAutoQueue(int side) {
                     back.push_back(e);
                     continue;
                 }
-                if (--e.remaining <= 0) continue;
+                if (e.remaining == kAutoCycle) e.remaining = kAutoServing;
+                else if (--e.remaining <= 0) continue;
             }
         }
         keep.push_back(e);
@@ -600,6 +687,49 @@ void World::updateAutoQueue(int side) {
     keep.insert(keep.end(), back.begin(), back.end());
     autoMergeRuns(keep);
     s.autoQueue = std::move(keep);
+}
+
+namespace {
+bool constructionListed(const Side& side, int type) {
+    return type >= 0 && type < formats::kMaxBuildingTypes &&
+           std::find(side.buildingIcons.begin(), side.buildingIcons.end(), type) != side.buildingIcons.end();
+}
+}  // namespace
+
+// All yards still share the normal building slot, even in a match with
+// independent factory queues. Only the head of the line spends credits.
+void World::constructionOrder(const Order& o) {
+    auto& pending = construction_[o.side];
+    if (o.kind == Order::UnqueueBuilding) {
+        if (o.y != 0 && o.y != 1) return;
+        const auto it = std::find(pending.rbegin(), pending.rend(), o.x);
+        if (it != pending.rend()) {
+            pending.erase(std::prev(it.base()));
+            mentat(o.side, "CANCELLED", false);
+        } else if (o.y == 1 && sides_[o.side].buildingQueue.type == o.x && o.x >= 0) {
+            // A right click on the active icon still removes a matching
+            // order added earlier in this turn before holding the head.
+            buildingCancel(o.side, o.x);
+        }
+        return;
+    }
+    const Side& s = sides_[o.side];
+    if (o.y < 1 || o.y > kAutoMaxCount || !constructionListed(s, o.x)) return;
+    const int room = kAutoMaxCount - int(pending.size()) - int(s.buildingQueue.type >= 0);
+    if (room > 0) pending.insert(pending.end(), std::min(room, o.y), std::uint8_t(o.x));
+}
+
+void World::advanceConstruction(int side) {
+    const Side& s = sides_[side];
+    auto& pending = construction_[side];
+    // updateIcons applies the map's prerequisite rules and refunds a
+    // cancelled head. The untouched tail never needs a refund.
+    std::erase_if(pending, [&](int t) { return !constructionListed(s, t); });
+    if (!pending.empty() && s.buildingQueue.type < 0) {
+        const int type = pending.front();
+        pending.erase(pending.begin());
+        buildingPick(side, type);
+    }
 }
 
 // ModelBuildBuildingPick 0x455fc0 (order 0x24). Quirk: with an item on hold, any pick resumes it.
@@ -682,7 +812,7 @@ bool World::footprintFree(int type, int x, int y) const {
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 4; ++c, bit <<= 1) {
             if (!(t.tilesOccupiedAll & bit)) continue;
-            const int cx = (x & 0xff) + c, cy = (y & 0xff) + r;
+            const int cx = coords().t8(x) + c, cy = coords().t8(y) + r;
             if (cx >= width_ || cy >= height_ || (cell(cx, cy).flags & kOccupied)) return false;
         }
     return true;
@@ -693,7 +823,16 @@ void World::placeBuilding(int side, int type, int x, int y) {
     if (type < 0 || type >= formats::kMaxBuildingTypes) return;  // (-1: nothing picked)
     const auto& t = rules_.templates->bin.buildings[type];
     Side& s = sides_[side];
+    // Multiple clicks (or two co-op partners) can request the same ready
+    // structure in one turn, even when it was the last queued item.
+    if (s.buildingQueue.type != type) return;
     s.buildingQueue.placing = false;
+    pendingPlacement_[static_cast<std::size_t>(side & 7)] = {};  // ("Push infantry": a new placement replaces a waiting one)
+    // On a delayed network turn even a matching type may be a later
+    // order. Keep the existing AI and scripted placement rules.
+    if (((mp_.active && isHuman(side)) || !construction_[side].empty()) &&
+        (s.buildingQueue.progress != kBuildDone ||
+         !inBounds(x, y) || !canPlaceBuilding(side, type, x, y))) return;
     if (t.specialBehavior == building_behaviour::kConcrete) {
         s.buildingQueue.type = -1;
         addConcrete(side, type, x, y, t.tilesOccupiedSolid);
@@ -702,6 +841,9 @@ void World::placeBuilding(int side, int type, int x, int y) {
         s.buildingQueue.type = -1;
         addBuilding(side, type, x, y, false, false, false);
         playNamedFor(side, "S_BUILDUP", 0, x, y);
+    } else if (startPush(side, type, x, y)) {
+        // "Building placement: Push infantry" (not original): own soldiers on the spot walk off; the building goes up
+        // once they have left (updatePendingPlacements).
     } else if (t.specialBehavior == building_behaviour::kWall) {
         // "Wall repair" (not original): a finished wall placed on an own damaged wall replaces it - the segment
         // standing there gets full health (the wall linking stays as it is) and the built wall is used up.
@@ -734,6 +876,7 @@ int World::damagedWallAt(int side, int tileX, int tileY) const {
 void World::setBuildingAsPrimary(int side, int index) {
     Building* b = building(side, index);
     if (!b) return;
+    if (factoryQueues_ && (b->state == 17 || (b->flags & (building_flags::kSelling | building_flags::kSold)))) return;
     Side& s = sides_[side];
     int slot = -1;
     std::uint32_t clear = 0x90;
@@ -751,6 +894,7 @@ void World::setBuildingAsPrimary(int side, int index) {
     case 0x13: slot = 8; clear = 0x80; break;
     default: return;
     }
+    if (factoryQueues_ && productionBuilding(side, index)) clear = building_flags::kPrimary;
     const int old = s.primaryBuilding[slot];
     if (old != kNoIndex) s.buildings[static_cast<std::size_t>(old) % s.buildings.size()].flags &= ~clear;  // (DebugFatal if none)
     s.primaryBuilding[slot] = index;
@@ -763,6 +907,7 @@ void World::setBuildingAsPrimary(int side, int index) {
 void World::sellBuilding(int side, int index) {
     Building* b = building(side, index);
     if (!b || (b->flags & 0x1000000) || b->state == 17) return;
+    dropFactory(side, index);
     const std::uint8_t c = static_cast<std::uint8_t>(rules_.templates->bin.buildupArtFrames[b->type] * 3);
     b->buildupCounter = c;
     if (c == 0) {
@@ -783,6 +928,32 @@ void World::autoPickSpecialWeapons() {
         for (int t : sides_[side].unitIcons)  // (unitPick does not change the icon list)
             if (t != -1 && isSpecialWeapon(T.units[t].specialBehavior)) unitPick(side, t);
     }
+}
+
+// The card and the paid step must use the same integer rounding, including
+// the shared-line factory bonus and partial power.
+std::uint32_t World::buildIncrement(int side, int type, bool building) const {
+    if (cheats_.instantBuild[side]) return kBuildDone;
+    const auto& T = rules_.templates->bin;
+    if (!building) return ruleBuildStep((T.units[type].buildSpeed * unitBuildSpeedPercent(type, side)) / 100);
+    const auto speed = T.buildings[type].buildSpeedBuild;
+    auto step = (speed * buildingBuildSpeedPercent(side)) / 100;
+    if (!step && buildingOverride(side, type) == BuildOverride::Allowed)
+        step = (speed * difficultySpeedPercent(side)) / 100;  // no yard
+    return ruleBuildStep(step);
+}
+
+int World::buildDurationTicks(int side, int type, bool building) const {
+    if (side < 0 || side >= kMaxSides || type < 0 || !rules_.templates) return 0;
+    const auto& T = rules_.templates->bin;
+    if (type >= (building ? T.buildingCount : T.unitCount)) return 0;
+    auto step = buildIncrement(side, type, building);
+    if (!building && !cheats_.instantBuild[side] && unitOverride(side, type) == BuildOverride::Allowed &&
+        !unitProducer(side, type)) {
+        // The free-delivery override also works without a factory.
+        step = std::max<std::uint32_t>(1, (T.units[type].buildSpeed * difficultySpeedPercent(side)) / 100);
+    }
+    return step ? 1 + int((kBuildDone - 1) / step) : 0;
 }
 
 // One production tick of a slot (FUN_004467e0): the cost is deducted progressively. Each tick
@@ -809,41 +980,46 @@ void World::updateProduction() {
     const auto& T = rules_.templates->bin;
     for (int side = 0; side < kMaxSides; ++side) {
         Side& s = sides_[side];
+        if (!construction_[side].empty()) advanceConstruction(side);
         if (!s.autoQueue.empty()) updateAutoQueue(side);  // not original (extended queue)
+        auto& lines = factoryLines_[side];
+        for (auto& line : lines)
+            if (!line.runs.empty()) updateAutoQueue(side, &line);
         ProductionSlot& bq = s.buildingQueue;
         if (bq.type >= 0 && bq.progress < kBuildDone && !bq.onHold) {
-            const std::uint32_t pct = buildingBuildSpeedPercent(side);
-            std::uint32_t step = (T.buildings[bq.type].buildSpeedBuild * pct) / 100;
-            if (step == 0 && buildingOverride(side, bq.type) == BuildOverride::Allowed)  // not original: no yard
-                step = (T.buildings[bq.type].buildSpeedBuild * difficultySpeedPercent(side)) / 100;
-            if (cheats_.instantBuild[side]) step = kBuildDone;  // not original (cheat)
+            const auto step = buildIncrement(side, bq.type, true);
             const std::int32_t cost = static_cast<std::int32_t>(buildingCost(bq.type, 0, side));
             if (productionStep(side, bq, step, cost, false) && bq.progress > kBuildDone - 1) {
                 bq.progress = kBuildDone;
                 mentat(side, "BUILDREADY", true);
             }
         }
-        for (auto& q : s.unitQueue) {
-            if (q.type < 0) continue;
+        auto advance = [&](ProductionSlot& q, int factory) {
+            if (q.type < 0) return;
             int sx = 0, sy = 0, tx = 0, ty = 0;
-            Building* fac = findUnitExitBuilding(q.type, side, sx, sy, tx, ty, false);
+            Building* fac = findUnitExitBuilding(q.type, side, sx, sy, tx, ty, false, factory);
             if (!fac) {  // factory gone: the slot is dropped without a refund
-                if (cheatProductionNoFactory(side, q)) continue;  // not original: cheat-allowed unit
+                if (cheatProductionNoFactory(side, q)) return;  // not original: cheat-allowed unit
                 q.type = -1;
-                continue;
+                return;
             }
             const int beh = T.units[q.type].specialBehavior;
+            auto leaveFactory = [&](const Building& exit) {
+                const int idx = addUnit(side, q.type, sx, sy, tx, ty, 0, 0);
+                if (beh == behaviour::kSardaukar) grantImperialRank(side, idx);
+                rallyUnitLeft(side, idx, exit);
+                unitReadyMentat(side, q.type, factory);
+                q.type = -1;
+            };
             if (q.onHold) {
                 fac->flags &= ~building_flags::kAnimPermanent;
-                continue;
+                return;
             }
             if (q.progress < kBuildDone) {
                 if (beh != behaviour::kDeathHand) fac->flags |= building_flags::kAnimPermanent;
-                const std::uint32_t pct = unitBuildSpeedPercent(q.type, side);
-                std::uint32_t step = (T.units[q.type].buildSpeed * pct) / 100;
-                if (cheats_.instantBuild[side]) step = kBuildDone;  // not original (cheat)
+                const auto step = buildIncrement(side, q.type, false);
                 const std::int32_t cost = static_cast<std::int32_t>(unitCost(q.type, side));
-                if (!productionStep(side, q, step, cost, false) || q.progress <= kBuildDone - 1) continue;
+                if (!productionStep(side, q, step, cost, false) || q.progress <= kBuildDone - 1) return;
                 q.progress = kBuildDone;
                 if (beh == behaviour::kDeathHand) {
                     mentat(side, "DEATHREADY", true);
@@ -851,21 +1027,20 @@ void World::updateProduction() {
                     mentat(side, "UNITREADY", true);  // (not original: no line of its own; "Unit ready")
                 } else if (!isSpecialWeapon(beh)) {
                     // (special weapons only queue a text message: AirStrikeReady / SaboteurReady / FremenReady)
-                    if (Building* exit = findUnitExitBuilding(q.type, side, sx, sy, tx, ty, true)) {
-                        rallyUnitLeft(side, addUnit(side, q.type, sx, sy, tx, ty, 0, 0), *exit);  // (rally: not original)
-                        unitReadyMentat(side, q.type);
-                        q.type = -1;
+                    if (Building* exit = findUnitExitBuilding(q.type, side, sx, sy, tx, ty, true, factory)) {
+                        leaveFactory(*exit);
                     }
                     fac->flags &= ~building_flags::kAnimPermanent;
                 }
             } else if (q.progress != kBuildDone) {
                 fac->flags &= ~building_flags::kAnimPermanent;
-            } else if (Building* exit = isSpecialWeapon(beh) ? nullptr : findUnitExitBuilding(q.type, side, sx, sy, tx, ty, true)) {
-                rallyUnitLeft(side, addUnit(side, q.type, sx, sy, tx, ty, 0, 0), *exit);  // the exit was blocked before
-                unitReadyMentat(side, q.type);
-                q.type = -1;
+            } else if (Building* exit = isSpecialWeapon(beh) ? nullptr : findUnitExitBuilding(q.type, side, sx, sy, tx, ty, true, factory)) {
+                leaveFactory(*exit);  // the exit was blocked before
             }
-        }
+        };
+        for (auto& q : s.unitQueue) advance(q, kNoIndex);
+        for (auto& line : lines) advance(line.head, line.factory);
+        std::erase_if(lines, [](const FactoryQueue& line) { return line.head.type < 0 && line.runs.empty(); });
         ProductionSlot& uq = s.upgradeQueue;
         if (uq.type >= 0) {
             const int g = T.buildings[uq.type].buildingGroup;
@@ -876,7 +1051,7 @@ void World::updateProduction() {
                 const int lvl = s.upgrades[g];
                 const int mv = sideVersionOfBuilding(s, g, false);
                 if (mv >= 0 && lvl < 3) {
-                    std::uint32_t step = T.buildings[mv].buildSpeedUpgrade[lvl];
+                    std::uint32_t step = ruleBuildStep(T.buildings[mv].buildSpeedUpgrade[lvl]);  // ("Build speed", not original)
                     if (cheats_.instantBuild[side]) step = kBuildDone;  // not original (cheat)
                     const std::int32_t cost = static_cast<std::int32_t>(buildingCost(mv, lvl + 1, side));
                     if (productionStep(side, uq, step, cost, true) && uq.progress > kBuildDone - 1) {
@@ -1084,11 +1259,27 @@ std::vector<QueueState> World::unitQueues(int side) const {
     const Side& s = sides_[side & 7];
     for (int i = 0; i < 10; ++i)
         if (s.unitQueue[i].type >= 0) r.push_back(stateOf(s.unitQueue[i], static_cast<int>(unitCost(s.unitQueue[i].type, side)), i));
+    for (const auto& line : factoryLines(side)) {
+        const int t = line.head.type;
+        if (t < 0) continue;
+        r.push_back(stateOf(line.head, static_cast<int>(unitCost(t, side)), -1));
+        r.back().factory = line.factory;
+    }
     return r;
 }
 
-QueueState World::unitQueueFor(int side, int unitType) const {
+QueueState World::unitQueueFor(int side, int unitType, int factory) const {
     const Side& s = sides_[side & 7];
+    if (separateUnit(unitType)) {
+        const int id = producerForOrder(side, unitType, factory);
+        if (id != kNoIndex) {
+            auto* line = lineFor(side, id);
+            if (!line || line->head.type != unitType) return {};
+            auto result = stateOf(line->head, static_cast<int>(unitCost(unitType, side)), -1);
+            result.factory = id;
+            return result;
+        }
+    }
     for (int i = 0; i < 10; ++i)
         if (s.unitQueue[i].type == unitType && unitType >= 0)
             return stateOf(s.unitQueue[i], static_cast<int>(unitCost(unitType, side)), i);
@@ -1137,6 +1328,10 @@ bool World::canPlaceBuilding(int side, int type, int x, int y, std::array<bool, 
                 }
         }
     const bool near = status != 0 && !offMap;
+    // "Building placement: Push infantry" (not original): a cell that holds only this side's infantry is accepted when
+    // every soldier on the footprint has somewhere to go (pushPlan, below).
+    const bool push = !concrete && pushesInfantry(side);
+    std::uint32_t pushed = 0;
     bool all = true, any = false;
     bit = 1;
     for (int r = 0; r < 4; ++r)
@@ -1149,16 +1344,157 @@ bool World::canPlaceBuilding(int side, int type, int x, int y, std::array<bool, 
                 ok = (f & (kOccupied | kCrate)) == 0 && (f & kBuildOn) && near && (cy >= 1 || buildTopRow_) && (!concrete || !(f & kConcrete));
                 // "Wall repair" (not original): a wall may go onto an own damaged wall (placeBuilding restores it).
                 if (!ok && wallRepair_ && t.specialBehavior == building_behaviour::kWall && near && damagedWallAt(side, cx, cy) != kNoIndex) ok = true;
+                if (!ok && push && near && (f & kBuildOn) && (cy >= 1 || buildTopRow_) && (f & kInfantryMask) &&
+                    (f & (kOccupied | kCrate)) == (f & kInfantryMask) &&
+                    static_cast<int>((f & kInfantryOwnerMask) >> kInfantryOwnerShift) == (side & 7)) {
+                    ok = true;
+                    pushed |= bit;
+                }
             }
             if (tileOk) (*tileOk)[static_cast<std::size_t>(r * 4 + c)] = ok;
             all = all && ok;
             any = any || ok;
         }
-    return concrete ? any : all;
+    if (concrete) return any;
+    if (all && pushed && !pushPlan(side, type, x, y, nullptr)) {  // a soldier with nowhere to go: refused as before
+        if (tileOk)
+            for (std::size_t i = 0; i < 16; ++i)
+                if (pushed & (1u << i)) (*tileOk)[i] = false;
+        return false;
+    }
+    return all;
+}
+
+// "Building placement: Push infantry" (not original; GitHub #90; world.hpp World::pushInfantry).
+bool World::pushPlan(int side, int type, int x, int y, std::vector<PushMove>* moves) const {
+    if (moves) moves->clear();
+    if (!pushesInfantry(side) || type < 0 || type >= formats::kMaxBuildingTypes) return false;
+    const auto& T = *rules_.templates;
+    const auto& t = T.bin.buildings[type];
+    if (t.specialBehavior == building_behaviour::kConcrete) return false;
+    const std::uint32_t mask = t.tilesOccupiedAll & 0xFFFF;
+    if (!mask) return false;
+    auto inFoot = [&](int cx, int cy) {
+        const int c = cx - x, r = cy - y;
+        return c >= 0 && c < 4 && r >= 0 && r < 4 && ((mask >> (r * 4 + c)) & 1) != 0;
+    };
+    int minC = 4, maxC = -1, minR = 4, maxR = -1;
+    for (int i = 0; i < 16; ++i)
+        if ((mask >> i) & 1) {
+            minC = std::min(minC, i % 4), maxC = std::max(maxC, i % 4);
+            minR = std::min(minR, i / 4), maxR = std::max(maxR, i / 4);
+        }
+    // The soldiers standing on the footprint (slot list order). Dying ones are left alone: they are gone shortly.
+    const Side& s = sides_[static_cast<std::size_t>(side & 7)];
+    std::vector<int> who;
+    for (int i = s.firstUnit; i != -1; i = s.nextObject(i)) {
+        const Unit& u = s.units[static_cast<std::size_t>(i)];
+        if ((u.flags & unit_flags::kExcluded) || u.state == UnitState::Dead || !T.bin.units[u.type].isInfantry) continue;
+        if (inFoot(u.tileX(), u.tileY())) who.push_back(i);
+    }
+    if (who.empty()) return true;
+    // Free walkable cells around it, ring by ring (row-major within a ring): no vehicle, building, wall, infantry, crate
+    // or worm.
+    std::vector<std::pair<int, int>> freeCells;
+    for (int ring = 1; ring <= kPushRadius; ++ring)
+        for (int cy = y + minR - ring; cy <= y + maxR + ring; ++cy)
+            for (int cx = x + minC - ring; cx <= x + maxC + ring; ++cx) {
+                const int d = std::max(std::max(x + minC - cx, cx - (x + maxC)), std::max(y + minR - cy, cy - (y + maxR)));
+                if (d != ring || cx < 0 || cy < 0 || cx >= width_ || cy >= height_) continue;
+                const std::uint32_t f = cell(cx, cy).flags;
+                if (!(f & kWalkOn) || (f & (kOccupied | kWall | kCrate | kWorm))) continue;
+                freeCells.emplace_back(cx, cy);
+            }
+    for (int i : who) {
+        if (freeCells.empty()) return false;  // nowhere to go
+        const Unit& u = s.units[static_cast<std::size_t>(i)];
+        std::size_t best = 0;
+        int bestD = -1;
+        for (std::size_t k = 0; k < freeCells.size(); ++k) {
+            const int dx = freeCells[k].first - u.tileX(), dy = freeCells[k].second - u.tileY();
+            const int dd = dx * dx + dy * dy;
+            if (bestD < 0 || dd < bestD) {
+                bestD = dd;
+                best = k;
+            }
+        }
+        if (moves) moves->push_back({i, freeCells[best].first, freeCells[best].second});
+        freeCells.erase(freeCells.begin() + static_cast<std::ptrdiff_t>(best));
+    }
+    return true;
+}
+
+bool World::startPush(int side, int type, int x, int y) {
+    if (!pushesInfantry(side) || !canPlaceBuilding(side, type, x, y)) return false;
+    std::vector<PushMove> moves;
+    if (!pushPlan(side, type, x, y, &moves) || moves.empty()) return false;
+    for (const PushMove& m : moves) processOrder({Order::Move, side, m.unit, m.x, m.y});
+    pendingPlacement_[static_cast<std::size_t>(side & 7)] = {type, x, y, gameTicks_};
+    return true;
+}
+
+// Every tick (after the orders, before ModelUpdate) while the rule is on.
+void World::updatePendingPlacements() {
+    for (int si = 0; si < kMaxSides; ++si) {
+        PendingPlacement& p = pendingPlacement_[static_cast<std::size_t>(si)];
+        if (p.type < 0) continue;
+        Side& s = sides_[static_cast<std::size_t>(si)];
+        if (s.buildingQueue.type != p.type || s.buildingQueue.progress != kBuildDone) {  // cancelled / placed / lost
+            p = {};
+            continue;
+        }
+        std::vector<PushMove> moves;
+        // Free: no cell flag left, and no soldier still half a step inside (the cell is handed over halfway).
+        if (footprintFree(p.type, p.x, p.y) && pushPlan(si, p.type, p.x, p.y, &moves) && moves.empty()) {
+            const PendingPlacement q = p;
+            p = {};
+            if (canPlaceBuilding(si, q.type, q.x, q.y)) {  // (else e.g. the base next to it is gone: stays ready)
+                s.buildingQueue.type = -1;
+                addBuilding(si, q.type, q.x, q.y, false, false, false);
+                playNamedFor(si, "S_BUILDUP", 0, q.x, q.y);
+            }
+            continue;
+        }
+        const std::uint32_t waited = gameTicks_ - p.since;
+        if (waited >= kPushTimeoutTicks) {  // still blocked: give up, the building stays ready to place
+            p = {};
+            continue;
+        }
+        if (waited % kPushRecheckTicks != 0) continue;
+        // Something else on the spot (a vehicle, an enemy) or nowhere to go any more: give up.
+        if (!canPlaceBuilding(si, p.type, p.x, p.y) || !pushPlan(si, p.type, p.x, p.y, &moves)) {
+            p = {};
+            continue;
+        }
+        // Soldiers that stopped on it (blocked, or walked back in) are sent again; walking ones keep their way.
+        for (const PushMove& m : moves) {
+            const UnitState st = s.units[static_cast<std::size_t>(m.unit)].state;
+            if (st == UnitState::Idle || st == UnitState::Guarding) processOrder({Order::Move, si, m.unit, m.x, m.y});
+        }
+    }
 }
 
 // =======================================================================================
 // Public API: orders (with the filters the original sidebar / click handler applies)
+
+int World::buildingCountQueued(int side, int type) const {
+    const auto& pending = pendingBuildings(side);
+    return int(std::count(pending.begin(), pending.end(), type));
+}
+
+bool World::orderQueueBuilding(int side, int type, int count) {
+    if (side < 0 || side >= kMaxSides || count < 1 || !constructionListed(sides_[side], type)) return false;
+    orders_.push_back({Order::QueueBuilding, side, kNoIndex, type, std::min(count, kAutoMaxCount)});
+    return true;
+}
+
+bool World::orderUnqueueBuilding(int side, int type, bool allowHead) {
+    if (side < 0 || side >= kMaxSides || type < 0 || type >= formats::kMaxBuildingTypes) return false;
+    const bool active = allowHead && sides_[side].buildingQueue.type == type;
+    if (!active && !buildingCountQueued(side, type)) return false;
+    orders_.push_back({Order::UnqueueBuilding, side, kNoIndex, type, int(active)});
+    return true;
+}
 
 bool World::orderBuildBuilding(int side, int type) {
     const Side& s = sides_[side & 7];
@@ -1175,61 +1511,85 @@ bool World::orderCancelBuilding(int side, int type) {
     return true;
 }
 
-bool World::orderBuildUnit(int side, int type) {
+bool World::orderBuildUnit(int side, int type, int factory) {
     const Side& s = sides_[side & 7];
     if (std::find(s.unitIcons.begin(), s.unitIcons.end(), type) == s.unitIcons.end()) return false;
-    orders_.push_back({Order::UnitPick, side, kNoIndex, type, 0});
+    const int id = producerForOrder(side, type, factory);
+    if (id < 0) return false;
+    orders_.push_back({Order::UnitPick, side, id, type, 0});
     return true;
 }
 
-bool World::orderCancelUnit(int side, int type) {
+bool World::orderCancelUnit(int side, int type, int factory) {
     if (type < 0 || type >= formats::kMaxUnitTypes || isSpecialWeapon(rules_.templates->bin.units[type].specialBehavior))
         return false;
-    orders_.push_back({Order::UnitCancel, side, kNoIndex, type, 0});
+    const int id = producerForOrder(side, type, factory);
+    if (id < 0) return false;
+    orders_.push_back({Order::UnitCancel, side, id, type, 0});
     return true;
 }
 
-bool World::orderAutoAdd(int side, int type, int n) {
+bool World::orderAutoAdd(int side, int type, int n, int factory) {
     const Side& s = sides_[side & 7];
     if (n < 1 || std::find(s.unitIcons.begin(), s.unitIcons.end(), type) == s.unitIcons.end() ||
         isSpecialWeapon(rules_.templates->bin.units[type].specialBehavior))
         return false;
-    orders_.push_back({Order::AutoAdd, side, kNoIndex, type, std::min(n, kAutoMaxCount)});
+    const int id = producerForOrder(side, type, factory);
+    if (id < 0) return false;
+    orders_.push_back({Order::AutoAdd, side, id, type, std::min(n, kAutoMaxCount)});
     return true;
 }
 
-bool World::orderAutoInfinite(int side, int type) {
+bool World::queueUnitAction(Order::Kind kind, int side, int type, int factory, int mode) {
     if (type < 0 || type >= formats::kMaxUnitTypes || isSpecialWeapon(rules_.templates->bin.units[type].specialBehavior))
         return false;
-    orders_.push_back({Order::AutoInfinite, side, kNoIndex, type, 0});
+    const int id = producerForOrder(side, type, factory);
+    if (id < 0) return false;
+    orders_.push_back({kind, side, id, type, mode});
     return true;
 }
 
-bool World::orderAutoRemove(int side, int type) {
-    if (type < 0 || type >= formats::kMaxUnitTypes || isSpecialWeapon(rules_.templates->bin.units[type].specialBehavior))
-        return false;
-    orders_.push_back({Order::AutoRemove, side, kNoIndex, type, 0});
-    return true;
+bool World::orderAutoInfinite(int side, int type, int factory) {
+    return queueUnitAction(Order::AutoInfinite, side, type, factory, 0);
 }
 
-AutoQueueState World::autoQueueFor(int side, int unitType) const {
+bool World::orderAutoCycle(int side, int type, int factory) {
+    const auto& icons = sides_[side & 7].unitIcons;
+    if (std::find(icons.begin(), icons.end(), type) == icons.end()) return false;
+    return queueUnitAction(Order::AutoInfinite, side, type, factory, 1);
+}
+
+bool World::orderAutoRemove(int side, int type, int factory) {
+    return queueUnitAction(Order::AutoRemove, side, type, factory, 0);
+}
+
+bool World::orderAutoCancel(int side, int type, int factory) {
+    return queueUnitAction(Order::AutoRemove, side, type, factory, 1);
+}
+
+AutoQueueState World::autoQueueFor(int side, int unitType, int factory) const {
     AutoQueueState st;
-    if (unitType < 0) return st;
+    if (unitType < 0 || unitType >= formats::kMaxUnitTypes) return st;
     const Side& s = sides_[side & 7];
     const auto& T = rules_.templates->bin;
-    const bool running = slotOfType(s, unitType) != nullptr;
+    const int id = separateUnit(unitType) ? producerForOrder(side, unitType, factory) : kNoIndex;
+    const auto* line = id != kNoIndex ? lineFor(side, id) : nullptr;
+    if (id != kNoIndex && !line) return st;
+    const bool running = line ? line->head.type == unitType : slotOfType(s, unitType) != nullptr;
     const int g = T.units[unitType].prereq1BuildingGroup;
     // The icon's totals over all runs of the type; position = its first run among its factory's runs.
     int pos = 0;
-    for (const auto& e : s.autoQueue) {
+    for (const auto& e : line ? line->runs : s.autoQueue) {
         if (e.type == unitType) {
             if (st.position < 0) st.position = pos;
-            if (e.remaining == kAutoInfinite) st.infinite = true;
+            if (e.repeating()) {
+                st.infinite = true;
+                ++st.repeats;
+            }
             else st.count += e.remaining;
         }
         if (T.units[e.type].prereq1BuildingGroup == g) ++pos;
     }
-    if (st.infinite) st.count = 0;
     if (running) {
         ++st.count;
         if (st.position < 0) st.position = 0;
@@ -1237,7 +1597,14 @@ AutoQueueState World::autoQueueFor(int side, int unitType) const {
     return st;
 }
 
-bool World::unitOrderComplete(int side, int unitType) const {
+bool World::unitOrderComplete(int side, int unitType, int factory) const {
+    if (separateUnit(unitType)) {
+        const int id = producerForOrder(side, unitType, factory);
+        if (id != kNoIndex) {
+            const auto* line = lineFor(side, id);
+            return !line || (line->head.type < 0 && line->runs.empty());
+        }
+    }
     if (unitType < 0 || unitType >= formats::kMaxUnitTypes) return true;
     const Side& s = sides_[side & 7];
     const auto& T = rules_.templates->bin;
@@ -1302,6 +1669,63 @@ bool World::orderRepairBuilding(int side, int buildingIndex) {
     if (!(b->flags & building_flags::kRepairing) && b->health >= static_cast<std::int32_t>(t.hitPoints)) return false;
     orders_.push_back({Order::RepairBuilding, side, buildingIndex, 0, 0});
     return true;
+}
+
+// Do not interrupt a pickup, docking, repair, deployment or destruction.
+static bool canRedirectToBase(UnitState state) {
+    switch (state) {
+    case UnitState::Idle: case UnitState::Guarding: case UnitState::AttackingUnit:
+    case UnitState::AttackingBuilding: case UnitState::AttackingTile: case UnitState::Moving:
+    case UnitState::MovingAway: case UnitState::AttackingTileOnRoute: case UnitState::MovingToHarvest:
+    case UnitState::Harvesting: case UnitState::MovingToRefinery: return true;
+    default: return false;
+    }
+}
+
+int World::orderRepairs(int side, RepairGroup group, const std::vector<int>& skip) {
+    if (side < 0 || side >= kMaxSides) return 0;
+    const auto& s = sides_[side];
+    const bool vehicles = group == RepairGroup::Vehicles;
+    const auto kind = vehicles ? Order::RepairUnit : Order::RepairBuilding;
+    std::vector<bool> pending(s.poolSize());
+    auto mark = [&](int i) {
+        if (i >= 0 && i < s.poolSize()) pending[i] = true;
+    };
+    for (int i : skip) mark(i);
+    for (const auto& order : orders_)
+        if (order.side == side && order.kind == kind) mark(order.unitIndex);
+
+    int started = 0;
+    bool pad = false;
+    for (int i = s.firstBuilding; i >= 0; i = s.nextObject(i)) {
+        const auto& b = s.buildings[i];
+        if (!b.alive || b.health <= 0 || b.state == 17 ||
+            (b.flags & (building_flags::kSelling | building_flags::kSold | building_flags::kBuildup))) continue;
+        if (vehicles) {
+            if (buildingTemplate(b).specialBehavior == building_behaviour::kRepairPad) {
+                pad = true;
+                break;
+            }
+        } else if (!pending[i] && !(b.flags & building_flags::kRepairing) && orderRepairBuilding(side, i)) {
+            ++started;  // RepairBuilding toggles. A second order would stop the repair.
+        }
+    }
+    if (!pad) return started;
+
+    for (int i = s.firstUnit; i >= 0; i = s.nextObject(i)) {
+        const Unit& u = s.units[i];
+        if (pending[i] || !u.alive || u.health <= 0 || (u.flags & kNotDrawn) || !unitCanTakeOrders(&u, false)) continue;
+        const auto& t = unitTemplate(u);
+        if (t.isInfantry || u.health >= std::int32_t(t.hitPoints)) continue;
+        switch (t.specialBehavior) {
+        case behaviour::kCarryall: case behaviour::kFrigate: case behaviour::kOrnithopter:
+        case behaviour::kDeathHand: case behaviour::kSandworm: case behaviour::kBird: continue;
+        default: break;
+        }
+        if (!canRedirectToBase(u.state)) continue;
+        if (orderRepairUnit(side, i)) ++started;  // nearest pad, including carryall pickup
+    }
+    return started;
 }
 
 bool World::orderSellBuilding(int side, int buildingIndex) {
@@ -1438,6 +1862,56 @@ bool World::orderRetreatSelected(int side) {
     return !group.empty();
 }
 
+bool World::orderRecallHarvesters(int side) {
+    if (!dispatchBaseOrders(side, Order::RecallHarvesters, false)) return false;
+    orders_.push_back({Order::RecallHarvesters, side, kNoIndex, 0, 0});
+    return true;
+}
+
+bool World::orderRetreatArmed(int side) {
+    if (!dispatchBaseOrders(side, Order::RetreatArmed, false)) return false;
+    orders_.push_back({Order::RetreatArmed, side, kNoIndex, 0, 0});
+    return true;
+}
+
+// Preflight only until the first eligible unit. On the shared tick each peer
+// resolves the complete side in pool order, using the then-current buildings.
+// The ordinary Dock and Retreat paths handle routes and attack-move cancellation.
+bool World::dispatchBaseOrders(int side, Order::Kind kind, bool execute) {
+    if (side < 0 || side >= kMaxSides) return false;
+    const Side& s = sides_[side];
+    const bool recall = kind == Order::RecallHarvesters;
+    int x = 0, y = 0;
+    if (!recall && !findBestBasePosition(side, x, y)) return false;
+    bool any = false;
+    for (int i = s.firstUnit; i >= 0; i = s.nextObject(i)) {
+        const Unit& u = s.units[i];
+        if (!u.alive || u.health <= 0 || (u.flags & kNotDrawn) || !unitCanTakeOrders(&u, true)) continue;
+        if (!canRedirectToBase(u.state)) continue;
+        const auto& t = unitTemplate(u);
+        if (recall) {
+            if (t.specialBehavior != behaviour::kHarvester) continue;
+            auto* r = nearestBuildingWithBehaviour(u.blockFromX, u.blockFromY, side,
+                                                    building_behaviour::kRefinery, x, y, true);
+            if (!r) continue;
+            if (!execute) return true;
+            processOrder({Order::DockRefinery, side, i, 0, 0, side, r->index});
+        } else {
+            if (t.primaryWeapon < 0) continue;
+            switch (t.specialBehavior) {
+            case behaviour::kHarvester: case behaviour::kMcv: case behaviour::kCarryall:
+            case behaviour::kFrigate: case behaviour::kOrnithopter: case behaviour::kDeathHand:
+            case behaviour::kSandworm: case behaviour::kBird: continue;
+            default: break;
+            }
+            if (!execute) return true;
+            processOrder({Order::Retreat, side, i, x, y});
+        }
+        any = true;
+    }
+    return any;
+}
+
 bool World::findBestBasePosition(int side, int& ox, int& oy) const {
     const Side& S = sides_[side & 7];
     const int W = width_, H = height_;
@@ -1445,26 +1919,26 @@ bool World::findBestBasePosition(int side, int& ox, int& oy) const {
         for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
             const Unit& u = S.units[i];
             if (u.flags & unit_flags::kFlying) continue;
-            ox = std::min(((u.posX >> 16) / 32) & 0xff, W - 1);
-            oy = std::min(((u.posY >> 16) / 32) & 0xff, H - 1);
+            ox = std::min(coords().t8((u.posX >> 16) / 32), W - 1);
+            oy = std::min(coords().t8((u.posY >> 16) / 32), H - 1);
             return false;
         }
-        ox = static_cast<std::uint8_t>((S.baseMaxX - S.baseMinX) / 2 + S.baseMinX);
-        oy = static_cast<std::uint8_t>((S.baseMaxY - S.baseMinY) / 2 + S.baseMinY);
+        ox = coords().t8((S.baseMaxX - S.baseMinX) / 2 + S.baseMinX);
+        oy = coords().t8((S.baseMaxY - S.baseMinY) / 2 + S.baseMinY);
         return false;
     }
     int ci = S.primaryBuilding[0];
     if ((ci & 0xffff) == 0xffff) ci = S.firstBuilding;
     const Building& c = S.buildings[ci % S.buildings.size()];
-    const int cx = ((c.posX >> 16) / 32) & 0xff, cy = ((c.posY >> 16) / 32) & 0xff;
+    const int cx = coords().t8((c.posX >> 16) / 32), cy = coords().t8((c.posY >> 16) / 32);
     int sx = 0, sy = 0, n = 0;
     for (int i = S.firstBuilding; i != -1; i = S.nextObject(i)) {
         const Building& b = S.buildings[i];
-        const int bx = ((b.posX >> 16) / 32) & 0xff, by = ((b.posY >> 16) / 32) & 0xff;
+        const int bx = coords().t8((b.posX >> 16) / 32), by = coords().t8((b.posY >> 16) / 32);
         if ((cx - bx) * (cx - bx) + (cy - by) * (cy - by) < 100) { sx += bx; sy += by; ++n; }
     }
-    ox = n == 0 ? cx : (sx / n) & 0xff;
-    oy = n == 0 ? cy : (sy / n) & 0xff;
+    ox = n == 0 ? cx : coords().t8(sx / n);
+    oy = n == 0 ? cy : coords().t8(sy / n);
     ox = std::min(ox, W - 1);
     oy = std::min(oy, H - 1);
     return true;

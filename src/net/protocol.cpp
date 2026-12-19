@@ -50,6 +50,24 @@ std::vector<std::uint8_t> encodeAware(const AwareMsg& m) {
         i16(m.pings[k].x);
         i16(m.pings[k].y);
     }
+    // The point list stays compact. Only annotated calls need an extension.
+    std::size_t marked = 0;
+    for (std::size_t k = 0; k < n; ++k)
+        if (m.pings[k].mark.kind != PingKind::Point) ++marked;
+    if (marked > kMaxMarkedPings) throw SaveError("net: too many annotated pings");
+    if (marked) w.u8(static_cast<std::uint8_t>(marked));
+    for (std::size_t k = 0; k < n; ++k) {
+        const auto& mark = m.pings[k].mark;
+        if (!mark.valid()) throw SaveError("net: invalid map ping");
+        if (mark.kind == PingKind::Point) continue;
+        w.u8(static_cast<std::uint8_t>(k));
+        w.u8(static_cast<std::uint8_t>(mark.kind));
+        w.u8(static_cast<std::uint8_t>(mark.trail.size()));
+        for (auto pt : mark.trail) {
+            i16(pt.x);
+            i16(pt.y);
+        }
+    }
     return std::move(w.data());
 }
 
@@ -75,6 +93,20 @@ AwareMsg decodeAware(std::span<const std::uint8_t> d) {
         p.y = i16();
         m.pings.push_back(p);
     }
+    if (r.atEnd()) return m;
+    const auto marked = r.u8();
+    if (!marked || marked > n || marked > kMaxMarkedPings) throw SaveError("net: bad annotation count");
+    for (int i = 0; i < marked; ++i) {
+        const auto slot = r.u8();
+        if (slot >= n || m.pings[slot].mark.kind != PingKind::Point) throw SaveError("net: bad ping index");
+        auto& mark = m.pings[slot].mark;
+        mark.kind = static_cast<PingKind>(r.u8());
+        const auto count = r.u8();
+        if (count > kMaxRoutePoints) throw SaveError("net: long ping route");
+        for (int j = 0; j < count; ++j) mark.trail.push_back({i16(), i16()});
+        if (mark.kind == PingKind::Point || !mark.valid()) throw SaveError("net: bad map ping");
+    }
+    if (!r.atEnd()) throw SaveError("net: trailing ping data");
     return m;
 }
 

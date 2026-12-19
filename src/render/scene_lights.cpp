@@ -276,7 +276,7 @@ bool SceneLights::hidden(const game::World& w, float x, float y) const {
     return showShroud_ && (w.cell(cx, cy).shroud & 0x0F) == 1;
 }
 
-void SceneLights::pool(float x, float y, float z, float reach, std::uint32_t rgb, float a, float prio) {
+void LampBatch::pool(float x, float y, float z, float reach, std::uint32_t rgb, float a, float prio) {
     if (a < 0.01f) return;
     Lamp l;
     l.kind = Lamp::Pool;
@@ -294,7 +294,7 @@ void SceneLights::pool(float x, float y, float z, float reach, std::uint32_t rgb
     lamps_.push_back(l);
 }
 
-void SceneLights::cone(float x, float y, float z, float len, float dx, float dy, float spread, std::uint32_t rgb, float a,
+void LampBatch::cone(float x, float y, float z, float len, float dx, float dy, float spread, std::uint32_t rgb, float a,
                        float prio, float width, float dz) {
     if (a < 0.01f) return;
     Lamp l;
@@ -319,9 +319,11 @@ void SceneLights::cone(float x, float y, float z, float len, float dx, float dy,
     lamps_.push_back(l);
 }
 
-void SceneLights::flare(float x, float y, float z, float size, std::uint32_t rgb, float a, float pull) {
+void LampBatch::flare(float x, float y, float z, float size, std::uint32_t rgb, float a, float pull,
+                      const EffectAnchor* lens, float sign) {
     if (a < 0.01f) return;
     Flare f;
+    if (lens && !air_) f.orient(*lens, sign);
     f.pull = pull;
     f.x = x;
     f.y = y;
@@ -423,6 +425,11 @@ void SceneLights::addVehicle(const game::World& w, int s, int i, float facing, f
     const float x = float(u.posX) / 65536.0f, y = float(u.posY) / 65536.0f;
     if (hidden(w, x, y)) return;
     const std::uint8_t kind = unitKind_[std::size_t(u.type)];
+    const float wk = kind == kUharvester ? workLampLevel(s, i, u.state == game::UnitState::Harvesting, time) : 0;
+    spriteLamps(kind, s, i, x, y, facing, k, time, wk);
+}
+
+void LampBatch::spriteLamps(int kind, int s, int i, float x, float y, float facing, float k, double time, float wk) {
     const float a = facing * (2 * kPi / 32);
     const float dx = std::sin(a), dy = -std::cos(a);  // forward (0 = north, clockwise)
     const float px = -dy, py = dx;                    // to the right
@@ -452,7 +459,6 @@ void SceneLights::addVehicle(const game::World& w, int s, int i, float facing, f
         flare(x, y, 16, 7.0f, kAmber, (0.35f + 0.65f * b) * std::max(k, 0.3f));
         pool(x, y, 16, 46, kAmber, 0.22f * b * k, 0.8f);
         if (kind == kUharvester) {
-            const float wk = workLampLevel(s, i, u.state == game::UnitState::Harvesting, time);
             if (wk > 0.001f) {
                 pool(x + px * 16, y + py * 16, 10, 58, kAmber, 0.55f * k * wk, 1.5f);
                 pool(x - px * 16, y - py * 16, 10, 58, kAmber, 0.55f * k * wk, 1.5f);
@@ -466,32 +472,20 @@ void SceneLights::addVehicle(const game::World& w, int s, int i, float facing, f
 // noses at other heights / lengths), so those beacons and headlamps hung in the air beside them. A unit drawn
 // from a redesigned art (3D model or a pack frame rendered from one) lights only its model's own lamp anchors
 // (docs/3d-models.md "Anchors"; models.ini anchor.fx_light_*), flares pulled only 3 px towards the eye in 3D.
-void SceneLights::addModelUnit(const game::World& w, int s, int i, float facing, float k, double time,
-                               const EffectAnchors* anchors) {
-    if (!anchors) return;
-    const auto& u = w.sides()[std::size_t(s)].units[std::size_t(i)];
-    const bool flyer = unitKind_[std::size_t(u.type)] == kUflyer;
-    if (flyer ? (u.flags & (0x200000u | 0x1000000u)) != 0 : (u.flags & (0x200140u | 0x1000000u | 0x4u)) != 0) return;
-    if (u.stealthTimer != 0 || u.state == game::UnitState::Dead) return;
-    const float x = float(u.posX) / 65536.0f, y = float(u.posY) / 65536.0f;
-    if (hidden(w, x, y)) return;
-    static thread_local std::vector<EffectAnchor> pts;
-    if (!anchors->unitAnchors(w, s, i, "fx_light", pts) || pts.empty()) return;
+template<class Query>
+void LampBatch::modelLamps(int kind, int s, int i, float facing, float k, double time, float wk, Query named) {
     const float a = facing * (2 * kPi / 32);
     const float dx = std::sin(a), dy = -std::cos(a);  // forward on the ground
     const float ph = hashPhase(s, i);
     constexpr float kPull = 3;
-    auto named = [&](const char* prefix, std::vector<EffectAnchor>& out) {
-        return anchors->unitAnchors(w, s, i, prefix, out) && !out.empty();
-    };
     static thread_local std::vector<EffectAnchor> q;
     if (named("fx_light_head", q)) {
         float cx = 0, cy = 0, cz = 0;
         const std::uint32_t lampC = soft_ ? kLampSoft : kHead;
         for (const auto& p : q) {
             // Soft beams: a hotter, slightly larger lamp, so the bloom gives it a small halo.
-            if (soft_) flare(p.x, p.y, p.z, 3.0f * p.size, 0xFFFFFF, 0.5f * std::max(k, 0.25f), kPull);
-            flare(p.x, p.y, p.z, (soft_ ? 5.0f : 4.5f) * p.size, lampC, 0.75f * std::max(k, 0.25f), kPull);
+            if (soft_) flare(p.x, p.y, p.z, 3.0f * p.size, 0xFFFFFF, 0.5f * std::max(k, 0.25f), kPull, &p);
+            flare(p.x, p.y, p.z, (soft_ ? 5.0f : 4.5f) * p.size, lampC, 0.75f * std::max(k, 0.25f), kPull, &p);
             cx += p.x, cy += p.y, cz += p.z;
         }
         const float n = float(q.size());
@@ -506,11 +500,11 @@ void SceneLights::addModelUnit(const game::World& w, int s, int i, float facing,
         }
         float wide = 0;  // half the spread of the lamps across the beam
         for (const auto& p : q) wide = std::max(wide, std::abs((p.x - cx / n) * -by + (p.y - cy / n) * bx));
-        const float reach = unitKind_[std::size_t(u.type)] == kUsmall ? 64.0f : unitKind_[std::size_t(u.type)] == kUmedium ? 80.0f : 92.0f;
+        const float reach = kind == kUsmall ? 64.0f : kind == kUmedium ? 80.0f : 92.0f;
         cone(cx / n, cy / n, std::max(2.0f, cz / n), reach, bx, by, 0.42f, soft_ ? kHeadSoft : kHead, 0.85f * k, 3, wide, bz);
     }
     if (named("fx_light_tail", q))  // small red points, no light thrown on the ground (owner 2026-11-14)
-        for (const auto& p : q) flare(p.x, p.y, p.z, 3.5f * p.size, kTail, 0.8f * std::max(k, 0.3f), kPull);
+        for (const auto& p : q) flare(p.x, p.y, p.z, 3.5f * p.size, kTail, 0.8f * std::max(k, 0.3f), kPull, &p, -1);
     if (named("fx_light_beacon", q)) {
         // A rotating amber beacon: the flare pulses as the reflector turns, its light sweeps round.
         const float b = pulse(time, 0.9f, ph);
@@ -520,9 +514,6 @@ void SceneLights::addModelUnit(const game::World& w, int s, int i, float facing,
             pool(p.x + std::cos(sw) * 10, p.y + std::sin(sw) * 8, p.z, 46, kAmber, 0.22f * b * k, 0.8f);
         }
     }
-    const float wk = (t_.bin.units[u.type].specialBehavior == game::behaviour::kHarvester)
-                         ? workLampLevel(s, i, u.state == game::UnitState::Harvesting, time)
-                         : (u.state == game::UnitState::Harvesting ? 1.0f : 0.0f);
     if (wk > 0.001f && named("fx_light_work", q)) {
         // Work lamps: the lit lamp on the model, its light thrown on the ground ahead where the spice is cut.
         for (const auto& p : q) {
@@ -530,7 +521,7 @@ void SceneLights::addModelUnit(const game::World& w, int s, int i, float facing,
             pool(p.x + dx * 18, p.y + dy * 18, std::max(4.0f, p.z), 58, kAmber, 0.55f * k * wk, 1.5f);
         }
     }
-    if (flyer) {
+    if (kind == kUflyer) {
         if (named("fx_light_port", q))
             for (const auto& p : q) flare(p.x, p.y, p.z, 4.5f * p.size, kRed, 0.85f * std::max(k, 0.35f), kPull);
         if (named("fx_light_starboard", q))
@@ -539,6 +530,47 @@ void SceneLights::addModelUnit(const game::World& w, int s, int i, float facing,
             for (const auto& p : q)
                 flare(p.x, p.y, p.z, 7.0f * p.size, 0xFFFFFF, blink(time, 1.1f, 0.08f, hashPhase(s, i + 77)) * std::max(k, 0.4f), kPull);
     }
+}
+
+void SceneLights::addModelUnit(const game::World& w, int s, int i, float facing, float k, double time,
+                               const EffectAnchors* anchors) {
+    if (!anchors) return;
+    const auto& u = w.sides()[std::size_t(s)].units[std::size_t(i)];
+    const bool flyer = unitKind_[std::size_t(u.type)] == kUflyer;
+    if (flyer ? (u.flags & (0x200000u | 0x1000000u)) != 0 : (u.flags & (0x200140u | 0x1000000u | 0x4u)) != 0) return;
+    if (u.stealthTimer != 0 || u.state == game::UnitState::Dead) return;
+    const float x = float(u.posX) / 65536.0f, y = float(u.posY) / 65536.0f;
+    if (hidden(w, x, y)) return;
+    static thread_local std::vector<EffectAnchor> pts;
+    if (!anchors->unitAnchors(w, s, i, "fx_light", pts) || pts.empty()) return;
+    auto named = [&](const char* prefix, std::vector<EffectAnchor>& out) {
+        return anchors->unitAnchors(w, s, i, prefix, out) && !out.empty();
+    };
+    const float wk = (t_.bin.units[u.type].specialBehavior == game::behaviour::kHarvester)
+                         ? workLampLevel(s, i, u.state == game::UnitState::Harvesting, time)
+                         : (u.state == game::UnitState::Harvesting ? 1.0f : 0.0f);
+    modelLamps(unitKind_[std::size_t(u.type)], s, i, facing, k, time, wk, named);
+}
+
+LampBatch SceneLights::vehicleLamps(const game::Unit& u, const std::vector<LampMount>* mounts, float k) const {
+    LampBatch local;
+    if (std::size_t(u.type) >= unitKind_.size() || k <= 0.001f) return local;
+    const auto kind = unitKind_[std::size_t(u.type)];
+    if (kind == kUnone || kind == kUflyer) return local;
+    const float work = u.state == game::UnitState::Harvesting ? 1.f : 0.f;
+    local.soft_ = soft_;
+    if (!mounts) {
+        local.spriteLamps(kind, u.side, u.index, 0, 0, 0, k, workClock_, work);
+    } else {
+        const auto named = [mounts](const char* prefix, std::vector<EffectAnchor>& out) {
+            out.clear();
+            for (const auto& m : *mounts)
+                if (m.name.starts_with(prefix)) out.push_back(m.at);
+            return !out.empty();
+        };
+        local.modelLamps(kind, u.side, u.index, 0, k, workClock_, work, named);
+    }
+    return local;
 }
 
 void SceneLights::addFlyer(const game::World& w, int s, int i, float k, double time) {

@@ -51,7 +51,7 @@ public:
     bool used() const { return used_; }  // any touch seen in this game
 
 private:
-    enum class State { Idle, Pending, Pan, Hold, Box, RadarDrag, PanelScroll, Swipe, Two, Multi, Button, Popup, Consumed };
+    enum class State { Idle, Pending, Pan, Hold, Ping, Box, RadarDrag, RadarPan, PanelScroll, Swipe, Two, Multi, Button, Popup, Consumed };
     struct Finger {
         SDL_FingerID id = 0;
         float x0 = 0, y0 = 0, x = 0, y = 0;
@@ -87,6 +87,7 @@ private:
     State state_ = State::Idle;
     std::vector<Finger> fingers_;
     float lastX_ = 0, lastY_ = 0;           // previous position of the tracked finger
+    bool twoRadar_ = false;
     float twoDist_ = 0, twoAngle_ = 0, twoCx_ = 0, twoCy_ = 0;
     float scrollAcc_ = 0;
     Uint64 lastTapAt_ = 0;

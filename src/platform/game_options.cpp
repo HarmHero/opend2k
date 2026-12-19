@@ -2,6 +2,7 @@
 #include "formats/content_manifest.hpp"
 #include "platform/key_bindings_page.hpp"
 
+#include "platform/horizon_stereo.hpp"
 #include "platform/language.hpp"
 #include "platform/settings.hpp"
 #include "platform/window_mode.hpp"
@@ -177,16 +178,17 @@ void effectsChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
 
 // Optional 3D packs (the "Get all for 3D" extras, Options -> Art pack): is the one a row needs missing? Checked at most
 // every 2 s (a folder look-up), so a pack installed from the Art pack page shows up while Options stay open.
-enum class OptionalPack { GroundClutter, PhotoTerrain, ReimaginedModels };
+enum class OptionalPack { GroundClutter, PhotoTerrain, ReimaginedModels, PreviousModels };
 bool packMissing(OptionalPack p) {
-    static bool missing[3] = {false, false, false};
-    static Uint64 checked[3] = {0, 0, 0};
+    static bool missing[4] = {false, false, false, false};
+    static Uint64 checked[4] = {0, 0, 0, 0};
     const int i = static_cast<int>(p);
     const Uint64 now = SDL_GetTicksNS();
     if (checked[i] == 0 || now - checked[i] > 2'000'000'000ull) {
         checked[i] = now;
         missing[i] = p == OptionalPack::GroundClutter ? render3d::GroundClutter::packDir().empty()
                      : p == OptionalPack::PhotoTerrain ? render3d::PhotoTerrain::packDir().empty()
+                     : p == OptionalPack::PreviousModels ? render3d::ModelRenderer::packPath(render3d::ModelRenderer::kPreviousPack).empty()
                      : render3d::ModelRenderer::packPath(render3d::ModelRenderer::kReimaginedPack).empty();
     }
     return missing[i];
@@ -202,7 +204,17 @@ void packHint(Ui& ui, const SDL_FRect& r, const std::string& label, OptionalPack
     if (!toggleRow) ui.rowNote(r, label, tr("(pack not installed)"));
     ui.extendDescription(r, p == OptionalPack::GroundClutter ? tr("Needs the ground clutter art pack: Options > Art pack.")
                             : p == OptionalPack::PhotoTerrain ? tr("Needs the photo terrain art pack: Options > Art pack.")
+                            : p == OptionalPack::PreviousModels ? tr("Needs the previous models art pack: Options > Art pack.")
                                                               : tr("Its new models need the Reimagined models art pack: Options > Art pack."));
+}
+
+// Which version of the OpenD2K models (Settings::modelVersion; docs/3d-models.md "Previous models"): Previous needs the
+// optional models-previous pack (the row says so without it; the choice waits for the pack).
+void modelVersionChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
+    int v = static_cast<int>(s.modelVersion);
+    if (ui.choice(r, tr("Model version"), v, trList({"Latest", "Previous (lighter)"})))
+        s.modelVersion = static_cast<Settings::ModelVersion>(v);
+    packHint(ui, r, tr("Model version"), OptionalPack::PreviousModels);
 }
 
 // The Reimagined ground clutter (docs/3d-mode.md "Ground clutter"; render3d/ground_clutter.*).
@@ -271,10 +283,36 @@ void shroudLookChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
         s.shroudLook = v == 1 ? Settings::ShroudLook::Sandstorm : Settings::ShroudLook::Black;
 }
 
+void sidebarChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
+    int index = static_cast<int>(s.sidebarLayout);
+    if (ui.choice(r, tr("Sidebar"), index, trList({"Full", "Compact", "Field orders", "Columns"})))
+        s.sidebarLayout = static_cast<Settings::SidebarLayout>(index);
+}
+
+void producerDockChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
+    int index = static_cast<int>(s.activeProducerDock());
+    if (ui.choice(r, tr("Quick orders"), index, trList({"Off", "Below radar", "Below credits"}))) {
+        s.producerDock = static_cast<Settings::ProducerDock>(index);
+        s.previewProducerDock.reset();
+    }
+}
+
+void productionMenuChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
+    int index = static_cast<int>(s.productionMenu);
+    if (ui.choice(r, tr("Production menu"), index, trList({"Auto", "Off", "On"})))
+        s.productionMenu = static_cast<Settings::ProductionPopup>(index);
+}
+
+void minimapLookChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
+    int index = s.detailedMinimap ? 1 : 0;
+    if (ui.choice(r, tr("Minimap look"), index, trList({"Original", "Detailed"})))
+        s.detailedMinimap = index == 1;
+}
+
 void panelChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
-    int pt = static_cast<int>(s.panelTransparency);
+    int pt = static_cast<int>(s.activePanel());
     if (ui.choice(r, tr("Panel transparency"), pt, trList({"Off", "Light", "Medium"})))
-        s.panelTransparency = static_cast<Settings::PanelTransparency>(pt);
+        s.activePanel() = static_cast<Settings::PanelTransparency>(pt);
 }
 
 void terrain2dChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
@@ -434,13 +472,23 @@ void announcerChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
     if (ui.choice(r, tr("Announcer"), v, trList({"Original", "Modern"}))) s.modernAnnouncer = v == 1;
 }
 
+// The running game's rules (set by the pause menu only; null in the main menu): rows whose value differs from it get a
+// "next game" tag, since a game's rules are fixed when it starts.
+const Settings* g_ruleRef = nullptr;
+SDL_FRect ruleRow(Ui& ui, const SDL_FRect& r, bool differs) {
+    if (!differs) return r;
+    const float ts = ui.textScale * 0.75f;
+    ui.text(tr("next game"), r.x + r.w * 0.47f, r.y + (r.h - ui.textHeight(ts)) / 2, theme::kAccent, ts, Align::Right);
+    return r;
+}
+
 // Limits (not original when Unlimited; re/notes/limits.md): order limit (64 units per group
 // order, applies at once) and unit limit (1000 objects per side, used by the next new game).
 void limitChoices(Ui& ui, Settings& s, const SDL_FRect& orders, const SDL_FRect& units) {
     int ol = s.unlimitedOrders ? 1 : 0;
-    if (ui.choice(orders, tr("Order limit"), ol, trList({"Original", "Unlimited"}))) s.unlimitedOrders = ol == 1;
+    if (ui.choice(ruleRow(ui, orders, g_ruleRef && s.unlimitedOrders != g_ruleRef->unlimitedOrders), tr("Order limit"), ol, trList({"Original", "Unlimited"}))) s.unlimitedOrders = ol == 1;
     int ul = s.unlimitedUnits ? 1 : 0;
-    if (ui.choice(units, tr("Unit limit (new games)"), ul, trList({"Original", "Unlimited"}))) s.unlimitedUnits = ul == 1;
+    if (ui.choice(ruleRow(ui, units, g_ruleRef && s.unlimitedUnits != g_ruleRef->unlimitedUnits), tr("Unit limit (new games)"), ul, trList({"Original", "Unlimited"}))) s.unlimitedUnits = ul == 1;
 }
 
 void displayAdjustRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& row) {
@@ -480,17 +528,40 @@ void displayAdjustRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
 // concrete may go on map row 0 (issue #28, as the community patch). Their hover descriptions come from the option
 // help table (render/ui_text_option_help.inc), like every row's.
 void ruleToggles(Ui& ui, Settings& s, const SDL_FRect& r0, const SDL_FRect& r1) {
-    ui.toggle(r0, tr("Retry blocked deliveries"), s.starportRetry);
-    ui.toggle(r1, tr("Build on the top row of the map"), s.buildTopRow);
+    ui.toggle(ruleRow(ui, r0, g_ruleRef && s.starportRetry != g_ruleRef->starportRetry), tr("Retry blocked deliveries"), s.starportRetry);
+    ui.toggle(ruleRow(ui, r1, g_ruleRef && s.buildTopRow != g_ruleRef->buildTopRow), tr("Build on the top row of the map"), s.buildTopRow);
 }
 
 }  // namespace
 
+// Shared by Options and Setup. No campaign or current game state is changed here.
+int soundOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& row) {
+    int i = 0;
+    {
+        // Off / on / include the startup intro.
+        int cut = !s.cutscenes ? 0 : s.introOnStartup ? 2 : 1;
+        if (ui.choice(row(i++), tr("Cutscenes"), cut, {tr("Off"), tr("On"), tr("On + intro")})) {
+            s.cutscenes = cut > 0;
+            s.introOnStartup = cut == 2;
+        }
+    }
+    ui.slider(row(i++), tr("Music volume"), s.musicVolume);
+    {
+        int shuffle = s.musicShuffle ? 1 : 0;
+        if (ui.choice(row(i++), tr("Skirmish music"), shuffle, {tr("Original (one track)"), tr("Shuffle")})) s.musicShuffle = shuffle == 1;
+    }
+    ui.slider(row(i++), tr("Sound volume"), s.soundVolume);
+    return i;
+}
+
+void setRunningRules(const Settings* running) { g_ruleRef = running; }
+
 // Options -> General (the game rows; the page adds language, volumes, folders): game speed, announcer | frame time.
 int generalGameRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& row) {
-    // GameSpeed 0..100 like dune2000.ini; the label shows the resulting model tick rate.
-    ui.slider(row(0), render::trf("Game speed (%d ticks/s)", s.ticksPerSecond()), s.gameSpeed, Settings::kMinGameSpeed,
-              Settings::kMaxGameSpeed, std::to_string(s.gameSpeed));
+    // Retain a legacy slider value until the player actually changes the rate.
+    int speed = Settings::speedStep(s.gameSpeed);
+    if (ui.choice(row(0), render::trf("Game speed (%d ticks/s)", s.ticksPerSecond()), speed, Settings::speedLabels()))
+        s.gameSpeed = Settings::speedValues[speed];
     announcerChoice(ui, s, leftHalf(row(1)));
     ui.toggle(rightHalf(row(1)), tr("Frame time"), s.perfOverlay);  // the frame-time overlay (App::drawPerfOverlay)
     // Not original: automatic saves (GitHub #16; Session::autoSaveTick, three rotating autosave slots).
@@ -501,6 +572,9 @@ int generalGameRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& ro
             if (kMinutes[i] == s.autoSave) a = i;
         if (ui.choice(row(2), tr("Auto save"), a, trList({"Off", "5 min", "10 min", "15 min"}))) s.autoSave = kMinutes[a];
     }
+    int menus = static_cast<int>(s.menuStyle);
+    if (ui.choice(row(3), tr("Menu style"), menus, trList({"Follow graphics", "Enhanced", "Original"})))
+        s.menuStyle = static_cast<Settings::MenuStyle>(menus);
     return kGeneralGameRows;
 }
 
@@ -513,7 +587,7 @@ int controlsOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
         s.controlsChosen = true;  // never ask the first-run controls question after this
     }
     ui.toggle(rightHalf(row(0)), tr("Attack-move (A)"), s.attackMove);
-    // ScrollRate 4..40 pixels per frame (default 20).
+    // ScrollRate 4..150 pixels per frame (default 20; the original stops at 40).
     ui.slider(row(1), tr("Scroll speed"), s.scrollRate, Settings::kMinScrollRate, Settings::kMaxScrollRate, std::to_string(s.scrollRate));
     scrollDeviceChoice(ui, s, row(2));
     // Not original: the tactical pause (Space; platform/session.cpp).
@@ -521,7 +595,11 @@ int controlsOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
         ui.toggle(leftWide(row(3)), tr("Tactical pause (Space)"), s.tacticalPause);
         ui.toggle(rightNarrow(row(3)), tr("Drag keeps selection"), s.rightDragKeepsSelection);
     } else {
-        ui.toggle(row(3), tr("Tactical pause (Space)"), s.tacticalPause);
+        ui.toggle(leftHalf(row(3)), tr("Tactical pause (Space)"), s.tacticalPause);
+        // Not original (Slon, Discord 2026-12-18; Session::attackMoveOnRight): which button gives the armed attack-move.
+        int amc = s.attackMoveConfirm == Settings::AttackMoveConfirm::LeftClick ? 1 : 0;
+        if (ui.choice(rightHalf(row(3)), tr("Attack-move confirm"), amc, trList({"Right click", "Left click"})))
+            s.attackMoveConfirm = amc == 1 ? Settings::AttackMoveConfirm::LeftClick : Settings::AttackMoveConfirm::RightClick;
     }
     // Smooth motion (render-only interpolation) | camera inertia / eased zoom (not original; platform/camera_smooth.hpp).
     ui.toggle(leftHalf(row(4)), tr("Smooth unit motion"), s.smoothMotion);
@@ -573,6 +651,21 @@ int controlsOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
     int ur = s.unitReadySpeech == Settings::UnitReadySpeech::OrderComplete ? 1 : 0;
     if (ui.choice(row(14), tr("Unit ready announcement"), ur, trList({"Every unit", "When the order is complete"})))
         s.unitReadySpeech = ur == 1 ? Settings::UnitReadySpeech::OrderComplete : Settings::UnitReadySpeech::EveryUnit;
+    // Not original (LongJohnNova / CTLN7, Discord; DaveKing12345, GitHub #97; game/order_queue.cpp): Shift + order appends
+    // to the units' order lists (Modern controls only) | target lines (Enhanced / 3D presentation).
+    if (s.controls == Settings::Controls::Modern) {
+        ui.toggle(leftHalf(row(15)), tr("Shift queues orders"), s.shiftQueue);
+        {
+            int tl = static_cast<int>(s.targetLines);
+            if (ui.choice(rightHalf(row(15)), tr("Target lines"), tl, trList({"Off", "Brief", "Always"}))) s.targetLines = static_cast<Settings::TargetLines>(tl);
+        }
+    } else {
+        {
+            int tl = static_cast<int>(s.targetLines);
+            if (ui.choice(row(15), tr("Target lines"), tl, trList({"Off", "Brief", "Always"}))) s.targetLines = static_cast<Settings::TargetLines>(tl);
+        }
+    }
+    ui.toggle(row(16), tr("Group repair buttons"), s.repairButtons);
     // Not original: the key rebinding page (GitHub #41; platform/key_bindings_page.hpp).
     if (openKeys) {
         const KeyPreset kp = activeKeyPreset(s.keys);
@@ -591,39 +684,72 @@ void infantryTurnsChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
     if (ui.choice(r, tr("Infantry turns"), value, trList({"Original", "On the move"}))) s.infantryTurns = value == 1;
 }
 
+void factoryQueuesChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
+    int value = s.factoryQueues ? 1 : 0;
+    const auto row = ruleRow(ui, r, g_ruleRef && s.factoryQueues != g_ruleRef->factoryQueues);
+    if (ui.choice(row, tr("Factory queues"), value, trList({"Shared", "Independent"}))) s.factoryQueues = value == 1;
+}
+
+void veterancyChoice(Ui& ui, Settings& s, const SDL_FRect& r) {
+    int value = s.veterancy ? 1 : 0;
+    if (ui.choice(ruleRow(ui, r, g_ruleRef && s.veterancy != g_ruleRef->veterancy), tr("Veterancy"), value, trList({"Off", "On"}))) s.veterancy = value == 1;
+}
+
 int rulesOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& row) {
     // Not original: Modern movement (game/modern_move.cpp); a rule of the game, chosen when it starts.
     int mv = s.modernMovement ? 1 : 0;
-    if (ui.choice(row(0), tr("Unit movement (new games)"), mv, trList({"Original", "Modern"}))) s.modernMovement = mv == 1;
-    const bool turns = s.graphics != Settings::Graphics::Original;
-    if (turns) infantryTurnsChoice(ui, s, row(1));
-    int next = turns ? 2 : 1;
+    if (ui.choice(ruleRow(ui, row(0), g_ruleRef && s.modernMovement != g_ruleRef->modernMovement), tr("Unit movement (new games)"), mv, trList({"Original", "Modern"}))) s.modernMovement = mv == 1;
+    int next = 1;
+    if (s.graphics != Settings::Graphics::Original) {
+        infantryTurnsChoice(ui, s, row(next++));
+        veterancyChoice(ui, s, row(next++));
+    }
+    factoryQueuesChoice(ui, s, row(next++));
     limitChoices(ui, s, row(next + 1), row(next));
     ruleToggles(ui, s, row(next + 2), row(next + 3));
     next += 4;
-    ui.toggle(row(next++), tr("Cheats"), s.cheats);  // not original: the cheat menu (Ctrl+Shift+C)
+    ui.toggle(ruleRow(ui, row(next++), g_ruleRef && s.cheats != g_ruleRef->cheats), tr("Cheats"), s.cheats);  // not original: the cheat menu (Ctrl+Shift+C)
     // Not original: the computer players' attack logic (game/ai_modern.cpp); a rule of the game, chosen when it starts.
     int ai = s.modernAi ? 1 : 0;
-    if (ui.choice(row(next++), tr("AI (new games)"), ai, trList({"Original", "Modern"}))) s.modernAi = ai == 1;
-    ui.toggle(row(next++), tr("Wall repair"), s.wallRepair);  // not original (Wolfblade / TAK02, Discord; World::wallRepair)
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.modernAi != g_ruleRef->modernAi), tr("AI (new games)"), ai, trList({"Original", "Modern"}))) s.modernAi = ai == 1;
+    // Not original (GitHub #90; World::setModernAiScaling, with "AI: Modern" only): waves sized to the enemy's strength.
+    int as = s.aiScaleToPlayer ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.aiScaleToPlayer != g_ruleRef->aiScaleToPlayer), tr("AI strength"), as, trList({"Fixed", "Scale to player"}))) s.aiScaleToPlayer = as == 1;
+    ui.toggle(ruleRow(ui, row(next++), g_ruleRef && s.wallRepair != g_ruleRef->wallRepair), tr("Wall repair"), s.wallRepair);  // not original (Wolfblade / TAK02, Discord; World::wallRepair)
     // Not original (Duke Falcon, forum.dune2k.com; World::starportOrderLimit): units per starport order.
     int sl = starportLimitIndex(s.starportOrderLimit);
-    if (ui.choice(row(next++), tr("Starport order limit"), sl, starportLimitNames())) s.starportOrderLimit = kStarportLimitChoices[sl];
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.starportOrderLimit != g_ruleRef->starportOrderLimit), tr("Starport order limit"), sl, starportLimitNames())) s.starportOrderLimit = kStarportLimitChoices[sl];
     // Not original (owner 2026-12-09; World::ignoreLastHarvesters): a computer side without buildings is not kept alive
     // by its unarmed vehicles.
     int le = s.ignoreLastHarvesters ? 1 : 0;
-    if (ui.choice(row(next++), tr("Last enemy units"), le, trList({"Original", "Ignore harvesters"}))) s.ignoreLastHarvesters = le == 1;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.ignoreLastHarvesters != g_ruleRef->ignoreLastHarvesters), tr("Last enemy units"), le, trList({"Original", "Ignore harvesters"}))) s.ignoreLastHarvesters = le == 1;
     // Not original (X3M, Discord 2026-12-05; World::wormsEatThumpers): a worm that reaches a deployed thumper eats it.
     int wt = s.wormsEatThumpers ? 1 : 0;
-    if (ui.choice(row(next++), tr("Worms eat thumpers"), wt, trList({"Original", "On"}))) s.wormsEatThumpers = wt == 1;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.wormsEatThumpers != g_ruleRef->wormsEatThumpers), tr("Worms eat thumpers"), wt, trList({"Original", "On"}))) s.wormsEatThumpers = wt == 1;
     // Not original (Module and TAK02, Discord #suggestions; World::freeHarvester): a side with a refinery and no
     // harvester left gets one by carryall.
     int fh = s.freeHarvester ? 1 : 0;
-    if (ui.choice(row(next++), tr("Free harvester"), fh, trList({"Original", "On"}))) s.freeHarvester = fh == 1;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.freeHarvester != g_ruleRef->freeHarvester), tr("Free harvester"), fh, trList({"Original", "On"}))) s.freeHarvester = fh == 1;
+    // Not original (Slon, Discord; World::noBuildingDecay / fireOnTheMove): concrete not needed (full health, no decay, no
+    // concrete offered); turrets fire while
+    // driving. Also used by the skirmish Rules tab.
+    int bd = s.noBuildingDecay ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.noBuildingDecay != g_ruleRef->noBuildingDecay), tr("Concrete"), bd, trList({"Original", "Not needed"}))) s.noBuildingDecay = bd == 1;
+    int fm = s.fireOnTheMove ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.fireOnTheMove != g_ruleRef->fireOnTheMove), tr("Firing on the move"), fm, trList({"Original", "On"}))) s.fireOnTheMove = fm == 1;
+    next += rules007Choices(ui, s, row, next);  // (0.0.7: Build speed, Multiplayer-only units, Idle harvesters, Start positions)
     // Not original (the owner, after strategyfun and MrChaser's co-op stream; World::coopScaleEnemies): the co-op
     // lobbies' default "Enemy strength".
     int es = std::clamp(s.coopEnemyStrength, 0, 2);
-    if (ui.choice(row(next++), tr("Co-op enemy strength"), es, trList({"Normal", "Co-op (scaled)", "Hard co-op"}))) s.coopEnemyStrength = es;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.coopEnemyStrength != g_ruleRef->coopEnemyStrength), tr("Co-op enemy strength"), es, trList({"Normal", "Co-op (scaled)", "Hard co-op"}))) s.coopEnemyStrength = es;
+    // Not original (Mihail, Discord; snowgoos and strategyfun, YouTube; game/fog.hpp): areas no own unit sees turn grey
+    // and hide the enemy. Single player and skirmish; a multiplayer game takes the lobby's rule.
+    int fw = s.fogOfWar ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.fogOfWar != g_ruleRef->fogOfWar), tr("Fog of war"), fw, trList({"Off", "On"}))) s.fogOfWar = fw == 1;
+    // Not original (disorderforever-cmd, GitHub #90; World::pushInfantry): a building placed over your own soldiers
+    // sends them off and goes up once they have left. New games; a multiplayer game takes the lobby's rule.
+    int pi = s.pushInfantry ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.pushInfantry != g_ruleRef->pushInfantry), tr("Building placement"), pi, trList({"Original", "Push infantry"}))) s.pushInfantry = pi == 1;
     // The 1998 CD's data only (docs/cd-vs-106.md): its own 1.00 rules or 1.06's (online play with 1.06 / Gruntmods).
     if (formats::installedDataIsCd()) {
         int r = static_cast<int>(s.cdRules);
@@ -636,15 +762,47 @@ int rulesOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& ro
 }
 
 int rulesOptionRowCount(const Settings& s) {
-    return 13 + (s.graphics != Settings::Graphics::Original) + formats::installedDataIsCd();
+    // (+2: Slon's rules; + kRules007Rows: the 0.0.7 rules; +1: Fog of war; +1: AI strength; +1: Building placement)
+    return 19 + kRules007Rows + (s.graphics == Settings::Graphics::Original ? 0 : 2) + formats::installedDataIsCd();
+}
+
+// Not original, the 0.0.7 per-game rules: "Build speed" (DaveKing12345, GitHub #86; World::buildSpeedPercent),
+// "Multiplayer-only units" (DaveKing12345, GitHub #88; World::noMpOnlyUnits), "Idle harvesters" (MrChaser and
+// strategyfun, YouTube co-op stream; World::idleHarvesters) and "Start positions" (Pirate667, Discord #suggestions;
+// skirmish setup). Also used by the skirmish Rules tab.
+int rules007Choices(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& row, int first) {
+    int next = first;
+    int bs = buildSpeedIndex(s.buildSpeed);
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.buildSpeed != g_ruleRef->buildSpeed), tr("Build speed"), bs, buildSpeedNames())) s.buildSpeed = kBuildSpeedChoices[bs];
+    int mu = s.noMpOnlyUnits ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.noMpOnlyUnits != g_ruleRef->noMpOnlyUnits), tr("Multiplayer-only units"), mu, trList({"On", "Off"}))) s.noMpOnlyUnits = mu == 1;
+    int ih = s.idleHarvesters ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.idleHarvesters != g_ruleRef->idleHarvesters), tr("Idle harvesters"), ih, trList({"Original", "Back to work"}))) s.idleHarvesters = ih == 1;
+    int ss = s.sharedStarts ? 1 : 0;
+    if (ui.choice(ruleRow(ui, row(next++), g_ruleRef && s.sharedStarts != g_ruleRef->sharedStarts), tr("Start positions"), ss, trList({"Original", "Shared"}))) s.sharedStarts = ss == 1;
+    return next - first;
+}
+
+std::vector<std::string> buildSpeedNames() {
+    return {tr("Original"), "1.5x", "2x", "3x"};
+}
+
+int buildSpeedIndex(int percent) {
+    for (int i = 0; i < 4; ++i)
+        if (kBuildSpeedChoices[i] == percent) return i;
+    return 0;
 }
 
 std::vector<std::string> starportLimitNames() {
-    return {std::string(tr("Original")) + " (6)", "10", "15", "20", tr("Unlimited")};
+    return {std::string(tr("Original")) + " (6)", "10", "15", "20", tr("Unlimited"), tr("6 per starport")};
+}
+
+std::string starportLimitName(int limit) {
+    return starportLimitNames()[static_cast<std::size_t>(starportLimitIndex(limit))];
 }
 
 int starportLimitIndex(int limit) {
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 6; ++i)
         if (kStarportLimitChoices[i] == limit) return i;
     return 0;
 }
@@ -680,10 +838,21 @@ void stereoConvergenceSlider(Ui& ui, Settings& s, const SDL_FRect& r) {
     stereo3dOnlyNote(ui, s, r, label);
 }
 
-int stereoRowCount(const Settings& s) { return s.stereo == Settings::Stereo::Off ? 1 : 4; }
+// Horizon OS stereo composition (platform/horizon_stereo.hpp): Off / On (native Full SBS), no Swap eyes.
+int stereoRowCount(const Settings& s) {
+    if (s.stereo == Settings::Stereo::Off) return 1;
+    return horizon::available() ? 3 : 4;
+}
 
 void stereoRows(Ui& ui, Settings& s, const std::function<void(const std::function<void(const SDL_FRect&)>&)>& row) {
+    const bool native = horizon::available();
     row([&](const SDL_FRect& r) {
+        if (native) {
+            int on = s.stereo != Settings::Stereo::Off ? 1 : 0;
+            if (ui.choice(r, tr("Stereo"), on, trList({"Off", "On"})))
+                s.stereo = on ? Settings::Stereo::FullSbs : Settings::Stereo::Off;
+            return;
+        }
         int st = static_cast<int>(s.stereo);
         if (ui.choice(r, tr("Stereo"), st,
                       trList({"Off", "Side by side (full)", "Side by side (half)", "Side by side (true aspect)", "Top-bottom (full)",
@@ -693,7 +862,7 @@ void stereoRows(Ui& ui, Settings& s, const std::function<void(const std::functio
     if (s.stereo == Settings::Stereo::Off) return;
     row([&](const SDL_FRect& r) { stereoSeparationSlider(ui, s, r); });
     row([&](const SDL_FRect& r) { stereoConvergenceSlider(ui, s, r); });
-    row([&](const SDL_FRect& r) { ui.toggle(r, tr("Swap eyes"), s.stereoSwap); });
+    if (!native) row([&](const SDL_FRect& r) { ui.toggle(r, tr("Swap eyes"), s.stereoSwap); });
 }
 
 int inGameGraphicsRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& rowIn) {
@@ -701,7 +870,12 @@ int inGameGraphicsRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
     // shifted down by the 10 rows that moved to the General / Controls / Rules tabs.
     const auto row = [&](int i) { return rowIn(i >= 14 ? i - 10 : i); };
     const Settings::PresetValues before = s.presetValues();
-    resolutionOrScale(ui, s, rowIn(0));
+    if (s.enhanced() && s.desktopSidebar()) {
+        resolutionOrScale(ui, s, leftHalf(rowIn(0)));
+        sidebarChoice(ui, s, rightHalf(rowIn(0)));
+    } else {
+        resolutionOrScale(ui, s, rowIn(0));
+    }
     // Render resolution | (2D) the shroud's look / (3D) the sun shadow map.
     renderChoice(ui, s, leftHalf(rowIn(1)));
     if (s.threeD()) ui.toggle(rightHalf(rowIn(1)), tr("Sun shadows"), s.shadows3d);
@@ -769,7 +943,16 @@ int inGameGraphicsRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
             ui.toggle(rightHalf(row(25)), tr("Storm lightning"), s.stormLightning);
             ui.toggle(leftHalf(row(26)), tr("Tilt with zoom"), s.tiltWithZoom);  // docs/3d-mode.md "Tilt with zoom"
             zoomLimitChoice(ui, s, rightHalf(row(26)));  // Settings::zoomLimit (2D: row 21)
-            r0 = 27;
+            ui.toggle(leftHalf(row(27)), tr("Epic sandworm"), s.epicSandworm);
+            // Latest | Previous (lighter) models (Settings::modelVersion; owner, TAK02, Nixon, Discord).
+            modelVersionChoice(ui, s, rightHalf(row(27)));
+            // 0.0.7 map drawing (docs/enhanced-graphics.md "Map readability"; owner 2026-12-18: reachable in 3D too):
+            // silhouettes | bold selection - one row past the panel's height, so the 3D tab scrolls a little.
+            ui.toggle(leftHalf(row(28)), tr("Unit silhouettes"), s.unitSilhouettes);
+            ui.toggle(rightHalf(row(28)), tr("Bold selection"), s.boldSelection);
+            // Decoration props (docs/decoration-props.md): our props where the original tiles paint wrecks / bones.
+            ui.toggle(leftHalf(row(29)), tr("Decoration props"), s.decorProps);
+            r0 = 30;
         } else {
             // Enhanced 2D: the wildlife (docs/enhanced-graphics.md "Wildlife"; render/wildlife.*) | infantry size.
             ui.toggle(leftHalf(row(20)), tr("Wildlife"), s.wildlife);
@@ -777,11 +960,27 @@ int inGameGraphicsRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
             // The Sandstorm shroud's lightning (docs/enhanced-graphics.md "Storm lightning"; 3D: row 25).
             ui.toggle(leftHalf(row(21)), tr("Storm lightning"), s.stormLightning);
             zoomLimitChoice(ui, s, rightHalf(row(21)));  // Settings::zoomLimit (3D: row 26)
-            r0 = 22;
+            // 0.0.7 map drawing (docs/enhanced-graphics.md "Map readability"; 3D: silhouettes | bold selection on row
+            // 28, the rest on the Graphics page only): silhouettes | bold selection, infantry halo | unit names.
+            ui.toggle(leftHalf(row(22)), tr("Unit silhouettes"), s.unitSilhouettes);
+            ui.toggle(rightHalf(row(22)), tr("Bold selection"), s.boldSelection);
+            ui.toggle(leftHalf(row(23)), tr("Infantry halo"), s.infantryHalo);
+            ui.toggle(rightHalf(row(23)), tr("Unit names"), s.unitNames);
+            // The live vehicle / soldier models: Latest | Previous (lighter) (Settings::modelVersion; 3D: row 27).
+            modelVersionChoice(ui, s, leftHalf(row(24)));
+            // Decoration props (docs/decoration-props.md): sprites of our props where the tiles paint wrecks / bones.
+            ui.toggle(rightHalf(row(24)), tr("Decoration props"), s.decorProps);
+            r0 = 25;
         }
+        if (s.desktopSidebar()) {
+            const auto r = row(r0++);
+            minimapLookChoice(ui, s, leftHalf(r));
+            if (s.fieldOrders()) producerDockChoice(ui, s, rightHalf(r));
+            else productionMenuChoice(ui, s, rightHalf(r));
+        } else minimapLookChoice(ui, s, row(r0++));
         // Display adjustments: the battlefield behind the options shows them live.
         displayAdjustRows(ui, s, [&](int i) { return row(r0 + i); });
-        n = s.threeD() ? kInGameGraphicsRows : kInGameGraphicsRows - 5;  // (2D: storm lightning alone, no 3D-only rows)
+        n = s.threeD() ? kInGameGraphicsRows + 1 : kInGameGraphicsRows - 3;  // (2D: no 3D-only rows; the map drawing rows)
     }
     // Stereo (platform/stereo.hpp), under every graphics mode (not part of a preset): as the Display group of the main
     // menu's Graphics page, after this mode's rows.
@@ -871,6 +1070,10 @@ float displayOptionList(Ui& ui, Settings& s, const OptionListLayout& L, float y0
     return y - y0;
 }
 
+float graphicsOptionListHeight(const OptionListLayout& L, const Settings& s) {
+    return 11 * (L.headerH + L.gap) + (30 + int(s.desktopSidebar()) + kDisplayOptionRows + stereoRowCount(s)) * (L.rowH + L.gap);
+}
+
 float graphicsOptionList(Ui& ui, Settings& s, const OptionListLayout& L, float y0, SDL_Window* window, PictureProbe* probe) {
     const Settings::PresetValues before = s.presetValues();
     const char* enhancedOnly = s.enhanced() ? nullptr : "Enhanced / 3D only";
@@ -889,138 +1092,172 @@ float graphicsOptionList(Ui& ui, Settings& s, const OptionListLayout& L, float y
         draw(L.rect(y, L.rowH));
         y += L.rowH + L.gap;
     };
-    y += header(ui, L, y, "Mode", Settings::modelPackInstalled() ? nullptr : Settings::kNeeds3dPackNote);
-    row([&](const SDL_FRect& r) { pic(PictureOption::Mode, [&] { modeChoice(ui, s, r); }); });
-    y += header(ui, L, y, "Terrain", enhancedOnly);
-    row([&](const SDL_FRect& r) { pic(PictureOption::Terrain2D, [&] { terrain2dChoice(ui, s, r); }); });
-    if (L.getArtPack && !redesignArtPackInstalled()) {
-        // No redesign pack: "Original" here means the 1998 sprites - offer the download.
-        const SDL_FRect hr = L.rect(y, L.headerH);
-        header(ui, L, y, "Art", nullptr);
-        const float bw = std::min(hr.w * 0.5f, ui.textWidth(tr("Get the art pack"), ui.textScale * 0.85f) + 16 * ui.textScale);
-        if (ui.button(SDL_FRect{hr.x + hr.w - bw, hr.y + 1, bw, hr.h - 3}, tr("Get the art pack"), ButtonStyle::Primary, true, 0.85f))
-            L.getArtPack();
-        y += L.headerH + L.gap;
-    } else {
-        y += header(ui, L, y, "Art", enhancedOnly);
+    if (L.group == GraphicsGroup::All || L.group == GraphicsGroup::Effects) {
+        y += header(ui, L, y, "Mode", Settings::modelPackInstalled() ? nullptr : Settings::kNeeds3dPackNote);
+        row([&](const SDL_FRect& r) { pic(PictureOption::Mode, [&] { modeChoice(ui, s, r); }); });
+        y += header(ui, L, y, "Terrain", enhancedOnly);
+        row([&](const SDL_FRect& r) { pic(PictureOption::Terrain2D, [&] { terrain2dChoice(ui, s, r); }); });
+        if (L.getArtPack && !redesignArtPackInstalled()) {
+            // No redesign pack: "Original" here means the 1998 sprites - offer the download.
+            const SDL_FRect hr = L.rect(y, L.headerH);
+            header(ui, L, y, "Art", nullptr);
+            const float bw = std::min(hr.w * 0.5f, ui.textWidth(tr("Get the art pack"), ui.textScale * 0.85f) + 16 * ui.textScale);
+            if (ui.button(SDL_FRect{hr.x + hr.w - bw, hr.y + 1, bw, hr.h - 3}, tr("Get the art pack"), ButtonStyle::Primary, true, 0.85f))
+                L.getArtPack();
+            y += L.headerH + L.gap;
+        } else {
+            y += header(ui, L, y, "Art", enhancedOnly);
+        }
+        row([&](const SDL_FRect& r) { pic(PictureOption::Art, [&] { artChoice(ui, s, r); }); });
+        y += header(ui, L, y, "Effects", enhancedOnly);
+        row([&](const SDL_FRect& r) {
+            pic(PictureOption::Effects, [&] { effectsChoice(ui, s, leftHalf(r)); });
+            effectsIntensityChoice(ui, s, rightHalf(r));
+        });
+        row([&](const SDL_FRect& r) {
+            vehicleAnimationChoice(ui, s, leftHalf(r));
+            // Vehicles drive round corners, turrets slew (render/smooth_drive.hpp; not part of the preset match).
+            ui.toggle(rightHalf(r), tr("Smooth driving"), s.smoothDriving);
+        });
+        // Vehicle wrecks (with Modern effects): a destroyed vehicle stays a few seconds as a charred hulk - Enhanced 2D its
+        // darkened sprite (docs/enhanced-graphics.md "Vehicle wrecks"), Reimagined 3D its burning model (docs/3d-mode.md
+        // "Vehicle wrecks"). Off = it vanishes in its explosion.
+        // | Wildlife (Enhanced 2D and 3D; docs/enhanced-graphics.md "Wildlife"): a few small desert animals - mice, hawks,
+        // bats at night, scorpions - render only, never on shrouded cells.
+        row([&](const SDL_FRect& r) {
+            ui.toggle(leftHalf(r), tr("Vehicle wrecks"), s.vehicleWrecks);
+            ui.toggle(rightHalf(r), tr("Wildlife"), s.wildlife);
+        });
+        // The wind (Enhanced 2D and Reimagined 3D, one switch each): the dust haze - soft shadows of high dust veils
+        // drifting over the map (docs/enhanced-graphics.md "Dust haze and sand drift", docs/3d-mode.md "Dust haze") |
+        // the sand drift - rare gusts of sand skimming the open sand (docs/3d-mode.md "Sand drift").
+        row([&](const SDL_FRect& r) {
+            ui.toggle(leftHalf(r), tr("Dust haze"), s.dustHaze);
+            ui.toggle(rightHalf(r), tr("Sand drift"), s.sandDrift);
+        });
+        y += header(ui, L, y, "Lighting", enhancedOnly);
+        row([&](const SDL_FRect& r) {
+            pic(PictureOption::TimeOfDay, [&] { timeOfDayChoice(ui, s, leftHalf(r)); });
+            pic(PictureOption::Lighting, [&] { lightingChoice(ui, s, rightHalf(r)); });
+        });
+        // (The Headlights Warm | Natural row is hidden in 0.0.4: Natural is buggy, back in 0.0.5; docs/ROADMAP.md.)
+        y += header(ui, L, y, "Quality", enhancedOnly);
+        // (HDR rendering / HDR display moved to Display, under every tab: owner 2026-11-13)
+        row([&](const SDL_FRect& r) {
+            pic(PictureOption::Quality, [&] { qualityChoice(ui, s, leftHalf(r)); });
+            pic(PictureOption::Msaa, [&] { msaaChoice(ui, s, rightHalf(r)); });
+        });
+        row([&](const SDL_FRect& r) {
+            pic(PictureOption::Aniso, [&] { anisoChoice(ui, s, leftHalf(r)); });
+            resolution3dChoice(ui, s, rightHalf(r));
+        });
+        row([&](const SDL_FRect& r) { upscale3dChoice(ui, s, rightHalf(r)); });  // (under 3D resolution)
+        y += header(ui, L, y, "Shroud", enhancedOnly);
+        // The edge | what covers the unexplored ground (black / a drifting sandstorm haze).
+        row([&](const SDL_FRect& r) {
+            pic(PictureOption::Shroud, [&] { shroudChoice(ui, s, leftHalf(r)); });
+            shroudLookChoice(ui, s, rightHalf(r));
+        });
+        // The Sandstorm look's lightning: rare soft flashes deep inside the storm (off: none at all).
+        row([&](const SDL_FRect& r) { ui.toggle(r, tr("Storm lightning"), s.stormLightning); });
     }
-    row([&](const SDL_FRect& r) { pic(PictureOption::Art, [&] { artChoice(ui, s, r); }); });
-    y += header(ui, L, y, "Effects", enhancedOnly);
-    row([&](const SDL_FRect& r) {
-        pic(PictureOption::Effects, [&] { effectsChoice(ui, s, leftHalf(r)); });
-        effectsIntensityChoice(ui, s, rightHalf(r));
-    });
-    row([&](const SDL_FRect& r) {
-        vehicleAnimationChoice(ui, s, leftHalf(r));
-        // Vehicles drive round corners, turrets slew (render/smooth_drive.hpp; not part of the preset match).
-        ui.toggle(rightHalf(r), tr("Smooth driving"), s.smoothDriving);
-    });
-    // Vehicle wrecks (with Modern effects): a destroyed vehicle stays a few seconds as a charred hulk - Enhanced 2D its
-    // darkened sprite (docs/enhanced-graphics.md "Vehicle wrecks"), Reimagined 3D its burning model (docs/3d-mode.md
-    // "Vehicle wrecks"). Off = it vanishes in its explosion.
-    // | Wildlife (Enhanced 2D and 3D; docs/enhanced-graphics.md "Wildlife"): a few small desert animals - mice, hawks,
-    // bats at night, scorpions - render only, never on shrouded cells.
-    row([&](const SDL_FRect& r) {
-        ui.toggle(leftHalf(r), tr("Vehicle wrecks"), s.vehicleWrecks);
-        ui.toggle(rightHalf(r), tr("Wildlife"), s.wildlife);
-    });
-    // The wind (Enhanced 2D and Reimagined 3D, one switch each): the dust haze - soft shadows of high dust veils
-    // drifting over the map (docs/enhanced-graphics.md "Dust haze and sand drift", docs/3d-mode.md "Dust haze") |
-    // the sand drift - rare gusts of sand skimming the open sand (docs/3d-mode.md "Sand drift").
-    row([&](const SDL_FRect& r) {
-        ui.toggle(leftHalf(r), tr("Dust haze"), s.dustHaze);
-        ui.toggle(rightHalf(r), tr("Sand drift"), s.sandDrift);
-    });
-    y += header(ui, L, y, "Lighting", enhancedOnly);
-    row([&](const SDL_FRect& r) {
-        pic(PictureOption::TimeOfDay, [&] { timeOfDayChoice(ui, s, leftHalf(r)); });
-        pic(PictureOption::Lighting, [&] { lightingChoice(ui, s, rightHalf(r)); });
-    });
-    // (The Headlights Warm | Natural row is hidden in 0.0.4: Natural is buggy, back in 0.0.5; docs/ROADMAP.md.)
-    y += header(ui, L, y, "Quality", enhancedOnly);
-    // (HDR rendering / HDR display moved to Display, under every tab: owner 2026-11-13)
-    row([&](const SDL_FRect& r) {
-        pic(PictureOption::Quality, [&] { qualityChoice(ui, s, leftHalf(r)); });
-        pic(PictureOption::Msaa, [&] { msaaChoice(ui, s, rightHalf(r)); });
-    });
-    row([&](const SDL_FRect& r) {
-        pic(PictureOption::Aniso, [&] { anisoChoice(ui, s, leftHalf(r)); });
-        resolution3dChoice(ui, s, rightHalf(r));
-    });
-    row([&](const SDL_FRect& r) { upscale3dChoice(ui, s, rightHalf(r)); });  // (under 3D resolution)
-    y += header(ui, L, y, "Shroud", enhancedOnly);
-    // The edge | what covers the unexplored ground (black / a drifting sandstorm haze).
-    row([&](const SDL_FRect& r) {
-        pic(PictureOption::Shroud, [&] { shroudChoice(ui, s, leftHalf(r)); });
-        shroudLookChoice(ui, s, rightHalf(r));
-    });
-    // The Sandstorm look's lightning: rare soft flashes deep inside the storm (off: none at all).
-    row([&](const SDL_FRect& r) { ui.toggle(r, tr("Storm lightning"), s.stormLightning); });
-    y += header(ui, L, y, "Interface", enhancedOnly);
-    row([&](const SDL_FRect& r) { pic(PictureOption::Panel, [&] { panelChoice(ui, s, r); }); });
-    row([&](const SDL_FRect& r) { pic(PictureOption::HealthBars, [&] { healthChoice(ui, s, r, "Health bars"); }); });
-    row([&](const SDL_FRect& r) { groupNumbersChoice(ui, s, r); });
-    row([&](const SDL_FRect& r) { infantrySizeChoice(ui, s, r); });
-    // How much of the map the view may show zoomed out (Settings::zoomLimit; 3D: also a tilt cap).
-    row([&](const SDL_FRect& r) { zoomLimitChoice(ui, s, r); });
-    y += header(ui, L, y, "3D", !Settings::modelPackInstalled() ? Settings::kNeeds3dPackNote : s.threeD() ? nullptr : "3D only");
-    row([&](const SDL_FRect& r) { pic(PictureOption::Terrain3D, [&] { terrain3dChoice(ui, s, r); }); });
-    row([&](const SDL_FRect& r) {
-        pic(PictureOption::Shadows, [&] { ui.toggle(leftHalf(r), tr("Sun shadows"), s.shadows3d); });
-        pic(PictureOption::Models3D, [&] { models3dChoice(ui, s, rightHalf(r)); });
-    });
-    // The PS1 disc's models were made for one fixed camera (open backs): with them the 3D camera keeps its
-    // default yaw (Renderer3D::constrainPose; tilt and zoom still work) - say why under the row.
-    if (s.models3d == Settings::Models3D::Ps1) {
-        const float h = L.rowH * 0.8f;  // (page units, as the rows)
-        const SDL_FRect r = L.rect(y, h);
-        ui.text(tr(kPs1FixedCameraNote), r.x + r.w - 4, r.y + (r.h - ui.textHeight(ui.textScale)) / 2, theme::kDim, ui.textScale,
-                Align::Right);
-        y += h + L.gap;
+    if (L.group == GraphicsGroup::All || L.group == GraphicsGroup::Interface) {
+        y += header(ui, L, y, "Interface", enhancedOnly);
+        if (s.desktopSidebar())
+            row([&](const SDL_FRect& r) {
+                sidebarChoice(ui, s, leftHalf(r));
+                if (s.fieldOrders()) producerDockChoice(ui, s, rightHalf(r));
+                else productionMenuChoice(ui, s, rightHalf(r));
+            });
+        row([&](const SDL_FRect& r) { minimapLookChoice(ui, s, r); });
+        row([&](const SDL_FRect& r) { pic(PictureOption::Panel, [&] { panelChoice(ui, s, r); }); });
+        row([&](const SDL_FRect& r) { pic(PictureOption::HealthBars, [&] { healthChoice(ui, s, r, "Health bars"); }); });
+        row([&](const SDL_FRect& r) { groupNumbersChoice(ui, s, r); });
+        row([&](const SDL_FRect& r) { infantrySizeChoice(ui, s, r); });
+        // Latest | Previous (lighter) models (Settings::modelVersion: the models-previous pack, 3D and the Enhanced 2D
+        // live models; owner, TAK02, Nixon, Discord).
+        row([&](const SDL_FRect& r) { modelVersionChoice(ui, s, r); });
+        // 0.0.7 map drawing (docs/enhanced-graphics.md "Map readability"; Enhanced 2D and 3D, render only): own units seen
+        // through buildings | bold selection marks, a ring under soldiers | the sandworm's health bar, the name of the unit
+        // under the pointer | a soft fade at the map's edge.
+        row([&](const SDL_FRect& r) {
+            ui.toggle(leftHalf(r), tr("Unit silhouettes"), s.unitSilhouettes);
+            ui.toggle(rightHalf(r), tr("Bold selection"), s.boldSelection);
+        });
+        row([&](const SDL_FRect& r) {
+            ui.toggle(leftHalf(r), tr("Infantry halo"), s.infantryHalo);
+            ui.toggle(rightHalf(r), tr("Sandworm health bar"), s.wormHealthBar);
+        });
+        row([&](const SDL_FRect& r) {
+            ui.toggle(leftHalf(r), tr("Unit names"), s.unitNames);
+            ui.toggle(rightHalf(r), tr("Soft map edge"), s.softMapEdge);
+        });
+        // How much of the map the view may show zoomed out (Settings::zoomLimit; 3D: also a tilt cap).
+        row([&](const SDL_FRect& r) { zoomLimitChoice(ui, s, r); });
     }
-    // The infantry: the models or the original sprites standing in the 3D scene (GitHub issue #6).
-    row([&](const SDL_FRect& r) { infantry3dChoice(ui, s, r); });
-    // The "Reimagined" look (docs/3d-mode.md "Reimagined"): the 3D preset has it, 3D Classic not (part of their match).
-    row([&](const SDL_FRect& r) {
-        packToggleNote(ui, OptionalPack::ReimaginedModels);
-        ui.toggle(r, tr("Reimagined look (experimental)"), s.reimagined);
-        packHint(ui, r, tr("Reimagined look (experimental)"), OptionalPack::ReimaginedModels, true);
-    });
-    // Its ground clutter (docs/3d-mode.md "Ground clutter"; render3d/ground_clutter.*).
-    row([&](const SDL_FRect& r) { groundDetailChoice(ui, s, r); });
-    // Its atmosphere: dust behind vehicles and round new buildings | its aerial perspective: the far part of a tilted
-    // view fades into a warm desert haze (+ a gentle bloom). (Dust haze and Sand drift: under Effects, 2D and 3D.)
-    row([&](const SDL_FRect& r) {
-        ui.toggle(leftHalf(r), tr("Ground dust"), s.groundDust);
-        ui.toggle(rightHalf(r), tr("Aerial haze"), s.aerialHaze);
-    });
-    // Its world beyond the map: a decorative desert around the battlefield instead of the void, and a little
-    // camera travel past the edges (docs/3d-mode.md "World beyond the map"; render3d/surround.*).
-    row([&](const SDL_FRect& r) { surroundChoice(ui, s, r); });
-    // Its camera: the view lowers towards the horizon as you zoom in (docs/3d-mode.md "Tilt with zoom").
-    row([&](const SDL_FRect& r) { ui.toggle(r, tr("Tilt with zoom"), s.tiltWithZoom); });
-    // Its natural colour grade (docs/3d-mode.md "Realistic grade"): calmer ground, rust spice, darker dusty models,
-    // a filmic grade, ground occlusion. Off = the vivid look.
-    row([&](const SDL_FRect& r) { ui.toggle(r, tr("Realistic grade"), s.naturalGrade); });
-    // Its photographed ground (docs/3d-mode.md "Photo terrain": the CC0 scans of the photo terrain pack instead of
-    // the procedural detail; without the pack the procedural ground stays) | its screen-space ambient occlusion
-    // (docs/3d-mode.md "Ambient occlusion": soft creases where things meet, on the sky light only).
-    row([&](const SDL_FRect& r) {
-        packToggleNote(ui, OptionalPack::PhotoTerrain);
-        ui.toggle(leftHalf(r), tr("Photo terrain"), s.photoTerrain);
-        packHint(ui, leftHalf(r), tr("Photo terrain"), OptionalPack::PhotoTerrain, true);
-        ui.toggle(rightHalf(r), tr("Ambient occlusion"), s.ambientOcclusion);
-    });
-    // How placed building models appear (render/building_dropin.hpp, render/building_assemble.hpp; not part of the preset match).
-    row([&](const SDL_FRect& r) {
-        int bp = static_cast<int>(s.buildingPlacement);
-        if (ui.choice(r, tr("Building placement"), bp, trList({"Rise from rock", "Drop-in", "Assemble"})))
-            s.buildingPlacement = static_cast<Settings::BuildingPlacement>(bp);
-    });
-    y += header(ui, L, y, "Display", "Not part of a preset");
-    y += displayOptionList(ui, s, L, y, window);
-    y += header(ui, L, y, "Classic view", enhancedOnly);
-    row([&](const SDL_FRect& r) { classicViewChoice(ui, s, r); });
+    if (L.group == GraphicsGroup::All || L.group == GraphicsGroup::ThreeD) {
+        y += header(ui, L, y, "3D", !Settings::modelPackInstalled() ? Settings::kNeeds3dPackNote : s.threeD() ? nullptr : "3D only");
+        row([&](const SDL_FRect& r) { pic(PictureOption::Terrain3D, [&] { terrain3dChoice(ui, s, r); }); });
+        row([&](const SDL_FRect& r) {
+            pic(PictureOption::Shadows, [&] { ui.toggle(leftHalf(r), tr("Sun shadows"), s.shadows3d); });
+            pic(PictureOption::Models3D, [&] { models3dChoice(ui, s, rightHalf(r)); });
+        });
+        // The PS1 disc's models were made for one fixed camera (open backs): with them the 3D camera keeps its
+        // default yaw (Renderer3D::constrainPose; tilt and zoom still work) - say why under the row.
+        if (s.models3d == Settings::Models3D::Ps1) {
+            const float h = L.rowH * 0.8f;  // (page units, as the rows)
+            const SDL_FRect r = L.rect(y, h);
+            ui.text(tr(kPs1FixedCameraNote), r.x + r.w - 4, r.y + (r.h - ui.textHeight(ui.textScale)) / 2, theme::kDim, ui.textScale,
+                    Align::Right);
+            y += h + L.gap;
+        }
+        // The infantry: the models or the original sprites standing in the 3D scene (GitHub issue #6).
+        row([&](const SDL_FRect& r) { infantry3dChoice(ui, s, r); });
+        row([&](const SDL_FRect& r) { ui.toggle(r, tr("Epic sandworm"), s.epicSandworm); });
+        // The "Reimagined" look (docs/3d-mode.md "Reimagined"): the 3D preset has it, 3D Classic not (part of their match).
+        row([&](const SDL_FRect& r) {
+            packToggleNote(ui, OptionalPack::ReimaginedModels);
+            ui.toggle(r, tr("Reimagined look (experimental)"), s.reimagined);
+            packHint(ui, r, tr("Reimagined look (experimental)"), OptionalPack::ReimaginedModels, true);
+        });
+        // Its ground clutter (docs/3d-mode.md "Ground clutter"; render3d/ground_clutter.*).
+        row([&](const SDL_FRect& r) { groundDetailChoice(ui, s, r); });
+        // Its atmosphere: dust behind vehicles and round new buildings | its aerial perspective: the far part of a tilted
+        // view fades into a warm desert haze (+ a gentle bloom). (Dust haze and Sand drift: under Effects, 2D and 3D.)
+        row([&](const SDL_FRect& r) {
+            ui.toggle(leftHalf(r), tr("Ground dust"), s.groundDust);
+            ui.toggle(rightHalf(r), tr("Aerial haze"), s.aerialHaze);
+        });
+        // Its world beyond the map: a decorative desert around the battlefield instead of the void, and a little
+        // camera travel past the edges (docs/3d-mode.md "World beyond the map"; render3d/surround.*).
+        row([&](const SDL_FRect& r) { surroundChoice(ui, s, r); });
+        // Its camera: the view lowers towards the horizon as you zoom in (docs/3d-mode.md "Tilt with zoom").
+        row([&](const SDL_FRect& r) { ui.toggle(r, tr("Tilt with zoom"), s.tiltWithZoom); });
+        // Its natural colour grade (docs/3d-mode.md "Realistic grade"): calmer ground, rust spice, darker dusty models,
+        // a filmic grade, ground occlusion. Off = the vivid look.
+        row([&](const SDL_FRect& r) { ui.toggle(r, tr("Realistic grade"), s.naturalGrade); });
+        // Its photographed ground (docs/3d-mode.md "Photo terrain": the CC0 scans of the photo terrain pack instead of
+        // the procedural detail; without the pack the procedural ground stays) | its screen-space ambient occlusion
+        // (docs/3d-mode.md "Ambient occlusion": soft creases where things meet, on the sky light only).
+        row([&](const SDL_FRect& r) {
+            packToggleNote(ui, OptionalPack::PhotoTerrain);
+            ui.toggle(leftHalf(r), tr("Photo terrain"), s.photoTerrain);
+            packHint(ui, leftHalf(r), tr("Photo terrain"), OptionalPack::PhotoTerrain, true);
+            ui.toggle(rightHalf(r), tr("Ambient occlusion"), s.ambientOcclusion);
+        });
+        // How placed building models appear (render/building_dropin.hpp, render/building_assemble.hpp; not part of the preset match).
+        row([&](const SDL_FRect& r) {
+            int bp = static_cast<int>(s.buildingPlacement);
+            if (ui.choice(r, tr("Building animation"), bp, trList({"Rise from rock", "Drop-in", "Assemble"})))
+                s.buildingPlacement = static_cast<Settings::BuildingPlacement>(bp);
+        });
+    }
+    if (L.group == GraphicsGroup::All || L.group == GraphicsGroup::Display) {
+        y += header(ui, L, y, "Display", "Not part of a preset");
+        y += displayOptionList(ui, s, L, y, window);
+        y += header(ui, L, y, "Classic view", enhancedOnly);
+        row([&](const SDL_FRect& r) { classicViewChoice(ui, s, r); });
+    }
     if (probe) *probe = hovered != PictureOption::None ? PictureProbe{hovered, hoverDir} : PictureProbe{focused, 1};
     s.noteGraphicsEdit(before);
     return y - y0;
@@ -1064,7 +1301,7 @@ bool stepPictureOption(Settings& s, PictureOption o, int dir) {
         return true;
     }
     case P::Shroud: s.shroud = s.shroud == Settings::Shroud::Soft ? Settings::Shroud::Classic : Settings::Shroud::Soft; return true;
-    case P::Panel: s.panelTransparency = static_cast<Settings::PanelTransparency>(cyc(static_cast<int>(s.panelTransparency), 3)); return true;
+    case P::Panel: s.activePanel() = static_cast<Settings::PanelTransparency>(cyc(static_cast<int>(s.activePanel()), 3)); return true;
     case P::HealthBars: s.healthBars = static_cast<Settings::HealthBars>(cyc(static_cast<int>(s.healthBars), 5)); return true;
     case P::Terrain3D: s.terrain3d = static_cast<Settings::Terrain3D>(cyc(static_cast<int>(s.terrain3d), 3)); return true;
     case P::Shadows: s.shadows3d = !s.shadows3d; return true;
@@ -1092,7 +1329,7 @@ void setPictureOption(Settings& dst, const Settings& src, PictureOption o) {
     case P::Msaa: dst.msaa = src.msaa; break;
     case P::Aniso: dst.aniso = src.aniso; break;
     case P::Shroud: dst.shroud = src.shroud; break;
-    case P::Panel: dst.panelTransparency = src.panelTransparency; break;
+    case P::Panel: dst.activePanel() = src.activePanel(); break;
     case P::HealthBars: dst.healthBars = src.healthBars; break;
     case P::Terrain3D: dst.terrain3d = src.terrain3d; break;
     case P::Shadows: dst.shadows3d = src.shadows3d; break;
@@ -1127,7 +1364,7 @@ std::string pictureOptionValue(const Settings& s, PictureOption o) {
     case P::Msaa: return pick(s.msaa >= 4 ? 2 : s.msaa >= 2 ? 1 : 0, {"Off", "2x", "4x"});
     case P::Aniso: return pick(s.aniso >= 16 ? 2 : s.aniso >= 4 ? 1 : 0, {"Off", "4x", "16x"});
     case P::Shroud: return pick(static_cast<int>(s.shroud), {"Classic", "Soft"});
-    case P::Panel: return pick(static_cast<int>(s.panelTransparency), {"Off", "Light", "Medium"});
+    case P::Panel: return pick(static_cast<int>(s.activePanel()), {"Off", "Light", "Medium"});
     case P::HealthBars: return pick(static_cast<int>(s.healthBars), {"Selected", "Buildings", "Damaged", "Always", "Selected + hover"});
     case P::Terrain3D: return pick(static_cast<int>(s.terrain3d), {"Original tiles", "Designed", "Faithful"});
     case P::Shadows: return pick(s.shadows3d ? 1 : 0, {"Off", "On"});
@@ -1144,7 +1381,7 @@ int languageOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
     // Offered: every language with at least one part available, plus the current pick.
     std::vector<lang::Id> ids;
     std::vector<std::string> labels;
-    const auto selected = lang::fromCode(s.language);
+    const auto selected = lang::fromCode(languageCode(s));
     for (lang::Id id : lang::kAll) {
         if (!lang::availability(id, src).any() && selected != id) continue;
         ids.push_back(id);
@@ -1189,7 +1426,7 @@ int languageOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>&
     // (the same label as the Cutscenes On / Off row below: its own description)
     ui.describe(SDL_FRect{r2.x, r2.y, half - 4, r2.h}, tr("The language of the story videos. Same = the language chosen above."));
     // What the chosen language lacks (falls back to English), e.g. "needs the Russian PS1 disc image".
-    if (const auto id = lang::fromCode(s.language)) {
+    if (const auto id = lang::fromCode(languageCode(s))) {
         const lang::Availability a = lang::availability(*id, src);
         const std::string hint = a.needs.empty() ? std::string(tr("Advanced: mix text, voices, cutscenes")) : std::string(tr(a.needs));
         const float ts = ui.textScale;

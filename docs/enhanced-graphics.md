@@ -12,7 +12,7 @@ their own RNG (xorshift), so the game RNG, the saves and `--simtest` do not chan
 
 | setting (settings.ini) | values | default | where |
 |---|---|---|---|
-| `graphicsPreset` | `original`, `enhanced`, `3d`, `custom` | new players: `enhanced` (no key: the preset the values match, else `custom`) | Options → Graphics: the tabs; original SETTINGS page: "Graphics:" button. See "Presets" below |
+| `graphicsPreset` | `original`, `enhanced`, `3d`, `custom` | new players: `enhanced` (no key: the preset the values match, else `custom`) | Options → Graphics in either menu style. See "Presets" below |
 | `artPack` | `original`, `upscaled`, or an art-pack folder name | `upscaled` (built-in default; the Enhanced / 3D presets set `original` unless a redesign pack is chosen) | Graphics page → Custom: "Art"; in-game options |
 | `effects` | `classic`, `modern` | `modern` | Graphics page → Custom: "Effects"; in-game options; Original UIL game options: "Modern effects" |
 | `effectsIntensity` | `clean`, `balanced`, `cinematic` | `balanced` (not part of any preset; one-frame runs: `balanced`) | Graphics page → Custom → Effects: "Intensity" (next to "Effects"); `--effects-intensity`. See "Effects intensity" below |
@@ -42,10 +42,13 @@ Enhanced and 3D set `unitMovement=modern` (new games; docs/modern-movement.md) a
 
 A tap on a preset tab applies it. Any change to one of these values on the Custom tab or in the in-game options
 marks the setup Custom (`Settings::noteGraphicsEdit`). Display values (resolution, UI scale, fullscreen, render
-resolution) are not part of a preset. A new player (no settings.ini) gets the Enhanced preset in `Settings::load` (and, once the game data is there, the first-run welcome page: the three
-looks with their previews and the art pack offer - `Menu::pageWelcome`, settings.ini `firstRunArtPackAsked`; without the
-redesign pack the Enhanced tab reads "Art: Original sprites (no art pack)" with a "Get the art pack" button);
-the struct defaults are unchanged, so one-frame / screenshot / `--simtest` runs look as before (their terrain is
+resolution) are not part of a preset. A first launch uses Enhanced. Once game data is available, the setup guide shows all four
+preset previews. Choose a preset to apply it or leave the current options in place. Selecting 3D without the models
+marks the choice for when the pack is installed. Downloading it takes a separate action. The Original preset offers
+five steps with an **All steps** button. Reopen the guide from **Options → General**. After an update it starts
+with **New in this version**. Skip and Finish both keep the settings already chosen.
+
+In `Settings::load`, the struct defaults are unchanged, so one-frame / screenshot / `--simtest` runs look as before (their terrain is
 `designed` unless `--terrain2d` / `--terrain3d` says otherwise). The presets' terrain became `faithful` on 2026-11-11
 (owner decision; before: `designed`): a settings.ini that names the Enhanced or 3D preset and holds exactly its old
 values follows the preset to the new terrain when it is loaded; a file on Custom keeps `designed`. Each preset tab shows
@@ -166,6 +169,62 @@ COLOURS.BIN ramp: the 16 entries are sorted by luminance, the grey range 0..255 
 ramp's darkest..brightest, and adjacent entries are interpolated. The result is `lerp(base, ramp, m)`.
 Without a `.house.png`, the mask is derived from the original frame's palette indices 240..255,
 sampled nearest at the pack resolution, unless `derive_house=0`.
+
+### Enhanced production portraits
+The sidebar, phone and build ring can use the pack's own portraits. Use the template's icon frame
+as the filename. A matching `.house.png` makes the painted areas follow the player's colour, including
+custom multiplayer colours. Shared art needs only one portrait. The base set uses the 30 unit slots
+4922–4951 and the 62 building slots 4962–5023. Upgrades and Starport orders reuse their item's art.
+The repair marker on the map uses frame 3. Check greyscale, queue progress and a custom colour at play size.
+
+The Emperor's building portraits can use the same million-frame offset as his building frames.
+For example, the gate lion portrait is `DATA/1004976.png`. His Sardaukar drop can use
+`DATA/1004926.png` while the regular soldier keeps 4926. A missing variant falls back to the
+base frame. If the pack supplies neither frame, the existing house row still applies. These lookups
+do not change the build list, tech tree or the Classic sidebar.
+
+### Vehicles and workshops in Enhanced 2D
+
+With the OpenD2K redesign pack, the Reimagined models installed and an SDL GPU
+renderer, Enhanced uses the vehicle and workshop rigs directly. The map keeps
+its fixed camera and its normal object order. A unit, its turret and the
+projected shadow are rendered at 45 degrees in `render3d::MachineryAtlas`.
+The Light and Heavy Factories and the Repair Pad get larger cells. The vehicle
+on the lift shares the building's depth buffer, including while cloaking.
+It moves to its own cell on exit. Modern effects drive assembly, cancellation,
+the powered tools and the light from welds. This display follows the existing
+production clocks in either queue mode. Vehicle movement and turn options
+remain independent.
+
+The sheet grows to 4096 × 2048 pixels on desktop with multisampling,
+2048 × 1024 with multisampling off and 1024 × 512 on mobile and TV.
+The right half holds shadows. When the sheet fills up, workshops and their
+occupants take priority, followed by vehicles nearest the middle of the view.
+The remaining vehicles use pack frames. To test that path directly, start the
+game with `D2K_MACHINERY_2D=0`. It also runs without an SDL GPU or without the
+model overlay. The flat frames support turning, ambient motion and anchored
+flashes. The articulated assembly and service equipment require the live rig.
+Original mode, the classic peek and other art packs keep their own graphics.
+
+To refresh the flat frames, use the same staged GLBs as the 3D pack. Prepare a
+copy of the 4× base pack, an empty render directory and an empty patch directory.
+Set `BASE`, `MODELS`, `WORK` and `BLENDER` to the corresponding paths.
+
+```sh
+python3 tools/render_sprites/machinery.py --blender "$BLENDER" \
+    --base "$BASE" --models "$MODELS" --out "$WORK/baked"
+python3 tools/render_sprites/stage_machinery.py --base "$BASE" --models "$MODELS" \
+    --frames "$WORK/baked" --out "$WORK/patch"
+```
+
+For smaller batches use `--types` with comma-separated model keys and a different
+empty output directory per batch. Pass all those directories after `--frames`.
+Review the patch before copying its contents over the staged base pack. It
+includes the merged `DATA/hotspots.txt` and `models.ini`. The Stealth Raider,
+the Emperor's Combat Tank and the Imperial Heavy Factory use the alternate
+frame bank. The factory design follows the template after capture. The tank
+paint follows the owning house. `--proof` renders only a few directions and
+still buildings for inspection.
 
 ### Live infantry in Enhanced 2D
 With **Options → Controls → Smooth unit motion** on, Enhanced can use the infantry rigs from the selected
@@ -362,7 +421,7 @@ idle, averaged; a single timed job reads 5-15 ms only because of the GPU's clock
 otherwise: one textured quad per visible chunk instead of one per tile (H5V1 `--frames 3000`, zoom
 1: CPU update+render avg 1.7 ms, the same as with tiles).
 
-**Craters** (`render/effects_craters.cpp`; Effects: Modern + Designed terrain, 2D and 3D): the
+**Craters** (`render/crater_decals.hpp`, `render/effects_craters.cpp`; the Designed / Faithful terrain, 2D and 3D, whatever the effects setting since 0.0.7: the original sprites carry their own sand pixels and showed as pixelated squares on this ground, Slon, Discord): the
 terrain damage the simulation keeps per cell (cell +9; DamageTiles) is drawn exactly where and when
 the original draws its crater sprite (damage > 0x10 on a rock / build-on cell or a sand cell; skipped
 under full shroud), as a soft lit dent instead of the pixel-art sprite: a procedural 2-layer atlas
@@ -373,7 +432,7 @@ in ejecta rays, light grains, then the charred blotchy centre, soot rays and dar
 Size grows with the damage level (damage >> 4: 26..56 px sand, 24..50 px rock), soot with it too;
 the variant and a ±3 px offset come from the cell. 2D: `MapRenderer::drawTerrain` draws them over
 the baked chunks instead of `drawDecals`; 3D: `Renderer3D::collect` lays them as ground quads when
-the designed terrain is active. Effects: Classic, Terrain Original / Upscaled, the 3D tile terrain and
+the designed terrain is active. Terrain Original / Upscaled, the 3D tile terrain, Graphics: Original and
 the classic view key keep the original crater sprites. Check: `D2K_VFX_DEMO=craters --vfx-demo --at X Y`
 writes damage levels 1..15 into a row of sand and of rock cells; `D2K_CRATER_DUMP=file.bmp` saves the atlas.
 
@@ -539,20 +598,25 @@ drives a diagonal and turns about (period 400 ticks; H5V1: `--at 30 40`).
 The bullet starts at the firer + ShootOffset (2-5 px along the facing, inside the hull). Muzzle flashes,
 tracers and the drawn projectile start at the gun's real end instead, from the first source that has it:
 1. **the model's `fx_muzzle_N` anchors** - Graphics: 3D with models: the 3D model's (under `turret`: turned
-   by the turret about its pivot, `ModelRenderer::unitAnchors`, with the hull pose below); Enhanced 2D with a
-   rendered pack: the same points from the pack's `models.ini` (`anchor.fx_muzzle_N = x y z size [turret]`
+   by the turret about its pivot, `ModelRenderer::unitAnchors`, with the hull pose below). Live Enhanced
+   vehicles project the current gun tips from the same hull and turret matrices that drew the frame.
+   The flash follows its selected socket while the vehicle moves. Flat vehicles use the pack's
+   `models.ini` (`anchor.fx_muzzle_N = x y z size [turret]`
    + `turret_pivot`, written by `tools/models/muzzle_anchors.py PACK --write [--front DEVASTATOR_TANK]` from
    the glbs' `fx_muzzle*` nodes, else the tip of the `barrel` node's mesh, else the front-most body
    vertices) projected like render_pack's frames (`PackAnchors::unitAnchors`: turret anchors turn with the
    eased turret facing about the pivot, which the pack's turret frames keep where it is at body facing 0;
    the origin `anchor2d_dy` below the unit). A unit with several guns fires them in turn (per slot shot
    counter); the devastator both cannons at once;
-2. **measured on the original sprites** (`MuzzleTips`, Enhanced with the original / upscaled art, 3D sprite
+2. **infantry animation**. The smooth 3D rig and the live Enhanced 2D sheet use the visible
+   pose. Flat Enhanced sprites can supply a projected point for the current frame in
+   `DATA/hotspots.txt` (see [the pack format](art-pipeline.md), “Rendered from 3D”).
+   The infantry size setting scales this point about the same pivot as the image.
+3. **measured on the original sprites** (`MuzzleTips`, Enhanced with the original / upscaled art, 3D sprite
    cards, types without anchors): the turret frame (turreted units) or the body frame - the opaque pixel
    furthest along the facing's screen direction within 2 (3.5, 6) px of the axis through the anchor, cached
    per frame, turned with the eased facing's residual like the sprite; height 7 px (turrets) / 5 px;
-3. infantry: the rifle - 7 px ahead, 1.5 px right, 6 px up; buildings and the rest: the old push along
-   the aim (turrets 12 px from their centre).
+4. The fallback keeps the old offsets for infantry, buildings and other units.
 The projectile (rockets, shells, plasma, gas ...) is drawn from that point too: the offset tip - bullet
 start, taken when the bullet first appears, shrinks linearly with the bullet's remaining distance to its
 target (`SlotSeen::ox/oy/oz/d0`), so it flies from the barrel to the same impact. Render-only.
@@ -594,7 +658,7 @@ vehicle glbs have one `body` mesh (no wheel / track nodes), so nothing turns or 
 | EX_TRAIL / EX_SMOKE4 / EX_PUFF | nothing (the bullets draw their own trails) |
 | EX_SMOKE3 (damage smoke, see "Original events") | on a building: feeds its fire record (see "Building fires"); on a vehicle: a smaller dark puff, nearly dead vehicles flare up now and then |
 | EX_FLAME / EX_FLAME2 (building damage flames) | feeds the building's fire record (see "Building fires") |
-| EX_WORM / EX_WORMDUST / EX_WORMSN1..6 + the worm's sand particles | the sandworm's own sand (see "Original events"): the maw art stays, the rest is replaced |
+| EX_WORM / EX_WORMDUST / EX_WORMSN1..6 + the worm's sand particles | the sandworm's own sand (see "Original events"): the maw sprite stays in 2D, the rest is replaced |
 | EX_HARVDUST* | modern harvest dust (see "Original events") |
 | EX_DHM (Death Hand missile trail, one per flight tick) | smoke puff, as EX_TRAIL |
 | EX_REF (refinery processing, one per unloaded spice blob) | the chimneys vent: a flame tongue with its light and embers from both chimney tops, then a column of brown industrial smoke that thickens while unloading goes on and fades after (see "Original events"; never a blast: EX_REF as "Huge" once made every unload look like a building blowing up) |
@@ -678,6 +742,24 @@ quarter of their 2.4 - 4.2 s. Fires and lights are skipped under the shroud; in 
 the rest, in 3D every quad tests its map point. 3D draws the same pieces (billboard slices with the
 UV sub-range, the top corners shifted along the camera's right axis) and the ground marks as terrain
 quads.
+
+#### Devastator self-destruct (0.0.7)
+
+Modern effects share the timing and trajectories in `render/devastator.hpp` between Enhanced 2D, 3D Classic
+and Reimagined. The effect starts when a fresh EX_DEVDEATH and a dying Devastator coincide on the same side
+and pixel. A normal vehicle loss still uses the regular wreck effect. A load or view change skips any old
+blast. The effect uses no simulation random numbers, and no new fields go into saves, commands or replays.
+
+The renderer clips the active frame into panels in 2D. In 3D it clips the model triangles once on upload
+and keeps their UVs. The unit, side and tick determine which panels stay attached, how far the others go
+and where the secondary flashes appear. Fire can linger in the hull, beside the surviving track or in both
+places, with separate cooling times. The metal casts moving shadows, bounces and settles. Turning off
+Vehicle wrecks shortens the time the fragments remain. Classic effects keep the existing animation.
+
+To check the effect, self-destruct three Devastators facing the same way, first together and then one at a time.
+Look for different break patterns, dust at contact, light on nearby vehicles at night and clear ground when
+another vehicle drives over a fragment. Pause mid-flight and rotate the 3D camera. The parts should stay in
+place. The geometry and timing tests run in `game_test`.
 
 #### Vehicle wrecks (`render/effects_hulks.cpp`, 0.0.4)
 The 2D counterpart of the Reimagined hulks (docs/3d-mode.md "Vehicle wrecks"); the same setting `vehicleWrecks`
@@ -797,23 +879,23 @@ factory and barracks of three houses at 40 % (north row) and 15 % (south row), h
   shows a worm only through effects - while it travels (state 27, not cloaked) Worm_SpawnSandParticles drops 8
   one-pixel specks of the tile colour per tick (World::particles), now and then (rand % 80) a wormsign burst
   EX_WORMSN1..6, and when it swallows a vehicle its maw EX_WORM (the redesign pack renders it) and EX_WORMDUST. Modern
-  skips the specks (`Effects::replacesWormParticles`, 2D and 3D) and the wormsign / dust sprites; driven by the worm's
-  position and state. A broken ridge of sand (`kCrest`) rolls over the moving worm. In both Enhanced 2D and 3D,
-  `render/worm_motion.hpp` rounds the crest's path into the next route leg. The shoulders turn a little later and
-  the two banks of sand settle along the path the crest took. The effect stays within six pixels of the moving worm.
-  It leaves pathfinding, targeting, occupied tiles and swallow timing unchanged. The banks persist
-  (scorch kind 5, ~5 s), with ripples (kind 7), drifting dust and airborne grains. A wormsign throws sand out from the
-  ridge. In Modern effects each sign also triggers a brief electrical discharge (`Effects::spawnWormArc` and
-  `updateWormArcs`). The leading filament leaps to one side, a second answers across the ridge and a smaller one can
-  run down the wake. Each contact stays put while a bright pulse runs back along the channel. The light on the sand,
-  reflections and spray of sparks follow the same timing. The channels last 0.58–0.72 game seconds.
-  `render/wormsign.hpp` builds the same seeded paths in world space for Enhanced 2D and both 3D presets. Each view
-  projects the path and joins the edges into one continuous strip with a white core and a blue halo. In 3D the
-  path follows terrain height and observes `pointHidden`. The simulation still determines when a sign occurs.
-  `D2K_WORM_ARCS=1` keeps discharges over travelling worms for screenshots. The
-  swallow = sand erupting round the maw, sand clumps and the victim's metal flung out, a sand-coloured shockwave and dust
-  ring, a small camera kick, churned sand (kind 6, ~12 s) and the swallow's dust settling. The maw art stays (it is the
-  worm itself; there is no SANDWORM model, so 3D draws it as before as a sprite). `D2K_VFX_DEMO=worm --vfx-demo --at 31
+  effects replace those specks and the wormsign and dust sprites. `render/worm_motion.hpp` rounds the crest's path
+  into the next route leg. Its centre stays within six pixels of the moving worm. Pathfinding, targeting, occupied
+  tiles and swallow timing stay the same.
+  - **Shifting sand** (TAK02, Discord). In Enhanced 2D and with Epic sandworm in 3D, `render/worm_sand.cpp`
+    samples the curved path every four world pixels. A low hill rises in front of the worm. The two banks
+    spread and settle where it passed, even through a turn. When the worm stops, the last crest collapses before
+    the outer banks. The surface tapers at rock, foundations and units. In 2D, shaded triangles bend the terrain
+    texture over the ridge. Low detail, distant zoom and a simultaneous heat haze use shading alone. In 3D
+    the raised mesh takes the ground's materials, shadows and dynamic lights. The ground beneath stays intact.
+  - **Blue sparks** (`Effects::spawnWormArc`, `updateWormArcs`). Each wormsign event throws sand out from the ridge.
+    Short, separate blue sparks skip across the raised sand for 0.46–0.56 game seconds. `render/wormsign.hpp`
+    builds the same seeded paths for both views. The contact lights, returning pulse and airborne grains follow
+    the discharge. With Epic sandworm off in 3D, the earlier `kCrest` marks and longer shared flash remain.
+  `D2K_WORM_ARCS=1` keeps discharges over travelling worms for screenshots. A swallow throws up sand and a ring of dust,
+  gives the camera a small kick and leaves churned sand (kind 6, ~12 s). Enhanced 2D and the 3D fallback keep the maw
+  sprite and fling metal from the victim. With [Epic sandworm](3d-mode.md#epic-sandworm) on, the 3D renderer replaces
+  that meal's maw and breaks up the vehicle inside the mouth. `D2K_VFX_DEMO=worm --vfx-demo --at 31
   50` (H5V1, `--reveal`): a worm awake 3 tiles west of three unarmed vehicles of the player (MCV, harvester, MCV).
 - `D2K_VFX_DEMO=harvest|bloom|damage|capture|refinery --vfx-demo --at X Y` (H5V1: harvest 27 50, bloom 33 38,
   damage / capture 45 46, refinery 8 8) stage each case through the real simulation paths (sim_test.cpp);
@@ -953,6 +1035,56 @@ budget every frame).
   offset is `trauma² * 6 px` of smooth pseudo-noise and is applied only to the map camera (the
   HUD and the input mapping are unaffected).
 - **Grade and vignette**: a faint warm multiply and a soft vignette over the map view.
+
+## Map readability (0.0.7)
+
+Seven switches on Options -> Graphics -> Interface (Enhanced 2D and 3D; render only, not part of a preset, never in
+Graphics: Original). settings.ini keys in brackets; `--silhouettes`, `--bold-selection`, `--infantry-halo`,
+`--worm-health-bar`, `--unit-names`, `--soft-map-edge` (on|off) and `--model-version latest|previous` for one-frame runs.
+
+- **Unit silhouettes** (`unitSilhouettes`, off; Random Bystander and TAK02, Discord #suggestions; reworked after the
+  owner's feedback 2026-12-18: the flat shape read as a blob on the building). Own units hidden behind something show
+  through it as a thin outline in the house colour (brightened a little, 90 % opaque) with a faint fill inside
+  (~15 %). In the in-game options too (3D: the last row of the Graphics tab, with Bold selection).
+  2D (`MapRenderer::drawUnitSilhouettes`): an own unit of the sorted list that a later building's art box overlaps is
+  painted again - whole, its sprite / sheet tile only (`silPaint_`: no shadow layer, glow or flash) - into a view-sized
+  target whose colour is then set to white with its alpha kept (`silUnits_`); a second target (`silEdge_`) gets eight
+  copies of it moved t px (t = 1.5 x zoom, 1..4) minus the figures themselves (the ring) plus a faint copy (the fill),
+  then its alpha is multiplied by the boxes' mask, and it is drawn over the picture with the house colour as its
+  colour mod. All passes are clipped to the boxes' bounds. 3D (`ModelRenderer::setSilhouettes`, shader
+  `silhouette_fs` in MSL + HLSL): own ground units within two cells of a building are drawn after every other model;
+  first a pass of their meshes moved 12 px towards the eye with depth test GREATER and no depth write paints where
+  something nearer hides them, then they are drawn as usual over it (the nudge keeps a hull sunk a little into the
+  relief from getting a rim). The shader draws the outline where the surface turns away from the eye: a band about
+  1.5 px wide at 800 render lines (the screen derivative of n.v) plus faces seen nearly edge-on, drops the faces
+  turned away (no pile-up of hidden layers) and keeps a 12 % fill elsewhere.
+- **Bold selection** (`boldSelection`, on; CTLN7, Discord): corner arms 2 px+ thick and a little longer, each with a
+  dark 1 px outline (as the building brackets), the health bars 4 px high in a dark frame; 3D: the ring gets a dark
+  ring just outside and a second coloured one inside. Off = the thin marks of 0.0.6.
+- **Infantry halo** (`infantryHalo`, on; Module, Discord): a soft ring of the house colour on the ground under every
+  visible soldier (2D: a generated 64 x 64 ring texture under every object; 3D: two ring decals).
+- **Sandworm health bar** (`wormHealthBar`, off; MrChaser and strategyfun): the worm's bar over the wormsign on a
+  visible cell, with a mark at half (below it a wandering worm dives and sleeps; re/notes/crates-worms.md).
+- **Unit names** (`unitNames`, on; DaveKing12345, GitHub #96): the name of the unit under the pointer as a tooltip, as
+  buildings have (`Session` hover tooltip; not for cloaked enemies or shrouded cells). `D2K_HOVER_AT=X,Y` puts the
+  pointer there for screenshots.
+- **Model version** (`modelVersion`, Latest; owner, and TAK02 / Nixon on Discord for the low-poly soldiers): Previous
+  (lighter) draws the models 0.0.7 replaced from the optional pack `models-previous` (the 0.0.5 soldiers, the 0.0.6
+  Reimagined factories / repair pad / Atreides vehicles), in 3D and in the Enhanced 2D live models; changing it reloads
+  the models. Without the pack the row says so and nothing changes. It replaces the 0.0.7 test switch "Low-poly
+  soldiers" (`lowPolySoldiers=on` reads as Previous). docs/3d-models.md "Previous models".
+- **Soft map edge** (`softMapEdge`, on; Nixon, Discord: the PS1 version's vignette). The outermost 1.5 cells of the
+  map fade to black (2D: four mitred vertex-coloured strips over the objects, under the bars and the shroud; 3D: six
+  bands of ground decals, only without the world beyond the map). What was there before: the soft / sandstorm shroud
+  only blurs the edge between explored and unexplored cells, the explored map still ended at a hard line, and in 2D the
+  camera stops at the map's edge (the screen edge is the map edge).
+
+### Decoration props (0.0.7)
+
+Option **Decoration props** (Settings `decorProps`, default on): the wrecks, bones and ruins painted into the original
+tiles are drawn as the sprites of our own props (`models/props/<id>.png` of an art pack) over clean ground, before every
+object; the Designed (faithful) bake puts no boulder field on their cells. A prop without a sprite keeps its tiles.
+Render only. docs/decoration-props.md.
 
 ## Lighting: time of day and Modern lighting (`render/lighting.*`, `render/scene_lights.*`, `render/bloom.*`)
 
@@ -2130,10 +2262,101 @@ amber text and icons. The house colour stays a subtle accent: the column edge li
 with sand-amber, its glow is faint, and the minimap corner marks are toned 35 % towards amber. The
 front-end widgets (`platform::theme`) use the same browns and amber.
 
+### Desktop sidebar
+
+Choose **Options → Graphics → Custom → Interface → Sidebar** or use **Sidebar** on the
+Graphics tab during a match. Enhanced 2D and 3D have four layouts. The choice belongs to the
+player and persists across graphics presets. It has no effect on a saved match or its rules.
+Original, phone, tablet and TV keep their existing controls.
+
+- **Full** is the default with the complete production column.
+- **Compact** keeps the tabs and uses a shorter, translucent list.
+- **Columns** shows buildings on the left and units on the right. When only one list
+  has items, it fills the panel width. Both lists return as soon as both have items.
+  The tabs follow the same order as Compact. Scroll either list
+  with the wheel or the arrows below it. Right-click an arrow to move a page. The Infantry
+  and Vehicles buttons jump within the right column. A newly finished building scrolls
+  into view on the left. Click Buildings to find it again. Special opens the wider list
+  of powers, upgrades and imports. Click any production shortcut to return to both lists.
+- **Field orders** keeps the minimap, services, power and credits. Select your Construction
+  Yard for buildings, a factory for vehicles, a barracks for infantry or the Starport for
+  imports. The menu sits beside the building. Click a portrait to order. At the Starport,
+  right-click to remove one pick, use the cross to clear the basket and Purchase to dispatch it.
+  The Upgrade and Starport buttons also open their lists without moving the camera.
+  Click again or press Esc to close one of these lists. Closing the Starport drawer in
+  Field orders keeps your picks. The amber count on Starport shows how many are reserved.
+  Hover for the total. Reopen to purchase the order or cancel and recover the credits.
+
+In Field orders a construction job appears below the power figures. Click its portrait when
+ready to place it without returning to the yard. Available powers appear below credits with a
+recharge bar and a Ready label. Fremen and the Saboteur deploy immediately. The ornithopter
+strike, Death Hand and Sardaukar drop need a map target. Click the same icon again or press
+Esc to cancel targeting. With a [gamepad](gamepad.md#field-orders), hold the build ring and
+use the triggers to change buildings.
+
+Use `--sidebar-layout full|compact|field|columns` or `sidebarLayout` in settings.ini. Existing
+`compactSidebar` preferences and `--compact-sidebar on|off` remain readable. The explicit
+layout takes precedence when both flags are passed. Field orders always shows the contextual
+menu and preserves the Production menu preference for Full, Compact and Columns.
+Those three layouts default to **Auto**, which shows the menu for independent
+queues. With shared queues the ground beside the factory stays clear for rally
+points. Choose **On** to keep both the shared sidebar and the factory menu.
+
+With Field orders selected, **Quick orders** adds shortcuts to individual factories
+and barracks. It starts **Off**. Choose **Below radar** to put the rows below Upgrade
+and Starport or **Below credits** to put them below the special powers. The preference
+is saved as `producerShortcuts` and accepts `--producer-shortcuts off|services|credits`.
+The preview variable `D2K_PRODUCER_SHORTCUTS` still works without changing the saved value.
+An explicit command-line choice takes priority over that variable. Each shortcut
+shows its producer until work starts, then the active unit with progress and the number
+of orders at that site. A gold pin marks the selected primary building beside its health bar.
+Numbers on duplicate sites identify the building in both the shortcuts and the menu.
+
+Left-click to repeat the pictured unit. An idle producer remembers its last completed
+unit for the current session. A held or cancelled order does not replace that memory.
+Right-click for the production list, or use either button if the building has no
+portrait of a unit yet. Esc closes the list. Use the arrows or scroll on a tile for
+more buildings. Shared queues have one shortcut per primary producer. With independent
+queues, each site receives its own orders even when another building is selected.
+The game does not save shortcut history in a save file or send it to other players.
+
+#### Compact sidebar
+
+At 1600×900 with automatic UI scale, the column uses 203 pixels instead of 280. It ends after
+the last row of choices. Select units and give orders on the ground below it. The power indicator
+sits below the power figures, with a mark at 100%. Upgrade and Starport open their own lists.
+The diamond tab opens the full list, including palace abilities. Queue counts, prices, progress
+and Ready or Hold stay on the portraits. Arrows appear only when more choices are available.
+
+`render::CompactHud` limits the requested scale to keep one complete row of choices and the
+scroll controls available, including the co-op transfer row. `Session` keeps camera clearance
+for the column while rendering the full width. Hit tests use the current panel bounds. The
+minimap uses the largest aspect-preserving fit and the same transform for clicks and pings.
+The grid adds no information about unexplored ground.
+
+The narrow layout uses warm translucent controls. **Panel transparency** starts at Medium here
+and is remembered separately (`compactTransparency`). Off makes the backing opaque. Numbers and
+the action symbols keep full contrast. With at least 52 pixels per portrait the standard tabs
+show three columns. Smaller panels and the Special tab keep two to leave room for badges.
+
+### Detailed minimap
+
+In Graphics, **Minimap look** switches between Original and Detailed (`--minimap-look original|detailed`,
+`minimapLook` in settings.ini). Enhanced 2D and 3D start on Detailed. Original graphics and
+the Classic view keep their own radar. Thanks to MrChaser and strategyfun for the suggestion.
+
+The detailed map uses the 2D terrain chunks or the active tile atlas. In 3D a north-up pass
+draws the height field and terrain materials with steady light. It excludes unit shadows and
+dynamic lights. A change to the ground refreshes the picture. Buildings follow the occupied
+cells, including gaps. Infantry dots are smaller than vehicle dots and a hit briefly lights
+the unit dot. The shroud softens on explored ground. The camera outline, pings and map clicks
+use the same coordinates. Without a powered outpost, Navigate still shows a black map with
+the camera frame. Enemy cloak and sight rules apply to both looks.
+
 ### Panel transparency
 Settings "Panel transparency" (`Settings::panelTransparency`, settings.ini `panelTransparency`, CLI
-`--panel-transparency off|light|medium`; Enhanced / 3D, not original; default Off). Light / Medium:
-`UiSkin::setPanelOpacity` 0.72 / 0.5 - the column is drawn over a dark warm veil (a gradient, deeper
+`--panel-transparency off|light|medium`, Enhanced / 3D, default Off on the wide panel). Light and Medium use
+`UiSkin::setPanelOpacity` 0.65 and 0.4 - the column is drawn over a dark warm veil (a gradient, deeper
 to the right: a cheap stand-in for a blur that keeps the icons readable) and its metal at that
 opacity, the edge line stays solid; wells (tray, readouts, the minimap screen) at 0.87 / 0.78.
 Icons, text, buttons and the minimap picture stay opaque. The battlefield is drawn under the

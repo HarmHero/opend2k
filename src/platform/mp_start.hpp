@@ -14,6 +14,8 @@ namespace d2k::platform {
 
 // The host's gameplay options as mp_rules bits (cheats are never a rule: always off).
 std::uint32_t lobbyRulesOf(const Settings& s);
+// The second rules word (game::mp_rules2) from the host's settings.
+std::uint32_t lobbyRules2Of(const Settings& s);
 // A hot-seat / debug multiplayer start (--mp-local-sides): `players[k]` = the side player k
 // commands (equal sides = co-op shared command; skirmish human sides are 0..n-1), then
 // base.sk.aiPlayers computer players; lobby values from base.sk, rules from the host's settings.

@@ -57,7 +57,7 @@ English label and description has a row and no row is stale (`render::coverageGa
 | Language | Text + fonts | Sidebar art | Voices | Cutscenes |
 |---|---|---|---|---|
 | English | `UI_DATA/Text.UIB`, `FONT.FNT`, `FONTCOL.FNT`, `bin/FONT.BIN` | `UI_ENG.R16` | `GAMESFXEng/` (else `GAMESFX/`) | `*_E.VQA` |
-| Français / Deutsch / Español | `Text{Fre,Ger,Spa}.UIB`, `FONT{..}.FNT`, `FONTCOL{..}.FNT`, `bin/FONT{..}.BIN` | `ui_{FRE,GER,SPA}.r16` | `GAMESFX{Fre,Ger,Spa}/` (AUDs and its `SOUND.RS`) | `*_{F,G,S}.VQA` (else English) |
+| Français / Deutsch / Español | `Text{Fre,Ger,Spa}.UIB`, `FONT{..}.FNT`, `FONTCOL{..}.FNT`, `bin/FONT{..}.BIN`; on a CD in that language the plain `Text.UIB` and fonts (below, "Non-English CDs") | `ui_{FRE,GER,SPA}.r16` | `GAMESFX{Fre,Ger,Spa}/` (AUDs and its `SOUND.RS`); on that CD `GAMESFX/` | `*_{F,G,S}.VQA` (else English) |
 | Русский (перевод) | translation folder: `Ui_data/Text.uib` (CP1251), `font.fnt`, `fontcol.fnt`, `Bin/Font.bin` | `UI_RUS.R16` (in the Gruntmods data) | translation `GAMESFX/*.AUD` ("Stream" dub) | translation `MOVIES/*_E.vqa` (Russian dub) |
 | Русский (PS1) | as Русский (перевод) (English without the folder) | `UI_RUS.R16` | the Russian PS1 disc's speech banks | the Russian PS1 disc's STR movies first |
 | Русский | OpenD2K's own text (`text_ru.tsv`, shipped with the game, below), or the translation folder's (+ the text fixes) per the Russian text option | `UI_RUS.R16` | OpenD2K's AI voice set `<pref>/Voices/ru-ai/GAMESFX/*.AUD` (optional download), else English | the translation folder's Russian dub, else English |
@@ -397,7 +397,7 @@ text is it written in Latin letters by the Ukrainian national transliteration (2
 set with the text language), not the Russian table.
 
 ### Nederlands (Dutch)
-Code `nl` (`--language nl`, Options -> Language -> **Nederlands**; on the Original SETTINGS page: Language). Added
+Code `nl` (`--language nl`, Options → General → Language → **Nederlands**). Added
 2026-12-08 (owner; tester: X3M, Discord). OpenD2K overlays its Dutch text on the English Text.UIB by key. Dutch speech selects the Emperor’s Dutch
 recordings and the optional Dutch pack for stock voices. Missing stock lines and cutscenes use English. The Advanced
 Voices row can select Dutch independently of the text.
@@ -476,6 +476,33 @@ finished files from `campaigns/emperor/voice/nl/`. Only these project-created ca
 Local Whisper checked all 69 encoded lines. Median character error was 0%, mean 5.9%, and all ten map lines
 were at or below 10%. The longest line relative to its English counterpart was 2.48 times as long.
 
+## Adding a language (for translators)
+
+Ukrainian, Simplified Chinese and Dutch were translated by players. A translation has three parts; you only need to
+do the first two, and you can start with the first.
+
+**1. OpenD2K's own interface: menus, buttons and option descriptions (no game files needed).**
+- Copy `src/render/ui_text_nl.inc` (Dutch, about 1,700 lines) to `src/render/ui_text_<code>.inc`, for example
+  `ui_text_pt_br.inc` for Brazilian Portuguese. Each line is `{"English", "Dutch"},`: keep the English text on the left
+  exactly as it is and replace the right side with your language. A line you leave out stays English.
+- Keep `%s`, `%d` and similar placeholders, and `\n` line breaks, in the same order.
+- Start a term list `assets/lang/<code>/glossary.tsv` like `assets/lang/nl/glossary.tsv` (English term, your term, a
+  note), so the same word (Harvester, Spice, Sardaukar...) is translated the same way everywhere.
+
+**2. The original game's text: unit and building names, mission briefings, messages.**
+These come from the Dune 2000 data you own (`Text.UIB`), and its English text is copyrighted, so we can't put it in
+the repository. OpenD2K replaces it with `assets/lang/<code>/text_<code>.tsv`: one `key<TAB>translation` per line, see
+`assets/lang/nl/text_nl.tsv` for the keys and its header for the format. A key you leave out stays English. Open an
+issue for this part and we'll work out with you how to see the English lines in your own copy.
+
+**3. Registering the language (we do this).** One entry in `src/formats/language.cpp`, the new table in
+`src/render/ui_text.cpp`, the build files, tests and a font check (Latin, Cyrillic and Chinese letters are already
+covered). Then we make a test build so you can check your text in the game.
+
+**How to send it:** open an issue on https://github.com/OpenD2K/opend2k first, so two people don't translate the
+same language at once, then send the files as a pull request or attach them to the issue. You're credited in
+CONTRIBUTORS.md and the changelog. AI voices for a language are a separate, optional pack that we can make later.
+
 ## Encodings
 Text stays as the bytes of the files. Latin text is CP1252 (Latin-1); Russian text is **CP1251**. The
 game's bitmap fonts draw bytes through their `FONT.BIN` character map (`formats/font.hpp`). The Fargus
@@ -531,17 +558,36 @@ video).
   before the first-run welcome page, or in one-frame runs. Screenshots: `--menu-page ru-repack`,
   `ru-repack-downloading`, `ru-repack-installed`.
 
+## Non-English CDs
+A French, German or Spanish retail CD (and its import, docs/STATUS.md) has the plain file names of the English one:
+`UI_DATA/Text.UIB` in its own language (CP1252), `FONT.FNT` / `FONTCOL.FNT` / `bin/FONT.BIN`, `GAMESFX/` with its own
+speech, plus `ui_<FRE|GER|SPA>.r16` next to `UI_ENG.R16` and `*_<F|G|S>.VQA` cutscenes. Before 0.0.7 only the Gruntmods
+names (`TextFre.UIB`, `GAMESFXFre/`) made French / German / Spanish available, so such a CD ran as "English" (GitHub
+#101, willow3100: the French CD v1.02, whose `GAMESFX` AUDs are the same files as Gruntmods' `GAMESFXFre`).
+- **Detection** (`lang::stockLanguage`, run by `platform/language.cpp` detectStock with the repack check, cached per
+  file): the stock Text.UIB's language is its `Language` value (ENG / FRE / GER / SPA; the key the original
+  `Setup__LoadUI_LanguageFile` 0x460ec0 builds `ui_%s.r16` from), and only without a known value the common-word vote
+  `lang::textLanguageByWords` (each language's short function words, e.g. the/and/you, le/les/des/vous,
+  der/und/das/nicht, el/los/del/para; the winner needs 30 hits and twice any other's count). A CP1251 (Russian) table is
+  never a Latin CD. The result counts only when the data folder also has that language's `ui_<LNG>.r16`. Stored in
+  `Sources::stockLanguage`; the log says "Stock language: the data folder is the French CD (Text.UIB Language=FRE,
+  ui_FRE.r16)". The Gruntmods data and the US CD say `Language=ENG`: unchanged.
+- **The language:** available with the plain files (text = the stock Text.UIB with its own fonts, voices = `GAMESFX/`,
+  sidebar art = `ui_<LNG>.r16`, cutscene letter f / g / s, OpenD2K's own labels and localized campaign texts in that
+  language). It is the language in effect while the player has not chosen one (`platform::languageCode`: settings.ini
+  `languageChosen`), so a fresh install of a French CD starts in French; the language lists mark it as selected.
+- **English on such a CD** stays offered (hint "the game data is the French CD: its text and voices stay French"):
+  there is no English text or speech, so only the sidebar art, the cutscene letter and OpenD2K's labels change.
+- Only the French CD was tested (formats_test checks it when the import is present; `D2K_TEST_FRENCH_CD=<data dir>`);
+  German and Spanish follow the same rule and are covered by synthetic folders.
+
 ## Settings and UI
 `settings.ini`: `language=en|fr|de|es|ru|ru-ps1|ru-pc|uk|zh-CN|nl` (`ru-ai` and `ua` are read as `ru` / `uk`), the Advanced overrides
 `languageText` / `languageVoices` / `languageMovies` (empty = follow `language`), `translationDir`,
 `aiVoicesDir` (empty = `<pref path>/Voices/ru-ai`) and `russianText=fargus|fixes|opend2k`.
-- **Enhanced Options:** a *Language* row offers every language with at least one part available. Below
+- **Options → General** in both styles offers a *Language* row for every language with at least one part available. Below
   it, the Advanced rows *Text | Voices* and *Cutscenes*, plus a hint when the pick lacks something
   ("needs the Russian PS1 disc image").
-- **Original SETTINGS page:** *Game Settings* and *Language* share a row as half-width buttons. Language
-  opens our page `D2K_LANGUAGE`, built from loadmis.uil and Load.uil widgets: the languages on the left
-  (dimmed without sources), and on the right what the selected one gives and from where. *Select* applies
-  it (screenshot name `language`).
 - **Applying a change:** it takes effect in the front end. App sees the language key change, then reloads
   the menu font, texts, sound bank and movie names and returns to the options page. A running battle
   keeps its language until the next start.

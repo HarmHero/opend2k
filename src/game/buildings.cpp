@@ -69,7 +69,7 @@ void World::buildingFireAt(Building& b, int tx, int ty, int targetSide, int targ
     }
     playSound(weapon(w).firingSound, static_cast<int>((ox & 0xffff) >> 5), static_cast<int>((oy & 0xffff) >> 5));
     if (isHuman(targetSide)) {  // (the original: targetSide == MySideID) revealed to the attacked player
-        const int cx = static_cast<int>((ox & 0xffff) >> 5) & 0xff, cy = static_cast<int>((oy & 0xffff) >> 5) & 0xff;
+        const int cx = coords().t8(static_cast<int>(coords().p16(ox) >> 5)), cy = coords().t8(static_cast<int>(coords().p16(oy) >> 5));
         ShroudRef sh = shroudRef(targetSide);
         if (sh && inBounds(cx, cy)) sh.at(static_cast<std::size_t>(cy) * width_ + cx) = 0;
         updateShroudInRegionOf(targetSide, cx - 2, cy - 2, cx + 2, cy + 2);  // UpdateShroudInRegion 0x44cd10
@@ -156,6 +156,7 @@ bool World::buildingAttackBuilding(Building& b) {
 // FUN_0044dee0 / FUN_0044df60: free the footprint (drivable/buildable again unless the
 // template has no concrete), clear walls, decrement the group count.
 void World::removeBuildingFromMap(Building& b) {
+    dropFactory(b.side, b.index);
     const auto& t = buildingTemplate(b);
     Side& S = sides_[b.side];
     --S.buildingsExistPerGroup[t.buildingGroup];
@@ -199,10 +200,10 @@ void World::placeBuildingSkirt(int x, int y, int type) {
     const int w = t.artWidth >> 5;
     if (w != 2 && w != 3) return;
     const std::uint16_t plain = w == 2 ? 0x269 : 0x263, onConcrete = w == 2 ? 0x289 : 0x283;
-    const int row0 = static_cast<std::uint8_t>(y + (t.artHeight >> 5) - 2);
+    const int row0 = coords().t8(y + (t.artHeight >> 5) - 2);
     for (int r = 0; r < 2; ++r)
         for (int c = 0; c < w; ++c) {
-            const long i = static_cast<long>(row0 + r) * width_ + (x & 0xff) + c;
+            const long i = static_cast<long>(row0 + r) * width_ + coords().t8(x) + c;
             if (i < 0 || i >= static_cast<long>(cells_.size())) continue;
             Cell& cl = cells_[static_cast<std::size_t>(i)];
             cl.tile = static_cast<std::uint16_t>(((cl.flags & kConcrete) ? onConcrete : plain) + c + r * 0x14);
@@ -213,10 +214,10 @@ void World::removeBuildingSkirt(int x, int y, int type) {
     const auto& t = rules_.templates->bin.buildings[type];
     const int w = t.artWidth >> 5;
     if (w != 2 && w != 3) return;
-    const int row0 = static_cast<std::uint8_t>(y + (t.artHeight >> 5) - 2);
+    const int row0 = coords().t8(y + (t.artHeight >> 5) - 2);
     for (int r = 0; r < 2; ++r)
         for (int c = 0; c < w; ++c) {
-            const long i = static_cast<long>(row0 + r) * width_ + (x & 0xff) + c;
+            const long i = static_cast<long>(row0 + r) * width_ + coords().t8(x) + c;
             Cell* cl = (i >= 0 && i < static_cast<long>(cells_.size())) ? &cells_[static_cast<std::size_t>(i)] : nullptr;
             if (!cl || !(cl->flags & kConcrete)) {
                 // rand() is drawn even when the cell lies outside our grid (the original's grid is
@@ -300,7 +301,8 @@ bool World::updateBuilding(Building& b) {
         releaseSurvivors(b);
         b.flags &= ~kReleaseInfantry;
     }
-    if (static_cast<std::int32_t>(t.hitPoints >> 1) < b.health && (b.flags & kDecays) && (gameTicks_ & 0xf) == 0)
+    if (static_cast<std::int32_t>(t.hitPoints >> 1) < b.health && (b.flags & kDecays) && (gameTicks_ & 0xf) == 0 &&
+        !noBuildingDecay_)  // (not original: "Concrete: Not needed", Slon)
         --b.health;  // decay without full concrete, down to half health
     f = b.flags;
     if ((f & kSold) && !(f & kWasSold)) {

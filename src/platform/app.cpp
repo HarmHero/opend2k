@@ -1,7 +1,12 @@
 #include "platform/app.hpp"
+#include "platform/mcp_main.hpp"
+#include "platform/editor_link.hpp"
+#include "platform/editor_screen.hpp"
+#include "game/map_sources.hpp"
 #include "formats/content_manifest.hpp"
 #include "platform/wifi_receive.hpp"
 #include "platform/stereo.hpp"
+#include "platform/horizon_stereo.hpp"
 #include "render/tex_upload.hpp"
 #include "platform/mp_start.hpp"
 #include "platform/draw_scale.hpp"
@@ -30,12 +35,14 @@
 #include "platform/community_menu.hpp"
 #include "platform/log_file.hpp"
 #include "platform/menu.hpp"
+#include "platform/map_labels.hpp"
 #include "platform/movies.hpp"
 #include "platform/game_options.hpp"
 #include "platform/pointer.hpp"
 #include "platform/saves.hpp"
 #include "platform/session.hpp"
 #include "platform/sim_test.hpp"
+#include "platform/mapgen_tool.hpp"
 #include "platform/sound_bank.hpp"
 #include "platform/touch_controls.hpp"
 #include "platform/gamepad.hpp"
@@ -95,11 +102,11 @@ App::App(Options opt) : opt_(std::move(opt)) {
     if (!opt_.userDir.empty()) platform::setUserDir(opt_.userDir);  // before anything asks for prefPath()
     // Test / one-frame / recording runs never move a pre-0.0.3 user folder (user_data.hpp).
     if (opt_.smoke || !opt_.menuScreenshot.empty() || opt_.simtest || opt_.soundTest || !opt_.renderPreviews.empty() ||
-        !opt_.screenshot.empty() || !opt_.recordDir.empty() || !opt_.coopTable.empty() || opt_.wifiSelftest)
+        !opt_.screenshot.empty() || !opt_.recordDir.empty() || !opt_.coopTable.empty() || opt_.wifiSelftest || opt_.editorSelftest)
         platform::migrationAllowed() = false;
     settings_ = Settings::load();
     persist_ = !opt_.smoke && opt_.menuScreenshot.empty() && !opt_.simtest && !opt_.soundTest && opt_.renderPreviews.empty() &&
-               opt_.coopTable.empty() && !opt_.wifiSelftest;
+               opt_.coopTable.empty() && !opt_.wifiSelftest && !opt_.editorSelftest && !opt_.mcp;
     // opend2k.log next to settings.ini (log_file.hpp): normal runs only, never one-frame / test / recording runs.
     if (persist_ && opt_.screenshot.empty() && opt_.recordDir.empty() && !std::getenv("D2K_NO_LOG_FILE")) {
         std::string header = std::string("OpenD2K ") + appVersion() + " on " + SDL_GetPlatform() + ", SDL " +
@@ -163,11 +170,16 @@ App::App(Options opt) : opt_(std::move(opt)) {
     AppUpdateChecker::instance().setUrlOverride(opt_.updateUrl);
     AppUpdateChecker::instance().setSettingsUrl(settings_.appUpdateUrl);
     AppUpdateChecker::instance().setAutoCheckAllowed(persist_ || !opt_.updateUrl.empty());
+    if (!opt_.menuStyle.empty()) settings_.menuStyle = Settings::parseMenuStyle(opt_.menuStyle);
     if (!opt_.graphicsPreset.empty()) settings_.applyPreset(Settings::graphicsPresetFrom(opt_.graphicsPreset));
     if (!opt_.graphics.empty())
         settings_.graphics = Settings::parseGraphics(opt_.graphics);
     if (!opt_.models3d.empty()) settings_.models3d = Settings::models3dFrom(opt_.models3d);
     if (opt_.infantryTurns >= 0) settings_.infantryTurns = opt_.infantryTurns != 0;
+    if (opt_.extendedQueue >= 0)
+        settings_.productionQueue = opt_.extendedQueue ? Settings::ProductionQueue::Extended : Settings::ProductionQueue::Original;
+    if (opt_.factoryQueues >= 0) settings_.factoryQueues = opt_.factoryQueues != 0;
+    if (opt_.veterancy >= 0) settings_.veterancy = opt_.veterancy != 0;
     if (!opt_.infantry3d.empty()) settings_.infantry3d = Settings::infantry3dFrom(opt_.infantry3d);
     if (!opt_.modelPack.empty()) settings_.modelPack = opt_.modelPack;
     if (!opt_.terrain3d.empty()) settings_.terrain3d = Settings::terrain3dFrom(opt_.terrain3d);
@@ -187,6 +199,7 @@ App::App(Options opt) : opt_(std::move(opt)) {
         if (opt_.mapSurroundings == "band" || opt_.mapSurroundings == "on") settings_.mapSurroundingsFull = false;
     }
     if (!opt_.naturalGrade.empty()) settings_.naturalGrade = opt_.naturalGrade != "off" && opt_.naturalGrade != "0";
+    if (!opt_.epicSandworm.empty()) settings_.epicSandworm = opt_.epicSandworm != "off" && opt_.epicSandworm != "0";
     if (!opt_.vehicleWrecks.empty()) settings_.vehicleWrecks = opt_.vehicleWrecks != "off" && opt_.vehicleWrecks != "0";
     if (!opt_.headlights.empty()) {  // development only (Natural is hidden in 0.0.4)
         settings_.headlights = Settings::headlightsFrom(opt_.headlights);
@@ -238,6 +251,8 @@ App::App(Options opt) : opt_(std::move(opt)) {
     if (!opt_.controls.empty())
         settings_.controls = opt_.controls == "modern" ? Settings::Controls::Modern : Settings::Controls::Original;
     if (!opt_.attackMove.empty()) settings_.attackMove = onOff(opt_.attackMove);
+    if (!opt_.attackMoveConfirm.empty())
+        settings_.attackMoveConfirm = opt_.attackMoveConfirm == "left" ? Settings::AttackMoveConfirm::LeftClick : Settings::AttackMoveConfirm::RightClick;
     if (!opt_.mpServer.empty()) settings_.mpServers = opt_.mpServer;  // --server: the Internet tab's servers too
     if (!opt_.minimapNav.empty()) settings_.minimapNav = opt_.minimapNav == "auto" ? Settings::MinimapNav::Auto : opt_.minimapNav == "navigate" || onOff(opt_.minimapNav) ? Settings::MinimapNav::Navigate : Settings::MinimapNav::Original;
     if (!opt_.wildlife.empty()) settings_.wildlife = onOff(opt_.wildlife);
@@ -269,7 +284,15 @@ App::App(Options opt) : opt_(std::move(opt)) {
     if (!opt_.ps1Image.empty() && !persist_) settings_.ps1Image = opt_.ps1Image;
     if (!opt_.infantryScale.empty()) settings_.infantryScale = Settings::infantryScaleFrom(opt_.infantryScale);
     else if (!persist_) settings_.infantryScale = 100;
-    if (!opt_.panelTransparency.empty()) settings_.panelTransparency = Settings::panelTransparencyFrom(opt_.panelTransparency);
+    if (!opt_.productionMenu.empty()) settings_.setProductionMenu(opt_.productionMenu);
+    if (!opt_.compactSidebar.empty()) settings_.setSidebarLayout(onOff(opt_.compactSidebar) ? "compact" : "full");
+    if (!opt_.sidebarLayout.empty()) settings_.setSidebarLayout(opt_.sidebarLayout);
+    if (!opt_.producerShortcuts.empty()) settings_.setProducerDock(opt_.producerShortcuts);
+    else if (const char* dock = std::getenv("D2K_PRODUCER_SHORTCUTS"))
+        settings_.previewProducerDock = Settings::parseProducerDock(dock);
+    if (!opt_.minimapLook.empty()) settings_.detailedMinimap = opt_.minimapLook != "original";
+    if (!opt_.panelTransparency.empty())
+        settings_.activePanel() = Settings::panelTransparencyFrom(opt_.panelTransparency);
     else if (!persist_) settings_.panelTransparency = Settings::PanelTransparency::Off;
     if (!opt_.shroud.empty()) settings_.shroud = opt_.shroud == "classic" ? Settings::Shroud::Classic : Settings::Shroud::Soft;
     else if (!persist_) settings_.shroud = settings_.effects == Settings::Effects::Modern ? Settings::Shroud::Soft : Settings::Shroud::Classic;
@@ -277,6 +300,22 @@ App::App(Options opt) : opt_(std::move(opt)) {
     else if (!persist_) settings_.shroudLook = Settings::ShroudLook::Black;  // (one-frame runs: reproducible)
     if (!opt_.stormLightning.empty()) settings_.stormLightning = opt_.stormLightning != "off" && opt_.stormLightning != "0";
     else if (!persist_) settings_.stormLightning = true;
+    {  // 0.0.7 map drawing (docs/enhanced-graphics.md "Map readability"); one-frame runs: the defaults unless given
+        const Settings def;
+        auto flag = [&](const std::string& v, bool& out, bool d) {
+            if (!v.empty()) out = v != "off" && v != "0";
+            else if (!persist_) out = d;
+        };
+        flag(opt_.unitSilhouettes, settings_.unitSilhouettes, def.unitSilhouettes);
+        flag(opt_.decorProps, settings_.decorProps, def.decorProps);
+        flag(opt_.boldSelection, settings_.boldSelection, def.boldSelection);
+        flag(opt_.infantryHalo, settings_.infantryHalo, def.infantryHalo);
+        flag(opt_.wormHealthBar, settings_.wormHealthBar, def.wormHealthBar);
+        flag(opt_.unitNames, settings_.unitNames, def.unitNames);
+        if (!opt_.modelVersion.empty()) settings_.modelVersion = Settings::modelVersionFrom(opt_.modelVersion);
+        else if (!persist_) settings_.modelVersion = def.modelVersion;
+        flag(opt_.softMapEdge, settings_.softMapEdge, def.softMapEdge);
+    }
     if (!persist_) {  // option clips / screenshots only: never in a normal run, so never saved
         if (!opt_.healthBars.empty())
             settings_.healthBars = opt_.healthBars == "hover"         ? Settings::HealthBars::Hover
@@ -642,6 +681,13 @@ bool App::netConnectStart(std::string& error) {
         // The command-line host: a lobby that starts by itself once --players N are here (joiners are ready at once).
         net::LobbySettings set = lobbySettingsFrom(opt_, settings_, dataDir_);
         net::LobbyPlayer me;
+        me.maxMapSide = supportedMapSide(settings_.threeD());
+        if (opt_.mpLoad.empty() && set.mode != net::LobbyMode::CoopCampaign && set.mapSide > me.maxMapSide) {
+            const auto info = formats::inspectMap(formats::findDataMap(dataDir_, set.map), false);
+            const auto limits = mapLimits(settings_.threeD());
+            error = mapRefusalText(game::mapRefusal(info.width, info.height, limits), info.width, info.height, limits);
+            return false;
+        }
         me.name = !opt_.mpName.empty() ? opt_.mpName : settings_.playerName.empty() ? std::string("Host") : settings_.playerName;
         me.house = settings_.skirmishHouse;
         me.color = settings_.skirmishColour & 7;
@@ -665,6 +711,7 @@ bool App::netConnectStart(std::string& error) {
         netConnect_ = joinFromOptions(opt_, settings_, name, rules, SDL_GetTicks(), error);
         if (netConnect_) {
             netConnect_->attachContent(dataDir_);
+            netConnect_->lobbyClient()->mine().maxMapSide = supportedMapSide(settings_.threeD());
             netConnect_->lobbyClient()->autoReady = true;
         }
     }
@@ -692,7 +739,10 @@ void App::netConnectFrame() {
                                       gameStartOf(mp).map.c_str()));
         }
         GameStart gs = gameStartOf(mp);
+        if (netConnect_->isHost() && !netConnect_->lobbyContentOverlay().empty() && !netConnect_->lobby().set.loading())
+            gs.contentOverlay = netConnect_->lobbyContentOverlay();
         gs.mpSavePath = netConnect_->savePath();  // a resumed save: this machine's copy
+        if (menu_) menu_->fillCoopBriefing(gs);  // the mission's briefing + co-op note for the in-game Mission briefing
         if (!startGame(gs)) {
             if (netConnect_) {
                 if (!netConnect_->isHost()) netConnect_->abort("could not start: " + startError_);
@@ -891,8 +941,11 @@ int App::runSimTest() {
     applyLanguage(settings_, dir, opt_.ps1Image, appMoviesDir(opt_.gameDataRoot));
     GameStart start;
     start.map = opt_.map;
+    start.mapFile = opt_.mapFile;
+    if (opt_.readyBases >= 0) start.readyBasesRule = opt_.readyBases;
     start.tileset = opt_.tileset;
     start.movement = opt_.movement;
+    start.factoryQueuesRule = opt_.factoryQueues;
     start.yourHouse = opt_.yourHouse;  // "Your house" (--your-house): the save round trip plays with it
     if (opt_.cdRules >= 0) start.cdRules106Rule = opt_.cdRules == 1 && formats::dataIsCd100(dir) ? 1 : 0;
     if (opt_.mpSelftest) {  // --mp-selftest: a multiplayer map (default 4PLAY1), 2 humans + 1 AI
@@ -1143,12 +1196,12 @@ bool App::initVideo() {
     updateHdrHeadroom(true);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     applyRenderScale();
-    if (settings_.stereo != Settings::Stereo::Off) {  // Stereo: the logical frame from the start (a game started from the
-                                                      // command line lays itself out before the first frame)
+    if (stereoLayoutWanted() != Settings::Stereo::Off) {  // Stereo: the logical frame from the start (a game started from
+                                                          // the command line lays itself out before the first frame)
         int w = 0, h = 0;
         outputDrawingSize(renderer_, w, h);
-        logicalFrameOverride() = StereoOutput::frameSize(static_cast<StereoOutput::Layout>(settings_.stereo), w, h);
-        stereoLayoutOverride() = static_cast<StereoOutput::Layout>(settings_.stereo);
+        logicalFrameOverride() = StereoOutput::frameSize(static_cast<StereoOutput::Layout>(stereoLayoutWanted()), w, h);
+        stereoLayoutOverride() = static_cast<StereoOutput::Layout>(stereoLayoutWanted());
     }
     logRendererInfo(renderer_);
     {
@@ -1160,6 +1213,7 @@ bool App::initVideo() {
     }
     ui_ = std::make_unique<Ui>(renderer_);
     menu_ = std::make_unique<Menu>(window_, renderer_, *ui_, settings_);
+    menu_->userMapsFolder(userMapsDir(opt_.userMapsDir, persist_));
     if (opt_.phoneMenus > 0) Menu::forcePhoneUi(opt_.phoneMenus, opt_.safeInsets.value_or(std::array<float, 4>{}));
     menu_->setPersistent(persist_);
     movies_ = std::make_unique<Movies>(renderer_, settings_);
@@ -1307,11 +1361,46 @@ static_assert(int(StereoOutput::Layout::Off) == int(Settings::Stereo::Off) && in
               int(StereoOutput::Layout::SbsAspect) == int(Settings::Stereo::SbsAspect) &&
               int(StereoOutput::Layout::FullTb) == int(Settings::Stereo::FullTb) && int(StereoOutput::Layout::HalfTb) == int(Settings::Stereo::HalfTb));
 
+// The layout Settings::stereo asks for. Horizon OS (platform/horizon_stereo.hpp): the setting is Off / On there, and
+// the layout follows the composition set - Full SBS once the system composes it on a surface of its size (each eye
+// then W x H), mono otherwise, also while a switch either way is not complete.
+Settings::Stereo App::stereoLayoutWanted() const {
+    if (horizon::available()) return horizon::status().sbs ? Settings::Stereo::FullSbs : Settings::Stereo::Off;
+    return settings_.stereo;
+}
+
+// Horizon OS: the composition for On.
+bool App::horizonWanted() const { return renderer_ && settings_.stereo != Settings::Stereo::Off; }
+
+// Horizon OS: the system's composition follows the setting (no JNI while unchanged). A failed switch leaves the
+// composition it started from: the setting goes back to it and a notice says so (the menu's dialog, or in a game the
+// in-game notice line). Once they match the failure is not acted on again; a changed setting tries again.
+void App::syncHorizonStereo() {
+    if (!horizon::available()) return;
+    const bool want = horizonWanted();
+    horizon::request(want);  // (first: the status read next is then this request's)
+    const horizon::Status st = horizon::status();
+    if (st.state != horizon::State::Failed || want == st.sbs) return;
+    SDL_Log("Stereo: Horizon OS stereo composition failed to switch %s - Stereo %s", want ? "on" : "off",
+            st.sbs ? "On" : "Off");
+    settings_.stereo = st.sbs ? Settings::Stereo::FullSbs : Settings::Stereo::Off;
+    horizon::request(st.sbs);
+    const std::string notice = st.sbs ? render::tr("Stereo could not be switched off in the headset - Stereo is On.")
+                                      : render::tr("Stereo could not be switched on in the headset - Stereo is Off.");
+    if (session_) {
+        gameNotice_ = notice;
+        gameNoticeSince_ = SDL_GetTicks();
+    } else if (menu_) {
+        menu_->showNotice(notice);
+    }
+}
+
 // Stereo (Settings::stereo): the frame's screen target becomes the flat layer at the logical frame's size (what
 // every screen lays itself out in: pointer.hpp logicalFrameOverride); off = nothing changes (mono).
 void App::beginStereo() {
     stereoFrame_ = stereoComposed_ = false;
-    const Settings::Stereo want = renderer_ ? settings_.stereo : Settings::Stereo::Off;
+    syncHorizonStereo();
+    const Settings::Stereo want = renderer_ ? stereoLayoutWanted() : Settings::Stereo::Off;
     if (want == Settings::Stereo::Off) {
         if (stereo_) {
             stereo_->release();
@@ -1328,7 +1417,8 @@ void App::beginStereo() {
     outputDrawingSize(renderer_, w, h);
     const StereoOutput::Layout layout = static_cast<StereoOutput::Layout>(want);
     if (!stereo_->begin(layout, w, h, canvasFrame_, float(settings_.stereoSeparation) / 100.0f,
-                        float(settings_.stereoConvergence) / 100.0f, settings_.stereoSwap)) {
+                        float(settings_.stereoConvergence) / 100.0f,
+                        settings_.stereoSwap && !horizon::status().sbs)) {  // (the system knows the eyes)
         setStereoFrame(nullptr);
         logicalFrameOverride() = SDL_Point{0, 0};
         stereoLayoutOverride() = StereoLayout::Off;
@@ -1544,7 +1634,7 @@ bool App::loadData(const std::string& dir) {
     {
         const char* env = std::getenv("D2K_PREVIEWS_DIR");
         previews_->setData(dir, languageKey_, env && *env ? std::string(env) : persist_ ? Settings::previewCacheDir() : std::string(),
-                           settings_.languageText.empty() ? settings_.language : settings_.languageText);
+                           settings_.languageText.empty() ? languageCode(settings_) : settings_.languageText);
     }
     previews_->setSynchronous(!persist_ && !std::getenv("D2K_PREVIEWS_ASYNC"));  // (async in one-frame runs: a check)
     menu_->setPreviews(previews_.get());
@@ -1588,17 +1678,29 @@ void App::drawLoading(const std::string& what) {
 
 bool App::startGame(const GameStart& startIn) {
     GameStart start = startIn;
+    if (menu_) menu_->resolveUserMap(start);
     // "Unit movement" (not original): fixed for the whole game from here on (restart keeps it).
     if (start.infantryTurnsRule < 0) start.infantryTurnsRule = settings_.newGameInfantryTurns() ? 1 : 0;
+    if (start.factoryQueuesRule < 0) start.factoryQueuesRule = settings_.factoryQueues ? 1 : 0;
+    if (start.veterancyRule < 0) start.veterancyRule = settings_.newGameVeterancy() ? 1 : 0;
     if (start.movement < 0) start.movement = opt_.movement >= 0 ? opt_.movement : settings_.modernMovement ? 1 : 0;
     if (start.starportRetryRule < 0) start.starportRetryRule = settings_.starportRetry ? 1 : 0;
     if (start.buildTopRowRule < 0) start.buildTopRowRule = settings_.buildTopRow ? 1 : 0;
     if (start.modernAiRule < 0) start.modernAiRule = settings_.modernAi ? 1 : 0;
+    start.limits.preset3d = settings_.threeD();  // large maps: what this machine plays (game/map_policy.hpp)
     if (start.wallRepairRule < 0) start.wallRepairRule = settings_.wallRepair ? 1 : 0;
     if (start.starportLimitRule < 0) start.starportLimitRule = settings_.starportOrderLimit;
     if (start.lastEnemiesRule < 0) start.lastEnemiesRule = settings_.ignoreLastHarvesters ? 1 : 0;
     if (start.thumperRule < 0) start.thumperRule = settings_.wormsEatThumpers ? 1 : 0;
     if (start.freeHarvesterRule < 0) start.freeHarvesterRule = settings_.freeHarvester ? 1 : 0;
+    if (start.decayRule < 0) start.decayRule = settings_.noBuildingDecay ? 1 : 0;
+    if (start.fireMoveRule < 0) start.fireMoveRule = settings_.fireOnTheMove ? 1 : 0;
+    // 0.0.7 rules (not original): Build speed, Multiplayer-only units, Idle harvesters, Start positions.
+    if (start.buildSpeedRule < 0) start.buildSpeedRule = settings_.buildSpeed;
+    if (start.mpUnitsRule < 0) start.mpUnitsRule = settings_.noMpOnlyUnits ? 1 : 0;
+    if (start.idleHarvestersRule < 0) start.idleHarvestersRule = settings_.idleHarvesters ? 1 : 0;
+    if (start.sharedStartsRule < 0) start.sharedStartsRule = start.skirmish && settings_.sharedStarts ? 1 : 0;
+    if (start.pushInfantryRule < 0) start.pushInfantryRule = settings_.pushInfantry ? 1 : 0;  // (GitHub #90)
     // The 1998 CD's data: its own rules or 1.06's (Options -> Game rules; multiplayer sets it from the fingerprint's flag).
     if (start.cdRules106Rule < 0 && opt_.cdRules >= 0) start.cdRules106Rule = opt_.cdRules == 1 && formats::installedDataIsCd() ? 1 : 0;
     if (start.cdRules106Rule < 0) start.cdRules106Rule = formats::installedDataIsCd() && settings_.cdRules106For(start.skirmish) ? 1 : 0;
@@ -1637,7 +1739,7 @@ bool App::startGame(const GameStart& startIn) {
     if (opt_.killBuilding) { cfg.killX = opt_.killBuilding->first; cfg.killY = opt_.killBuilding->second; }
     cfg.battle = opt_.battle;
     cfg.vfxDemo = opt_.vfxDemo;
-    cfg.autoSaves = persist_;  // (one-frame runs, screenshots, recordings: no autosaves)
+    cfg.autoSaves = persist_ && !start.editorTest;  // (one-frame runs, screenshots, recordings, editor Tests: no autosaves)
     cfg.selectAll = opt_.selectAll;
     cfg.liveTiming = persist_;
     cfg.cursorMode = opt_.cursorMode;
@@ -1832,9 +1934,8 @@ void App::updateSound() {
     if (!session_) {
         // A new page (or a new track on the campaign pages, e.g. the score page's score.aud).
         const std::string track = menu_->musicTrack();
-        // (any track name: the original sound page plays any of them)
-        // (the Enhanced front end keeps the menu theme running across pages: one key, no restart)
-        const int key = (settings_.enhanced() && track == "options") ? -2
+        // Keep the theme playing as the player opens Options in either front end.
+        const int key = track == "options" ? -2
                         : int(menu_->page()) * 65536 + int(std::hash<std::string>{}(track) & 0xffff);
         if (key != musicMenuPage_) {
             musicMenuPage_ = key;
@@ -1960,8 +2061,12 @@ void App::drawPerfOverlay() {
 }
 
 void App::updateMouseConfine() {
-    bool want = settings_.mouseConfine && persist_ && !kDevicePlatform && window_ && SDL_GetKeyboardFocus() == window_ &&
-                SDL_GetMouseFocus() == window_;
+    // Fullscreen keeps the pointer in the game while it has the keyboard focus, without the option (sankasan, GitHub
+    // #91: on Linux with two monitors the pointer left a fullscreen game for the other screen; the mouse focus left with
+    // it, so the rect was never set). Alt+Tab (focus lost) releases it. Windowed: only with "Confine mouse", as before.
+    const bool fullscreen = window_ && window_mode::isFullscreen(window_);
+    bool want = (settings_.mouseConfine || fullscreen) && persist_ && !kDevicePlatform && window_ &&
+                SDL_GetKeyboardFocus() == window_ && (fullscreen || SDL_GetMouseFocus() == window_);
     SDL_Rect r{0, 0, 0, 0};
     if (want) {
         int ww = 0, wh = 0;
@@ -2009,9 +2114,9 @@ void App::drawCursor() {
         } else {
             scale = float(std::max(1, std::min(ow / 640, oh / 400)));
             id = static_cast<render::Cursor>(menu_->cursorId());
-            hq = settings_.enhanced();
+            hq = settings_.enhancedMenus();
         }
-        if (settings_.enhanced()) scale = cursorSized(scale, oh);
+        if (session_ ? settings_.enhanced() : settings_.enhancedMenus()) scale = cursorSized(scale, oh);
         // A larger cursor on a TV (TV mode) and on the Steam Deck's small screen.
         if (gamepad_->tvMode(window_) || std::getenv("SteamDeck")) scale *= 1.5f;
         cursor_->draw(id, padX, padY, scale, hq);
@@ -2072,9 +2177,9 @@ void App::drawCursor() {
     } else {
         scale = float(std::max(1, std::min(ow / 640, oh / 400)));
         id = static_cast<render::Cursor>(menu_->cursorId());
-        hq = settings_.enhanced();
+        hq = settings_.enhancedMenus();
     }
-    if (settings_.enhanced()) scale = cursorSized(scale, oh);  // Cursor size (not original; Original keeps game pixels)
+    if (session_ ? settings_.enhanced() : settings_.enhancedMenus()) scale = cursorSized(scale, oh);  // Cursor size (not original; Original keeps game pixels)
     if (system) {
         // scale is in output pixels per cursor pixel: in points for the system cursor.
         const float outPerPt = ww > 0 ? float(ow) / float(ww) : 1.0f;
@@ -2158,6 +2263,7 @@ void App::startupMovie() {
 }
 
 int App::run() {
+    if (opt_.mcp) return runMcp(opt_, settings_);  // the editor's MCP server on stdin / stdout (docs/editor-mcp.md)
     // "Game rules (1998 CD data)" for multiplayer fingerprints (also the headless modes, which never reach loadData).
     formats::setCdRules106(opt_.cdRules >= 0 ? opt_.cdRules == 1 : settings_.cdRules != Settings::CdRules::Installed);
     if (!opt_.installFrom.empty()) {
@@ -2183,6 +2289,27 @@ int App::run() {
         SDL_Log("Co-op table: %s", opt_.coopTable.c_str());
         return 0;
     }
+    if (!opt_.tileMapSrc.empty()) {  // --tile-map SRC.MAP --size WxH --out FILE (docs/large-maps.md; a development tool)
+        const std::string dir = discoverDataDir(opt_.dataDir, settings_.dataDir);
+        std::string src = opt_.tileMapSrc;
+        if (!std::filesystem::exists(src) && !dir.empty()) src = formats::findFileNoCase(formats::dataSubdir(dir, "maps"), opt_.tileMapSrc);
+        if (src.empty() || opt_.tileMapW <= 0 || opt_.tileMapH <= 0 || opt_.tileMapOut.empty()) {
+            SDL_Log("--tile-map SRC.MAP --size WxH --out FILE: missing or unknown argument");
+            return 1;
+        }
+        const formats::MapFile big = game::tileMap(formats::loadMap(src), opt_.tileMapW, opt_.tileMapH);
+        const std::vector<std::uint8_t> bytes = formats::writeMap(big);
+        std::FILE* f = std::fopen(opt_.tileMapOut.c_str(), "wb");
+        if (!f || std::fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+            if (f) std::fclose(f);
+            SDL_Log("--tile-map: cannot write %s", opt_.tileMapOut.c_str());
+            return 1;
+        }
+        std::fclose(f);
+        SDL_Log("--tile-map: %s %dx%d -> %s", src.c_str(), big.width, big.height, opt_.tileMapOut.c_str());
+        return 0;
+    }
+    if (!opt_.generateMap.empty() || !opt_.mapgenCheck.empty() || opt_.mapgenBench) return runMapgenTool(opt_, discoverDataDir(opt_.dataDir, settings_.dataDir));
     if (opt_.wifiSelftest) return wifi::runSelfTest();  // headless: the Wi-Fi receiver over 127.0.0.1
     if (opt_.simtest) return runSimTest();
     if (opt_.mpHeadless && (opt_.mpHost || !opt_.mpJoin.empty())) return runMpHeadlessMode();
@@ -2252,8 +2379,10 @@ int App::run() {
     if (!opt_.map.empty() && !dataDir_.empty()) {
         GameStart start;
         start.map = opt_.map;
+        start.mapFile = opt_.mapFile;
+        if (opt_.readyBases >= 0) start.readyBasesRule = opt_.readyBases;
         start.tileset = opt_.tileset;
-        start.title = opt_.map;
+        start.title = opt_.mapFile.empty() ? opt_.map : opt_.mapFile;
         start.playAsSide = opt_.playAs;
         start.yourHouse = opt_.yourHouse;
         if (opt_.skirmish) {
@@ -2306,7 +2435,9 @@ int App::run() {
             // --load N of a campaign-map save: its territory map as loaded.
         } else {
             session_.reset();
-            if (!menu_->openByName(opt_.menuPage)) {
+            if (opt_.menuPage.rfind("editor", 0) == 0) {
+                // (the editor is opened below)
+            } else if (!menu_->openByName(opt_.menuPage)) {
                 SDL_Log("Unknown menu page '%s'", opt_.menuPage.c_str());
                 return 1;
             }
@@ -2320,6 +2451,38 @@ int App::run() {
             }
         }
     }
+
+    // The map editor: --editor [MAP], --editor-selftest, --menu-page editor[-<fake model>] (docs/map-editor.md).
+    if (!dataDir_.empty() && !session_ && (opt_.editor || opt_.menuPage.rfind("editor", 0) == 0)) {
+        // The self-test never touches the player's folders: a temporary user maps folder unless one is given.
+        if (opt_.editorSelftest && opt_.userMapsDir.empty())
+            opt_.userMapsDir = (std::filesystem::temp_directory_path() / "d2k-editor-selftest").string();
+        if (!openEditor(opt_.editorMap) && (opt_.smoke || !opt_.menuScreenshot.empty() || opt_.editorSelftest)) return 1;
+        // A painted demo map (the self-test; D2K_EDITOR_DEMO=1 for screenshots).
+        if (opt_.editorSelftest) {
+            // D2K_EDITOR_SELFTEST_MAP=large|generated: the Test game on a 512 map / a generated map (docs/map-editor.md).
+            const char* which = std::getenv("D2K_EDITOR_SELFTEST_MAP");
+            if (!editor_->selftestExtras(which ? which : "")) return 1;
+        } else if (std::getenv("D2K_EDITOR_DEMO") && opt_.editorMap.empty()) {
+            editor_->buildDemo();
+        }
+        if (opt_.menuPage.rfind("editor-", 0) == 0) editor_->showFake(opt_.menuPage.substr(7));
+        // Screenshots of an opened map: D2K_EDITOR_TAB=0..3 (3 = Mission), D2K_EDITOR_ROW=E<n> / C<n> (a Mission row).
+        if (const char* t = std::getenv("D2K_EDITOR_TAB")) editor_->core().apply({editor::EditorAction::PaletteTab, 0, std::atoi(t)});
+        if (const char* r = std::getenv("D2K_EDITOR_ROW"); r && (r[0] == 'E' || r[0] == 'C'))
+            editor_->core().apply({editor::EditorAction::ScriptRow,
+                                   (r[0] == 'E' ? editor::kScriptEventRow | editor::ItemId(std::atoi(r + 1) - 1) : editor::kScriptConditionRow | editor::ItemId(std::atoi(r + 1)))});
+        // D2K_EDITOR_STAGE=<name> (screenshots of the plain panels): a dialog or panel opened on the real core.
+        if (const char* stage = std::getenv("D2K_EDITOR_STAGE"); stage && *stage) editor_->stage(stage);
+        if (opt_.editorSelftest && !editor_->requestTest()) {
+            for (const editor::Issue& i : editor_->core().validation().issues)
+                if (i.severity == editor::Issue::Error) SDL_Log("--editor-selftest: error: %s %s", i.text, i.args.empty() ? "" : i.args[0].c_str());
+            SDL_Log("--editor-selftest: the map cannot be tested");
+            return 1;
+        }
+    }
+    const std::uint64_t selftestHash = editor_ ? editor_->document().contentHash() : 0;
+    int selftestExit = 0;  // --editor-selftest: frames left before exiting
 
     startupMovie();
 
@@ -2367,6 +2530,14 @@ int App::run() {
                         window_mode::isFullscreen(window_) ? 1 : 0);
                 if (e.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) window_mode::logWindowState(window_, "fullscreen event");
             }
+            // VSync and the frame limit again after the swapchain may have been rebuilt or the display mode changed
+            // (PKgamer425, GitHub #89: after Alt+Tab or a Windows resolution change VSync / the FPS limit were gone
+            // until a restart). applySync() runs on the next frame; it only sets what the settings already say.
+            if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
+                e.type == SDL_EVENT_RENDER_DEVICE_RESET || e.type == SDL_EVENT_RENDER_TARGETS_RESET ||
+                e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_RESTORED ||
+                e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)
+                syncApplied_ = false;
             if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) retargetHdr();
             if (e.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) updateHdrHeadroom(false);
             if constexpr (kAndroid) {
@@ -2408,6 +2579,11 @@ int App::run() {
                     netConnect_.reset();
                     menu_->open(MenuPage::Main);
                 }
+                continue;
+            }
+            if (editor_ && !session_) {  // the map editor: the Ui (its panels) and the editor screen
+                ui_->handleEvent(e);
+                editor_->handleEvent(e);
                 continue;
             }
             const bool sessionInput = session_ && !session_->paused() && session_->endState() == game::GameEnd::None;
@@ -2453,7 +2629,7 @@ int App::run() {
             padLastNs_ = nowNs;
             if (gamepad_->scripted()) dt = 1.0 / 60.0;
             dt = std::clamp(dt, 0.0, 0.1);
-            if (session_) session_->setTvMode(gamepad_->tvMode(window_));
+            settings_.autoTvActive = settings_.tvMode == Settings::TvMode::Auto && gamepad_->tvMode(window_);
             if (session_ && !session_->paused() && session_->endState() == game::GameEnd::None) gamepad_->updateGame(*session_, *ui_, dt);
             else if (session_ || !netConnect_) gamepad_->updateMenu(*ui_, session_.get(), dt);
             if (gamepad_->active() != padWasActive_) {
@@ -2573,6 +2749,8 @@ int App::run() {
                 menu_->open(MenuPage::Main);
                 menu_->showNotice(render::trf("%s stopped: %s", uiUtf8(title).c_str(), uiUtf8(gameError).c_str()));
             }
+        } else if (editor_) {
+            editorFrame();
         } else if (netConnect_) {
             netConnectFrame();
         } else {
@@ -2587,7 +2765,7 @@ int App::run() {
                 menu_->wantSave = false;
                 persistSettings();
             }
-            // A new language (Options, the original SETTINGS page, the data-folder page): reload
+            // A new language (Options or the data-folder page): reload
             // the front end's font, texts, sounds and movie names, back on the options page.
             if (languageKey(settings_) != languageKey_ && res.kind == MenuResult::None) {
                 const bool fromDataPage = menu_->page() == MenuPage::DataDir;
@@ -2621,6 +2799,9 @@ int App::run() {
             if (res.kind == MenuResult::WatchReplay) {
                 std::string err;
                 if (!startReplay(res.path, err)) menu_->showNotice(render::trf("Could not play the replay: %s", uiUtf8(err).c_str()));
+            }
+            if (res.kind == MenuResult::Editor) {
+                if (!openEditor({})) menu_->showNotice(render::trf("Could not open the map editor: %s", uiUtf8(startError_).c_str()));
             }
             if (res.kind == MenuResult::Start) {
                 persistSettings();
@@ -2671,6 +2852,25 @@ int App::run() {
             if (recordFrame_ >= from && (recordFrame_ - from) % every == 0) shot = opt_.recordDir + name;
             ++recordFrame_;
         }
+        // D2K_ASSISTANT_SHOTS=DIR: the editor after every step an AI assistant applied over the live link (docs/editor-mcp.md).
+        if (static const char* aiShots = std::getenv("D2K_ASSISTANT_SHOTS"); aiShots && *aiShots && editor_ && !session_) {
+            static int seen = 0;
+            if (const int n = editor_->link().requests(); n != seen) {
+                seen = n;
+                char name[48];
+                SDL_snprintf(name, sizeof name, "/assistant-%03d.bmp", n);
+                shot = std::string(aiShots) + name;
+            }
+        }
+        // D2K_EDITOR_SHOTS=DIR (--editor-selftest): the Test game at tick 150 and the editor right after the return.
+        if (static const char* edShots = std::getenv("D2K_EDITOR_SHOTS"); edShots && *edShots && opt_.editorSelftest) {
+            static bool gameShot = false;
+            if (session_ && !gameShot && session_->gameTicks() >= 150) {
+                gameShot = true;
+                shot = std::string(edShots) + "/test-game.bmp";
+            }
+            if (!session_ && editor_ && selftestExit == 1) shot = std::string(edShots) + "/after-test.bmp";
+        }
         perfCpuEnd_ = SDL_GetTicksNS();
         if (opt_.frames > 1) cpuMs.push_back(double(perfCpuEnd_ - cpuStart) / 1e6);
         if (!shot.empty() && !hdrExtended_) resolveFrame();  // SDR: the shot shows the display adjustments
@@ -2685,6 +2885,7 @@ int App::run() {
             presentFrame();
             watchdog::phase("frame pacing / sound");
         }
+        if (selftestExit > 0 && --selftestExit == 0) running = false;
         if (!syncApplied_ || appliedVsync_ != settings_.vsync) applySync();
         {
             // Frame pacing (platform/frame_pacing.hpp): the frame limit (Settings::fpsLimit; also under vsync when it is
@@ -2710,15 +2911,10 @@ int App::run() {
                     precise = false;
                 }
             }
-            if (paceHz > 0) {
-                const Uint64 frame = Uint64(1e9 / paceHz), now = SDL_GetTicksNS();
-                if (nextFrameNs_ > now && nextFrameNs_ - now <= frame) {
-                    if (precise) SDL_DelayPrecise(nextFrameNs_ - now);
-                    else SDL_DelayNS(nextFrameNs_ - now);  // (a safety cap or a throttle: no spinning)
-                }
-                nextFrameNs_ = std::max(nextFrameNs_ + frame, SDL_GetTicksNS());
-            } else {
-                nextFrameNs_ = SDL_GetTicksNS();
+            // (frame_pacing.hpp paceStep: never more than a frame ahead, restarted when the cap changes - GitHub #89)
+            if (const Uint64 wait = paceStep(frameClock_, paceHz, SDL_GetTicksNS()); wait > 0) {
+                if (precise) SDL_DelayPrecise(wait);
+                else SDL_DelayNS(wait);  // (a safety cap or a throttle: no spinning)
             }
         }
         {
@@ -2808,6 +3004,27 @@ int App::run() {
                     menu_->loadError = err;
                 }
             }
+            // --editor-selftest: 200 ticks of the Test game, then back to the editor.
+            const bool selftestDone = opt_.editorSelftest && session_->start().editorTest && session_->gameTicks() >= 200;
+            if ((r == SessionResult::QuitToMenu || selftestDone) && session_->start().editorTest && editor_) {
+                const game::GameEnd end = session_->endState();
+                session_.reset();
+                SDL_FlushRenderer(renderer_);
+                if (SDL_GPUDevice* dev = render3d::gpuDeviceOf(renderer_)) SDL_WaitForGPUIdle(dev);
+                touch_->reset();
+                if (gamepad_) gamepad_->reset();
+                editor_->resumeAfterTest(end == game::GameEnd::Won    ? render::tr("The test game ended: won")
+                                         : end == game::GameEnd::Lost ? render::tr("The test game ended: lost")
+                                                                      : render::tr("The test game ended: left"));
+                if (opt_.editorSelftest) {
+                    const bool same = editor_->document().contentHash() == selftestHash;
+                    SDL_Log("--editor-selftest: back in the editor after %s, document %s", selftestDone ? "200 ticks" : "the game ended",
+                            same ? "unchanged" : "CHANGED");
+                    rc = same ? 0 : 1;
+                    selftestExit = 3;  // a few editor frames (the screenshot after the return), then exit
+                }
+                continue;
+            }
             if (r == SessionResult::QuitToMenu) {
                 const GameStart start = session_->start();
                 const bool won = session_->endState() == game::GameEnd::Won;
@@ -2830,6 +3047,58 @@ int App::run() {
     if (frameLog) std::fclose(frameLog);
     persistSettings();
     return rc;
+}
+
+bool App::openEditor(const std::string& map) {
+    startError_.clear();
+    session_.reset();
+    editor_ = std::make_unique<EditorScreen>(renderer_, *ui_, settings_, dataDir_, userMapsDir(opt_.userMapsDir, persist_));
+    std::string err;
+    if (!editor_->open(map, err)) {
+        SDL_Log("Map editor: %s", err.c_str());
+        startError_ = err;
+        if (!map.empty() && editor_->open({}, err)) {
+            editor_->core().showError(render::trf("Could not open the map: %s", startError_.c_str()));
+            return true;
+        }
+        editor_.reset();
+        return false;
+    }
+    return true;
+}
+
+void App::editorFrame() {
+    int w = 0, h = 0;
+    SDL_GetCurrentRenderOutputSize(renderer_, &w, &h);
+    ui_->beginFrame();
+    EditorScreen::Result res = EditorScreen::Result::None;
+    try {
+        res = editor_->frame(w, h);
+    } catch (const std::exception& e) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Map editor: %s", e.what());
+        editor_->core().showError(e.what());
+    }
+    ui_->endFrame();
+    if (res == EditorScreen::Result::Close) {
+        editor_.reset();
+        if (menu_) {
+            menu_->refreshUserMaps();
+            menu_->open(MenuPage::Main);
+        }
+        return;
+    }
+    if (res == EditorScreen::Result::StartTest) {
+        // Two sets of game art are never alive together (docs/memory.md): the editor's view goes first.
+        editor_->release();
+        SDL_FlushRenderer(renderer_);
+        if (SDL_GPUDevice* dev = render3d::gpuDeviceOf(renderer_)) SDL_WaitForGPUIdle(dev);
+        const bool reveal = opt_.reveal;
+        opt_.reveal = reveal || editor_->core().testOptions.reveal;
+        const GameStart start = editor_->testStart();
+        const bool ok = startGame(start);
+        opt_.reveal = reveal;
+        if (!ok) editor_->resumeAfterTest(render::trf("Could not start the test game: %s", startError_.c_str()));
+    }
 }
 
 }  // namespace d2k::platform

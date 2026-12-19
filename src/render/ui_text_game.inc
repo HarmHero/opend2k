@@ -134,3 +134,13 @@
 {"Rally point cleared", "Point de ralliement effacé", "Sammelpunkt entfernt", "Punto de reunión quitado", "Точка сбора убрана"},
 {"Rally point: press A on the ground", "Point de ralliement : A sur le sol", "Sammelpunkt: A auf dem Boden",
  "Punto de reunión: A sobre el suelo", "Точка сбора: A на земле"},
+// The one-time Field orders hint (platform/session.cpp drawFieldOrdersHint).
+{"Select a building to build with it: click your Construction Yard, Barracks or Factory.",
+ "Sélectionnez un bâtiment pour produire avec : cliquez sur votre chantier de construction, votre caserne ou votre usine.",
+ "Wähle ein Gebäude, um damit zu bauen: Klicke auf deinen Bauhof, deine Kaserne oder deine Fabrik.",
+ "Selecciona un edificio para construir con él: haz clic en tu patio de construcción, tu cuartel o tu fábrica.",
+ "Выберите здание, чтобы строить им: щёлкните по строительному двору, казарме или заводу."},
+{"Or use Quick orders below the radar.", "Ou utilisez les ordres rapides sous le radar.", "Oder nutze die Schnellaufträge unter dem Radar.",
+ "O usa los pedidos rápidos bajo el radar.", "Или используйте быстрые заказы под радаром."},
+{"Or use Quick orders below your credits.", "Ou utilisez les ordres rapides sous vos crédits.", "Oder nutze die Schnellaufträge unter deinen Credits.",
+ "O usa los pedidos rápidos bajo tus créditos.", "Или используйте быстрые заказы под кредитами."},

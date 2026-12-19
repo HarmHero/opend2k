@@ -2,8 +2,10 @@
 
 #include "formats/io.hpp"
 #include "formats/language.hpp"
+#include "game/start_kit.hpp"
 #include "platform/app_update.hpp"
 #include "platform/community_menu.hpp"
+#include "platform/map_labels.hpp"
 #include "platform/window_mode.hpp"
 #include "platform/language.hpp"
 #include "platform/settings.hpp"
@@ -57,15 +59,15 @@ void OriginalMenus::setData(const std::string& dataDir, const Catalog* catalog) 
     dataDir_ = dataDir;
     catalog_ = catalog;
     res_.setData(dataDir, catalog ? &catalog->text : nullptr);
-    settingsBuilt_ = false;
-    loadMisBuilt_ = customBuilt_ = languageBuilt_ = false;
+    skirmishBuilt_ = false;
+    loadMisBuilt_ = customBuilt_ = false;
     communityBuilt_ = communityCampaignBuilt_ = false;
     customSel_ = 0;
     briefFor_ = -1;
     tracks_.clear();
     credits_.clear();
     if (dataDir.empty()) return;
-    // Sound page: the music files (the original lists its CD tracks, GetCDTracks).
+    // The shared Options screen can preview the locally installed tracks.
     if (const std::string dir = formats::findFileNoCase(dataDir, "MUSIC"); !dir.empty()) {
         std::error_code ec;
         formats::forEachDirEntry(dir, [&](const std::filesystem::directory_entry& e) {
@@ -91,9 +93,38 @@ void OriginalMenus::setData(const std::string& dataDir, const Catalog* catalog) 
 
 std::string OriginalMenus::pageFile(const std::string& menu) const { return UilPageStack::pageFile(menu); }
 
-// setting.uil with our rows added (see re/notes/campaign-flow.md §6.4).
+// Community, skirmish and mission pages keep the game's controls.
 const formats::UilPage* OriginalMenus::page(const std::string& menu) const {
     if (const formats::UilPage* p = communityPage(menu)) return p;  // D2K_COMMUNITY*
+    if (menu == "SKIRMISH") {
+        if (skirmishBuilt_) return &skirmishPage_;
+        const auto* base = UilPageStack::page(menu);
+        if (!base) return nullptr;
+        skirmishPage_ = *base;
+        skirmishBuilt_ = true;
+        const auto* label = base->find("aiPlayers");
+        const auto* slider = base->find("aiBar");
+        const auto* start = base->find("start");
+        const auto count = formats::UilWidget::fixedFields("BUTTON");
+        if (label && slider && start && start->fields.size() >= count && count > 0 && !base->find("startKit") && !base->find("startKitLabel")) {
+            const int y = std::max(label->y + label->h, slider->y + slider->h) + 4;
+            const int right = slider->x + start->w, bottom = y + std::max(label->h, start->h);
+            // Custom data may have used this gap for another control.
+            bool fits = label->x >= 0 && right <= 640 && bottom <= 480 && label->x + label->w <= slider->x;
+            for (const auto& w : base->widgets)
+                if (w.kind != "BACKGROUND" && w.x < right && w.x + w.w > label->x && w.y < bottom && w.y + w.h > y)
+                    fits = false;
+            if (fits) {
+                auto kit = clone(*start, "startKit", slider->x, y);
+                kit.fields.resize(count);
+                kit.fields[0] = "NoText";
+                kit.fields.push_back("D2kCycleStartKit");
+                skirmishPage_.widgets.push_back(clone(*label, "startKitLabel", label->x, y));
+                skirmishPage_.widgets.push_back(std::move(kit));
+            }
+        }
+        return &skirmishPage_;
+    }
     if (menu == "LOADMISSION") {
         // loadmis.uil; Gruntmods' Survival button slot (top left, hidden here) becomes our
         // "Custom Missions" button with the same art.
@@ -110,58 +141,6 @@ const formats::UilPage* OriginalMenus::page(const std::string& menu) const {
             loadMisPage_.widgets.push_back(b);
         }
         return &loadMisPage_;
-    }
-    if (menu == "D2K_LANGUAGE") {
-        // Our language page (not original): loadmis.uil's background, title and Cancel, Load.uil's
-        // list box for the languages | what the selected one gives, and a Select button.
-        if (languageBuilt_) return &languagePage_;
-        const formats::UilPage* mis = UilPageStack::page("LOADMISSION");
-        const formats::UilPage* load = UilPageStack::page("LOAD");
-        const formats::UilWidget* title = mis ? mis->find("msg") : nullptr;
-        const formats::UilWidget* cancel = mis ? mis->find("cancel") : nullptr;
-        const formats::UilWidget* list = load ? load->find("loadListBox") : nullptr;
-        if (!title || !cancel || !list) return nullptr;
-        languageBuilt_ = true;
-        languagePage_ = {};
-        auto& ws = languagePage_.widgets;
-        for (const auto& w : mis->widgets)
-            if (w.kind == "BACKGROUND") ws.push_back(w);
-        ws.push_back(clone(*title, "title", title->x, title->y));
-        auto box = [&](const char* name, int x, int y, int w, int h) {
-            formats::UilWidget g;
-            g.kind = "GROUPBOX";
-            g.name = name;
-            g.x = x;
-            g.y = y;
-            g.w = w;
-            g.h = h;
-            g.fields = {"Black", "DarkRed", "NONE"};
-            ws.push_back(g);
-        };
-        box("listFrame", 18, 50, 232, 304);
-        box("infoFrame", 262, 50, 360, 304);
-        auto listBox = [&](const char* name, int x, int y, int w, int h) {
-            formats::UilWidget l = clone(*list, name, x, y);
-            l.w = w;
-            l.h = h;
-            l.fields.resize(formats::UilWidget::fixedFields("LISTBOX"));
-            ws.push_back(l);
-        };
-        listBox("langList", 22, 54, 224, 296);
-        listBox("langInfo", 266, 54, 352, 296);
-        ws.push_back(clone(*cancel, "cancel", cancel->x, cancel->y));
-        formats::UilWidget st = clone(*cancel, "select", 640 - cancel->x - 70, cancel->y);
-        st.fields[0] = "NoText";
-        st.fields.resize(formats::UilWidget::fixedFields("BUTTON"));
-        st.fields.push_back("D2kApplyLanguage");
-        ws.push_back(st);
-        // Russian text: Fargus / Fargus + our fixes / OpenD2K's own (Settings::russianText), cycled.
-        formats::UilWidget fx = clone(*cancel, "ruText", 320 - 35, cancel->y);  // between Cancel and Select (70 wide)
-        fx.fields[0] = "NoText";
-        fx.fields.resize(formats::UilWidget::fixedFields("BUTTON"));
-        fx.fields.push_back("D2kToggleRuText");
-        ws.push_back(fx);
-        return &languagePage_;
     }
     if (menu == "D2K_CUSTOMMISSIONS") {
         // Built from loadmis.uil (background, title text, Cancel) and Load.uil (the list box).
@@ -222,79 +201,15 @@ const formats::UilPage* OriginalMenus::page(const std::string& menu) const {
         ws.push_back(yh);
         return &customPage_;
     }
-    if (menu != "SETTINGS") return UilPageStack::page(menu);
-    if (settingsBuilt_) return &settingsPage_;
-    const formats::UilPage* base = UilPageStack::page(menu);
-    if (!base) return nullptr;
-    settingsBuilt_ = true;
-    settingsPage_ = *base;
-    auto& ws = settingsPage_.widgets;
-    const formats::UilWidget* box = settingsPage_.find("8bit");
-    const formats::UilWidget* label = settingsPage_.find("8bitText");
-    const formats::UilWidget* done = settingsPage_.find("done");
-    if (!box || !label || !done) return &settingsPage_;
-    const formats::UilWidget boxW = *box, labelW = *label, doneW = *done;
-    // The two colour-depth rows (hidden, see overrides) give way to our rows with the same tick /
-    // cross boxes (16 px apart instead of 20 to fit the box), then the Graphics preset button
-    // (Original / Enhanced / 3D, Custom when mixed), Resolution and the other buttons.
-    int row = 0;
-    auto place = [&](formats::UilWidget& w, bool isLabel) {
-        w.y = 194 + row * 16 + (isLabel ? 1 : 0);
-        if (isLabel) {
-            w.suffix = "_L";
-            w.x = 280;
-            w.w = 130;
-        }
-    };
-    const char* extra[] = {"fullscreen", "smoothMotion", "modernMouse", "cutscenes"};
-    row = 0;
-    for (const char* name : extra) {
-        formats::UilWidget c = clone(boxW, name, boxW.x, 0);
-        place(c, false);
-        c.fields.resize(formats::UilWidget::fixedFields("CHECKBOX"));
-        c.fields.push_back("SetValueBFTo gD2k TOGGLE");
-        ws.push_back(c);
-        formats::UilWidget t = clone(labelW, std::string(name) + "Text", 280, 0);
-        place(t, true);
-        ws.push_back(t);
-        ++row;
-    }
-    auto button = [&](const char* name, int y, const char* gfx, const char* cmd) {
-        formats::UilWidget b = clone(doneW, name, doneW.x, y);
-        b.fields[0] = "NoText";
-        b.fields[7] = std::string(gfx) + "_up";
-        b.fields[8] = std::string(gfx) + "_dn";
-        b.fields.resize(formats::UilWidget::fixedFields("BUTTON"));
-        b.fields.push_back(cmd);
-        ws.push_back(b);
-    };
-    button("graphics", 260, "but3", "D2kCycleGraphics");
-    // Resolution and our Art Pack button (the downloadable OpenD2K art pack) share a row.
-    button("resolution", 282, "But8", "D2kCycleResolution");
-    button("artPack", 282, "But8", "JumpToMenu D2K_ARTPACK");
-    // Game Settings and our Language page (D2K_LANGUAGE) as half-width But8 buttons.
-    button("gameSettings", 304, "But8", "JumpToMenu OPTIONS");
-    button("language", 304, "But8", "JumpToMenu D2K_LANGUAGE");
-    // Last row: our data-folder button and Done, both as half-width But8 buttons.
-    button("dataFolder", 326, "But8", "JumpToMenu D2K_DATAFOLDER");
-    for (auto& w : ws) {
-        if (w.name == "artPack") { w.x = 240; w.w = 80; }
-        if (w.name == "resolution") { w.x = 321; w.w = 80; }
-        if (w.name == "gameSettings") { w.x = 240; w.w = 80; }
-        if (w.name == "language") { w.x = 321; w.w = 80; }
-        if (w.name == "dataFolder") { w.x = 240; w.w = 80; }
-        if (w.name == "done") {
-            w.y = 326;
-            w.x = 321;
-            w.w = 80;
-            w.fields[7] = "But8_up";
-            w.fields[8] = "But8_dn";
-        }
-    }
-    return &settingsPage_;
+    return UilPageStack::page(menu);
 }
 
 bool OriginalMenus::special(const std::string& menu) {
+    // The Original front end and mods may use either name for their settings button.
+    if (menu == "SETTINGS" || menu == "OPTIONS" || menu == "SOUNDOPTIONS" || menu == "D2K_LANGUAGE") {
+        action_.kind = OriginalMenuAction::Options;
+        return true;
+    }
     if (menu == "HOUSESELECTION") {
         action_.kind = OriginalMenuAction::Campaign;
         return true;
@@ -333,9 +248,6 @@ bool OriginalMenus::special(const std::string& menu) {
     return false;
 }
 
-std::string OriginalMenus::resolution() const { return settings_.resolution; }
-void OriginalMenus::setResolution(const std::string& r) { settings_.resolution = r; }
-
 void OriginalMenus::stackEmpty() { setStack({"MAINMENU"}); }
 
 void OriginalMenus::enter(const std::string& menu, UilState& s) {
@@ -344,37 +256,10 @@ void OriginalMenus::enter(const std::string& menu, UilState& s) {
         // Only below our own campaign's page (openCommunityCampaign): back on it = the campaign
         // screens' house selection. (frame() clears the action set while the stack is being built.)
         action_.kind = OriginalMenuAction::Campaign;
-    } else if (menu == "MAINMENU") {
-        music_.clear();  // the main menu plays options.aud again (FUN_00473130)
     } else if (menu == "DIFFICULTY" || menu == "DIFFICULTY2") {
         for (int i = 0; i < 3; ++i) s.checks[kDifficultyChecks[i]] = settings_.skirmishDifficulty == i;
     } else if (menu == "SKIRMISH") {
         enterSkirmish(s);
-    } else if (menu == "SETTINGS") {
-        enterSettings(s);
-    } else if (menu == "D2K_LANGUAGE") {
-        UilList& l = s.lists["langList"];
-        l = {};
-        const int cp = formats::lang::activeCodepage();
-        const auto selected = formats::lang::fromCode(settings_.language);
-        for (formats::lang::Id id : formats::lang::kAll) {
-            l.rows.push_back(id == formats::lang::Id::ChineseSimplified && !languageSources().zhOwnText.empty()
-                                 ? formats::lang::nativeName(id)
-                                 : formats::lang::displayName(id, cp));
-            l.dim.push_back(!formats::lang::availability(id, languageSources()).any());
-            if (selected == id) l.sel = int(l.rows.size()) - 1;
-        }
-        if (l.sel < 0) l.sel = 0;
-        languageInfoFor_ = -1;
-        fillLanguageInfo(s);
-    } else if (menu == "OPTIONS") {
-        enterOptions(s);
-    } else if (menu == "SOUNDOPTIONS") {
-        UilList& l = s.lists["musicList"];
-        l.rows = tracks_;
-        l.sel = 0;
-        for (std::size_t i = 0; i < tracks_.size(); ++i)
-            if (tracks_[i] == music_) l.sel = int(i);
     } else if (menu == "LOAD") {
         slots_.clear();
         UilList& l = s.lists["loadListBox"];
@@ -434,62 +319,6 @@ void OriginalMenus::fillCustomBriefing(UilState& s) {
     b.dim.resize(b.rows.size(), false);
 }
 
-// The language page's right list: what the selected language gives and from where.
-void OriginalMenus::fillLanguageInfo(UilState& s) {
-    namespace lang = formats::lang;
-    const int sel = s.lists["langList"].sel;
-    if (sel == languageInfoFor_) return;
-    languageInfoFor_ = sel;
-    UilList& b = s.lists["langInfo"];
-    b = {};
-    b.selectable = false;
-    if (sel < 0 || sel >= lang::kCount) return;
-    const lang::Id id = lang::kAll[std::size_t(sel)];
-    const lang::Sources& src = languageSources();
-    const lang::Availability a = lang::availability(id, src);
-    constexpr float kW = 352 - 26;
-    auto add = [&](const std::string& line, bool dim) {
-        for (auto& l : wrapLines(line, kW)) {
-            b.rows.push_back(l);
-            b.dim.push_back(dim);
-        }
-    };
-    add(lang::displayName(id, lang::activeCodepage()), false);
-    add("", false);
-    add(std::string(trBitmapUi("Text and fonts: ")) + trBitmapUi(a.text ? "yes" : "no (English)"), !a.text);
-    add(std::string(trBitmapUi("Voices: ")) + trBitmapUi(a.voices ? "yes" : "no (English)"), !a.voices);
-    add(std::string(trBitmapUi("Cutscenes: ")) + trBitmapUi(a.movies ? "yes" : "no (English)"), !a.movies);
-    if (!a.needs.empty()) {
-        add("", false);
-        add(trBitmapUi(a.needs.c_str()), true);
-    }
-    add("", false);
-    if (lang::isRussian(id))
-        add(trBitmapUi("Translation folder: ") +
-            (src.translation.root.empty() ? std::string(trBitmapUi("none (Data Folder page)")) : src.translation.root), true);
-    if (lang::isRussian(id))
-        add(std::string(trBitmapUi("Russian text (button below): ")) + trBitmapUi(settings_.russianText.c_str()) +
-                "; " + trBitmapUi("fixes") + " " +
-                (src.ruFixesDir.empty() ? std::string(trBitmapUi("none found (artpacks/lang/ru-fixes)")) : src.ruFixesDir) + "; " +
-                trBitmapUi("OpenD2K text ") + (src.ruOwnText.empty() ? std::string(trBitmapUi("none found")) : src.ruOwnText),
-            true);
-    if (id == lang::Id::Russian)
-        add(trBitmapUi("AI voices: ") + (src.aiVoicesDir.empty()
-                ? trBitmapUi("none at ") + src.aiVoicesRoot + trBitmapUi(" (download: Options > Art pack)") : src.aiVoicesDir) +
-                "; " + trBitmapUi("missing lines play in English"),
-            true);
-    if (id == lang::Id::Ukrainian)
-        add("Ukrainian text: " + (src.ukOwnText.empty() ? std::string("none found") : src.ukOwnText) +
-                " (Enhanced / 3D; Graphics: Original shows English)",
-            true);
-    if (id == lang::Id::Dutch)
-        add(trBitmapUi("OpenD2K text ") + (src.nlOwnText.empty() ? std::string(trBitmapUi("none found")) : src.nlOwnText), true);
-    if (id == lang::Id::RussianPs1)
-        add(trBitmapUi("PS1 disc image: ") +
-            (src.ps1Image.empty() ? std::string(trBitmapUi("none (Data Folder page)")) : src.ps1Image), true);
-    add(trBitmapUi("Text, voices and cutscenes can be mixed in the Enhanced Options (Advanced)."), true);
-}
-
 void OriginalMenus::openCustomMissions(int sel) {
     customSel_ = std::max(0, sel);
     setStack({"MAINMENU", "LOADMISSION", "D2K_CUSTOMMISSIONS"});
@@ -501,7 +330,10 @@ void OriginalMenus::enterSkirmish(UilState& s) {
     UilList& maps = s.lists["mapList"];
     if (catalog_) {
         for (std::size_t i = 0; i < catalog_->skirmish.size(); ++i) {
-            maps.rows.push_back(catalog_->skirmish[i].name);
+            const auto& m = catalog_->skirmish[i];
+            const bool large = mapClass(m.info) != game::MapClass::Original;
+            const auto size = large ? std::to_string(m.info.width) + "x" + std::to_string(m.info.height) + "  " : "";
+            maps.rows.push_back(size + m.name);
             if (catalog_->skirmish[i].stem == settings_.skirmishMap) maps.sel = int(i);
         }
     }
@@ -517,15 +349,6 @@ void OriginalMenus::enterSkirmish(UilState& s) {
     for (int i = 0; i < 3; ++i) s.checks[kHouseChecks[i]] = settings_.skirmishHouse == i;
     for (int i = 0; i < 3; ++i) s.checks[kDifficultyChecks[i]] = settings_.skirmishDifficulty == i;
     for (const auto& [name, c] : kColourChecks) s.checks[name] = settings_.skirmishColour == c;
-}
-
-void OriginalMenus::enterSettings(UilState& s) {
-    s.checks["8bit"] = !settings_.enhanced();
-    s.checks["16bit"] = settings_.enhanced();
-    s.checks["fullscreen"] = settings_.fullscreen;
-    s.checks["smoothMotion"] = settings_.smoothMotion;
-    s.checks["modernMouse"] = settings_.controls == Settings::Controls::Modern;
-    s.checks["cutscenes"] = settings_.cutscenes;
 }
 
 const SkirmishMap* OriginalMenus::selectedMap() const {
@@ -548,6 +371,10 @@ void OriginalMenus::overrides(const std::string& menu, UilOverrides& ov) {
     } else if (menu == "SKIRMISH") {
         ov.hidden.insert("tooltip");
         ov.utf8Edits.insert("nameEdit");
+        if (const auto* kit = skirmishPage_.find("startKit"); kit && skirmishPage_.find("startKitLabel")) {
+            ov.text["startKitLabel"] = ui_.ellipsize(trBitmapUi("Start kit"), skirmishPage_.find("startKitLabel")->w - 2, 1);
+            ov.text["startKit"] = ui_.ellipsize(trBitmapUi(game::startKit(settings_.skirmishKit).name), kit->w - 4, 1);
+        }
         if (const char* money = render::skirmishCreditsOverride(activeLanguage())) ov.text["credits"] = money;
         // The original page keeps its three house boxes; the Emperor (not original, picked in the Enhanced lobby) shows by
         // name with no box ticked, until one of the three is picked here.
@@ -557,36 +384,16 @@ void OriginalMenus::overrides(const std::string& menu, UilOverrides& ov) {
         static const char* const kWorms[4] = {"WormsOff", "WormsLow", "WormsMedium", "WormsHigh"};
         ov.text["worms"] = res_.text(kWorms[std::clamp(settings_.skirmishWorms, 0, 3)]);
         const SkirmishMap* m = selectedMap();
-        if (m) ov.text["chosenMap"] = m->name;
-        else ov.disabled.insert("start");
-    } else if (menu == "SETTINGS") {
-        for (const char* w : {"8bit", "8bitText", "16bit", "16bitText"}) ov.hidden.insert(w);  // the Graphics button instead
-        {
-            static const char* const kPreset[] = {"Original", "Enhanced", "3D", "3D Classic", "Custom"};
-            const int cp = formats::lang::activeCodepage();
-            const int p = std::clamp(static_cast<int>(settings_.activePreset()), 0, 4);
-            ov.text["graphics"] = formats::lang::toCodepage(std::string(render::tr("Graphics")) + ": " + render::tr(kPreset[p]), cp);
+        if (!m) {
+            ov.disabled.insert("start");
+        } else if (const auto issue = mapIssue(m->info, settings_.threeD()); !issue.empty()) {
+            ov.disabled.insert("start");
+            ov.text["chosenMap"] = m->info.complete ? mapLimitHint(settings_.threeD()) : issue;
+        } else if (mapClass(m->info) == game::MapClass::Experimental) {
+            ov.text["chosenMap"] = std::string(trBitmapUi("Experimental")) + " - " + trBitmapUi("Modern AI only");
+        } else {
+            ov.text["chosenMap"] = m->name;
         }
-        ov.text["fullscreenText"] = trBitmapUi("Fullscreen");
-        ov.text["smoothMotionText"] = trBitmapUi("Smooth unit motion");
-        ov.text["modernMouseText"] = trBitmapUi("Modern mouse");
-        ov.text["cutscenesText"] = trBitmapUi("Cutscenes");
-        // Half-width: the value alone ("Auto", "1280x800") after a short label.
-        const std::string resolutionValue = Settings::resolutionLabel(resolution());
-        const char* resolutionText = formats::lang::activeCodepage() == formats::lang::kUtf8
-                                         ? render::tr(resolutionValue) : resolutionValue.c_str();
-        ov.text["resolution"] = ui_.ellipsize(std::string(trBitmapUi("Res: ")) + resolutionText, 74, 1);
-        ov.text["artPack"] = ui_.ellipsize(formats::lang::toCodepage(render::tr("Art pack"), formats::lang::activeCodepage()), 74, 1);
-        ov.text["gameSettings"] = ui_.ellipsize(res_.text("GameSettings"), 74, 1);  // half-width button
-        // Our label, in the text language when the font can write it ("Язык" / "Мова" with our own Cyrillic bitmap
-        // glyphs; Chinese through the TrueType fallback).
-        ov.text["language"] = trBitmapUi("Language");
-        ov.text["dataFolder"] = trBitmapUi("Data Folder");
-    } else if (menu == "OPTIONS") {
-        ov.hidden.insert("Debug");
-        optionsOverrides(ov);
-    } else if (menu == "SOUNDOPTIONS") {
-        if (tracks_.empty()) ov.disabled.insert("play");
     } else if (menu == "LOADMISSION") {
         for (const char* b : {"atmis", "hkmis", "odmis", "Survival"}) ov.hidden.insert(b);  // test missions / Gruntmods survival
         ov.text["customMissions"] = trBitmapUi("Community");
@@ -604,24 +411,6 @@ void OriginalMenus::overrides(const std::string& menu, UilOverrides& ov) {
                 }
             }
         }
-    } else if (menu == "D2K_LANGUAGE") {
-        ov.text["title"] = trBitmapUi("LANGUAGE");
-        ov.text["select"] = trBitmapUi("Select");
-        {   // Russian text source (Settings::russianText)
-            const auto rt = formats::lang::ruTextFromCode(settings_.russianText).value_or(formats::lang::RuText::Fixes);
-            ov.text["ruText"] = trBitmapUi(rt == formats::lang::RuText::Fargus ? "Fargus"
-                                         : rt == formats::lang::RuText::Fixes ? "Fixes" : "OpenD2K");
-        }
-        if (!formats::lang::availability(formats::lang::Id::RussianPc, languageSources()).text) ov.disabled.insert("ruText");
-        const auto it = states_.find(menu);
-        const int sel = it == states_.end() || !it->second.lists.count("langList") ? -1 : it->second.lists.at("langList").sel;
-        {   // The Russian text fixes button only makes sense for a Russian entry (owner request).
-            const bool ru = sel >= 0 && sel < formats::lang::kCount && formats::lang::isRussian(formats::lang::kAll[std::size_t(sel)]);
-            if (!ru) ov.hidden.insert("ruText");
-        }
-        if (sel < 0 || sel >= formats::lang::kCount ||
-            !formats::lang::availability(formats::lang::kAll[std::size_t(sel)], languageSources()).any())
-            ov.disabled.insert("select");
     } else if (menu == "D2K_CUSTOMMISSIONS") {
         const int n = catalog_ ? int(catalog_->custom.size()) : 0;
         ov.text["title"] = std::string(trBitmapUi("CUSTOM MISSIONS")) + " (" + std::to_string(n) + ")";
@@ -677,51 +466,8 @@ void OriginalMenus::command(const std::string& menu, const std::string& op, cons
             action_.kind = OriginalMenuAction::CustomMission;
             action_.slot = sel;
         }
-    } else if (op == "PlayCDTrack") {
-        const UilList& l = state("SOUNDOPTIONS").lists["musicList"];
-        if (l.sel >= 0 && l.sel < int(tracks_.size())) music_ = tracks_[std::size_t(l.sel)];
-    } else if (op == "StopCDTrack") {
-        music_ = "-";
-    } else if (op == "D2kApplyLanguage") {
-        // One pick switches text, voices and cutscenes (the Advanced mix is on the Enhanced
-        // Options page); App reloads the front end in the new language.
-        const int sel = state("D2K_LANGUAGE").lists["langList"].sel;
-        if (sel >= 0 && sel < formats::lang::kCount) {
-            const formats::lang::Id id = formats::lang::kAll[std::size_t(sel)];
-            if (formats::lang::availability(id, languageSources()).any()) {
-                settings_.language = formats::lang::code(id);
-                settings_.languageText = settings_.languageVoices = settings_.languageMovies = "";
-                settings_.languageChosen = true;
-                back();
-            }
-        }
-    } else if (op == "D2kToggleRuText") {
-        // App sees the language key change and reloads the front-end texts.
-        namespace lang = formats::lang;
-        const auto rt = lang::ruTextFromCode(settings_.russianText).value_or(lang::RuText::Fixes);
-        settings_.russianText = lang::ruTextCode(rt == lang::RuText::Fargus ? lang::RuText::Fixes
-                                                 : rt == lang::RuText::Fixes ? lang::RuText::OpenD2K : lang::RuText::Fargus);
-    } else if (op == "D2kCycleGraphics") {
-        // Our addition: the graphics preset (Settings::applyPreset), Original -> Enhanced -> 3D -> 3D Classic
-        // (the two 3D presets need the 3D art pack); Custom (mixed values) is shown but not picked. Enhanced / 3D hand the front end to the
-        // modern pages (their Graphics page, where Custom is).
-        using GP = Settings::GraphicsPreset;
-        const GP cur = settings_.activePreset();
-        const bool can3d = Settings::modelPackInstalled();
-        const GP next = cur == GP::Original               ? GP::Enhanced
-                        : cur == GP::Enhanced && can3d ? GP::ThreeD
-                        : cur == GP::ThreeD && can3d   ? GP::ThreeDClassic
-                                                       : GP::Original;
-        settings_.applyPreset(next);
-        if (settings_.enhanced()) action_.kind = OriginalMenuAction::Enhanced;
-    } else if (op == "D2kCycleResolution") {
-        // Our addition: the Original-mode game resolution (Settings::resolution), cycled.
-        const auto& choices = Settings::resolutionChoices();
-        if (!choices.empty()) {
-            const auto it = std::find(choices.begin(), choices.end(), resolution());
-            const std::size_t i = it == choices.end() ? choices.size() - 1 : std::size_t(it - choices.begin());
-            setResolution(choices[(i + 1) % choices.size()]);
-        }
+    } else if (op == "D2kCycleStartKit") {
+        settings_.skirmishKit = (settings_.skirmishKit + 1) % game::kStartKitLevels;
     }
 }
 
@@ -745,29 +491,8 @@ void OriginalMenus::widgetEvent(const std::string& menu, const UilEvents& ev, Ui
         if (ev.edited == "nameEdit") settings_.playerName = s.edits["nameEdit"];
         if (ev.selected == "mapList")
             if (const SkirmishMap* m = selectedMap()) settings_.skirmishMap = m->stem;
-    } else if (menu == "SETTINGS") {
-        if (ev.checked == "8bit") settings_.graphics = Settings::Graphics::Original;
-        if (ev.checked == "16bit") {
-            settings_.graphics = Settings::Graphics::Enhanced;
-            action_.kind = OriginalMenuAction::Enhanced;  // the modern menus take over
-        }
-        if (ev.checked == "fullscreen") {
-            settings_.fullscreen = s.checks["fullscreen"];
-            window_mode::setFullscreen(SDL_GetRenderWindow(r_), settings_.fullscreen);
-        }
-        if (ev.checked == "smoothMotion") settings_.smoothMotion = s.checks["smoothMotion"];
-        if (ev.checked == "modernMouse") {
-            settings_.controls = s.checks["modernMouse"] ? Settings::Controls::Modern : Settings::Controls::Original;
-            settings_.controlsChosen = true;
-        }
-        if (ev.checked == "cutscenes") settings_.cutscenes = s.checks["cutscenes"];
-    } else if (menu == "OPTIONS") {
-        applyOptions(ev, s);
     } else if (menu == "LOAD") {
         if (!ev.activated.empty()) command(menu, "UILoadGame", "loadListBox");
-    } else if (menu == "D2K_LANGUAGE") {
-        if (ev.selected == "langList" || !ev.activated.empty()) fillLanguageInfo(s);
-        if (ev.activated == "langList") command(menu, "D2kApplyLanguage", "");
     } else if (menu == "D2K_CUSTOMMISSIONS") {
         if (ev.selected == "missionList" || !ev.activated.empty()) fillCustomBriefing(s);
         if (ev.activated == "missionList") command(menu, "D2kStartCustomMission", "");
@@ -776,7 +501,7 @@ void OriginalMenus::widgetEvent(const std::string& menu, const UilEvents& ev, Ui
 
 void OriginalMenus::startSkirmish() {
     const SkirmishMap* m = selectedMap();
-    if (!m) return;
+    if (!m || !mapIssue(m->info, settings_.threeD()).empty()) return;
     settings_.skirmishMap = m->stem;
     action_.kind = OriginalMenuAction::Start;
     GameStart& s = action_.start;
@@ -784,6 +509,7 @@ void OriginalMenus::startSkirmish() {
     s.map = m->file;
     s.skirmish = true;
     s.title = std::string(trBitmapUi("Skirmish")) + " - " + uiUtf8(splitMapLabel(*m).first);
+    if (mapClass(m->info) == game::MapClass::Experimental) s.modernAiRule = 1;
     s.sk.playerHouse = settings_.skirmishHouse;
     // gNetAIPlayers 1..5 on the page; a map has spawn points for maxPlayers - 1 opponents.
     s.sk.aiPlayers = std::clamp(settings_.skirmishAi, 1, std::max(1, m->maxPlayers - 1));
@@ -791,6 +517,7 @@ void OriginalMenus::startSkirmish() {
     s.sk.startingCredits = std::uint32_t(settings_.skirmishCredits);
     s.sk.difficulty = settings_.skirmishDifficulty;
     s.sk.unitCount = settings_.skirmishUnits;
+    if (skirmishPage_.find("startKit") && skirmishPage_.find("startKitLabel")) s.readyBasesRule = settings_.skirmishKit;
     s.sk.worms = settings_.skirmishWorms;
     s.sk.crates = settings_.skirmishCrates;
     s.sk.playerColor = settings_.skirmishColour;
@@ -993,10 +720,6 @@ bool OriginalMenus::openByName(const std::string& name) {
     }
     else if (name == "mptype") setStack({"MAINMENU", "MULTIPLAYERTYPE"});
     else if (name == "skirmish") setStack({"MAINMENU", "MULTIPLAYERTYPE", "SKIRMISH"});
-    else if (name == "options" || name == "settings") setStack({"MAINMENU", "SETTINGS"});
-    else if (name == "game-options") setStack({"MAINMENU", "SETTINGS", "OPTIONS"});
-    else if (name == "language") setStack({"MAINMENU", "SETTINGS", "D2K_LANGUAGE"});
-    else if (name == "sound") setStack({"MAINMENU", "SETTINGS", "OPTIONS", "SOUNDOPTIONS"});
     else if (name == "load") { setStack({"MAINMENU"}); jump("LOAD"); }
     else if (name == "no-saves") setStack({"MAINMENU", "NO_SAVED_GAMES"});
     else if (name == "credits") {

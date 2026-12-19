@@ -23,6 +23,15 @@ namespace d2k::render {
 
 namespace {
 
+// Reserve the untinted row as well as all preset and custom player rows.
+// Lookup, prefetch and stand-ins share this key.
+constexpr long long spriteKey(int frame, int house, bool grey) {
+    constexpr int rows = formats::kColourRows;
+    const int row = house >= 0 && house < rows ? house + 1 : 0;
+    return (static_cast<long long>(frame) * (rows + 1) + row) * 2 + int(grey);
+}
+static_assert(spriteKey(0, formats::kColourRows - 1, true) < spriteKey(1, -1, false));
+
 // The header of a pack-only frame (an art pack's building life overlay, ArtPack::lifeFrame: above every R16 entry).
 const formats::R16Frame kPackOnlyFrame{};
 
@@ -535,7 +544,7 @@ void SpriteCache::prefetch(int frameIndex, int house, int radius) {
     for (int d = radius; d >= 0; --d)
         for (const int f : {frameIndex - d, frameIndex + d}) {
             if (f < first || f >= end || (d == 0 && f != frameIndex)) continue;
-            const long long key = (static_cast<long long>(f) * 16 + (house + 1)) * 2;
+            const long long key = spriteKey(f, house, false);
             if (cache_.count(key) || async_->running.count(key) || async_->ready.count(key)) continue;
             if (file_.frames[std::size_t(f)].empty() && !(pack_ && pack_->hasFrame(f))) continue;
             if (async_->queued.count(key))  // queued already: move it to the front
@@ -622,7 +631,7 @@ void SpriteCache::pump(double budgetMs) {
 const Sprite* SpriteCache::get(int frameIndex, int house, bool grey) {
     // (frames past the R16 file: an art pack's own frames, ArtPack::lifeFrame)
     if (frameIndex < 0 || (frameIndex >= frameCount() && !(pack_ && pack_->hasFrame(frameIndex)))) return nullptr;
-    const long long key = (static_cast<long long>(frameIndex) * 16 + (house + 1)) * 2 + (grey ? 1 : 0);
+    const long long key = spriteKey(frameIndex, house, grey);
     if (auto it = cache_.find(key); it != cache_.end()) {
         it->second.lastUsed = frame_;
         return it->second.texture ? &it->second : nullptr;
@@ -694,7 +703,7 @@ const Sprite* SpriteCache::standIn(int frameIndex, int house, bool grey) {
     const auto ready = [&](int f) -> const Sprite* {
         if (f < first || f >= end) return nullptr;
         if (building != buildingDirections_.end() && !sameBuildingLayer(first, building->second, frameIndex, f)) return nullptr;
-        const long long k = (static_cast<long long>(f) * 16 + (house + 1)) * 2 + (grey ? 1 : 0);
+        const long long k = spriteKey(f, house, grey);
         auto it = cache_.find(k);
         if (it == cache_.end() || !it->second.texture) return nullptr;
         it->second.lastUsed = frame_;

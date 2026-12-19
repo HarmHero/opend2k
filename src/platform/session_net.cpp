@@ -40,7 +40,6 @@ Colour playerColour(int player) {
 bool inRect(const SDL_FRect& r, float x, float y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
 
 constexpr Uint64 kMarkerMs = 1600;
-constexpr Uint64 kPingMs = 4000;
 constexpr Uint64 kDropAfterMs = 15000;
 
 }  // namespace
@@ -183,16 +182,18 @@ void Session::netEvents() {
             break;
         case net::NetEvent::Kind::Ping:  // an ally's ping (co-op awareness; Settings::showPartnerAwareness)
             if (!settings_.showPartnerAwareness) break;
-            netPings_.push_back({float(e.x), float(e.y), e.player, now});
-            netNotices_.push_back({trf("%s pinged the map", uiUtf8(ns.playerName(e.player)).c_str()), now + 5000});
-            uiSound("S_CHATMSG");
+            if (e.x < 0 || e.y < 0 || e.x >= world_->width() * 32 || e.y >= world_->height() * 32) break;
+            if (std::any_of(e.mark.trail.begin(), e.mark.trail.end(), [&](net::PingPoint p) {
+                    return p.x < 0 || p.y < 0 || p.x >= world_->width() * 32 || p.y >= world_->height() * 32;
+                })) break;
+            showPing({float(e.x), float(e.y), e.player, now, e.mark});
             break;
         }
     }
     netNotices_.erase(std::remove_if(netNotices_.begin(), netNotices_.end(), [&](const NetNotice& n) { return n.until < now; }),
                       netNotices_.end());
     while (netNotices_.size() > 8) netNotices_.erase(netNotices_.begin());
-    netPings_.erase(std::remove_if(netPings_.begin(), netPings_.end(), [&](const NetPing& p) { return now - p.since > kPingMs; }), netPings_.end());
+    netPings_.erase(std::remove_if(netPings_.begin(), netPings_.end(), [&](const NetPing& p) { return now - p.since > ping::lifeMs; }), netPings_.end());
     netMarkers_.erase(std::remove_if(netMarkers_.begin(), netMarkers_.end(), [&](const NetMarker& m) { return m.until < now; }),
                       netMarkers_.end());
 }
@@ -218,7 +219,8 @@ void Session::netRecordOrders() {
         case game::World::Order::Deploy:
         case game::World::Order::DockRefinery:
         case game::World::Order::RepairUnit:
-        case game::World::Order::AttackMove: break;
+        case game::World::Order::AttackMove:
+        case game::World::Order::QueueOrder: break;
         default: continue;
         }
         if (!world_->unit(side, o.order.unitIndex)) continue;
@@ -304,26 +306,7 @@ bool Session::handleNetClick(const SDL_Event& e) {
         else if (b.action == 4 || b.action == 5) ns.votePause(b.action == 4);
         return true;
     }
-    if (paused_ || !(SDL_GetModState() & SDL_KMOD_ALT)) return false;
-    // Alt+click on the minimap / radar: a ping there for the allies (co-op awareness).
-    {
-        float wx = 0, wy = 0;
-        if (coopRadarPoint(x, y, wx, wy)) {
-            coopPing(wx, wy);
-            return true;
-        }
-    }
-    // Alt+click on the battlefield with nothing of ours selected (no unit, no building): a map ping for the allies.
-    if (x >= viewW_ || y < 0 || y >= viewH_) return false;
-    const game::Side& me = world_->sides()[static_cast<std::size_t>(playerSide_)];
-    for (int i = me.firstUnit; i != -1; i = me.nextObject(i))
-        if (me.units[static_cast<std::size_t>(i)].selected) return false;  // (Alt+click with units: the original's force move)
-    for (int i = me.firstBuilding; i != -1; i = me.nextObject(i))
-        if (me.buildings[static_cast<std::size_t>(i)].selected) return false;  // (Alt+click with a factory selected: its rally point)
-    float wx = 0, wy = 0;
-    screenToWorld(x, y, wx, wy, false);
-    coopPing(wx, wy);
-    return true;
+    return false;
 }
 
 bool Session::handleChatEvent(const SDL_Event& e) {
@@ -484,7 +467,10 @@ void Session::drawNetPauseMenu(Ui& ui) {
     const float s = Ui::bodyScaleFor(outW_, outH_);
     ui.textScale = Ui::labelScaleFor(outW_, outH_);
     const float gap = 10 * s, w = 380 * s, bh = 40 * s;
-    const int rows = 7;
+    // Co-op missions (campaign / custom) keep their briefing in the menu, as in single player (not skirmish / versus).
+    const bool briefing = hasBriefing();
+    const int o = briefing ? 1 : 0;
+    const int rows = 7 + o;
     const float top = 104 * s;
     const float h = top + rows * bh + (rows - 1) * gap + 24 * s;
     const SDL_FRect box{std::round(outW_ / 2.0f - w / 2), std::round(outH_ / 2.0f - h / 2), w, h};
@@ -499,19 +485,20 @@ void Session::drawNetPauseMenu(Ui& ui) {
     if (ui.takeBack()) { setPaused(false); return; }
     if (ui.button(row(0), tr("Return to the game"), ButtonStyle::Primary)) setPaused(false);
     if (ui.button(row(1), tr("Options"))) { pauseOptions_ = true; ui.resetFocus(0); }
+    if (briefing && ui.button(row(2), tr("Mission briefing"))) { openBriefing(); ui.resetFocus(0); }
     if (ns.paused()) {
-        if (ui.button(row(2), tr("Resume for everybody"), ButtonStyle::Normal, running)) ns.requestResume();
+        if (ui.button(row(2 + o), tr("Resume for everybody"), ButtonStyle::Normal, running)) ns.requestResume();
     } else {
         const int left = ns.pausesLeft(ns.localPlayer());
         const std::string label = left >= net::NetSession::kUnlimited ? std::string(tr("Pause the game")) : trf("Pause the game (%d left)", left);
-        if (ui.button(row(2), label, ButtonStyle::Normal, running && left > 0)) {
+        if (ui.button(row(2 + o), label, ButtonStyle::Normal, running && left > 0)) {
             netTogglePause();
             setPaused(false);
         }
     }
     const Uint64 now = SDL_GetTicks();
     const bool armed = surrenderArmed_ && now - surrenderArmed_ < 3000;
-    if (ui.button(row(3), armed ? tr("Really surrender?") : tr("Surrender"), armed ? ButtonStyle::Primary : ButtonStyle::Normal, playing)) {
+    if (ui.button(row(3 + o), armed ? tr("Really surrender?") : tr("Surrender"), armed ? ButtonStyle::Primary : ButtonStyle::Normal, playing)) {
         if (armed) {
             ns.surrender();
             surrenderArmed_ = 0;
@@ -521,12 +508,12 @@ void Session::drawNetPauseMenu(Ui& ui) {
         }
     }
     // A save every peer writes after the same tick (saves/mp); the lobby resumes it with the same players.
-    if (ui.button(row(4), tr("Save the game (everybody)"), ButtonStyle::Normal, playing)) {
+    if (ui.button(row(4 + o), tr("Save the game (everybody)"), ButtonStyle::Normal, playing)) {
         if (ns.requestSave()) netNotices_.push_back({tr("Save requested"), now + 3000});
         setPaused(false);
     }
-    if (ui.button(row(5), tr("Leave the game"))) result_ = SessionResult::QuitToMenu;
-    if (ui.button(row(6), tr("Quit game"))) result_ = SessionResult::QuitApp;
+    if (ui.button(row(5 + o), tr("Leave the game"))) result_ = SessionResult::QuitToMenu;
+    if (ui.button(row(6 + o), tr("Quit game"))) result_ = SessionResult::QuitApp;
 }
 
 // A stamped save (NetEvent::SaveGame): every peer writes the same file after the same tick, before the next tick

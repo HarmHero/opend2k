@@ -570,6 +570,30 @@ bool World::unitsExistFor(int side) const {
     return partner >= 0 && s == (scriptSide() & 7) && unitsExist_[partner & 7] != 0;
 }
 
+bool World::buildingTypeExistsFor(int side, int type) const {
+    auto has = [&](int sd) {
+        const Side& s = sides_[static_cast<std::size_t>(sd & 7)];
+        for (int i = s.firstBuilding; i != -1; i = s.nextObject(i))
+            if (s.buildings[i].type == type) return true;
+        return false;
+    };
+    if (has(side)) return true;
+    const int partner = coopPartner();
+    return partner >= 0 && (side & 7) == (scriptSide() & 7) && (partner & 7) != (side & 7) && has(partner);
+}
+
+bool World::unitTypeExistsFor(int side, int type) const {
+    auto has = [&](int sd) {
+        const Side& s = sides_[static_cast<std::size_t>(sd & 7)];
+        for (int i = s.firstUnit; i != -1; i = s.nextObject(i))
+            if (s.units[i].type == type) return true;
+        return false;
+    };
+    if (has(side)) return true;
+    const int partner = coopPartner();
+    return partner >= 0 && (side & 7) == (scriptSide() & 7) && (partner & 7) != (side & 7) && has(partner);
+}
+
 void World::coopAddPartner(const CoopPartnerSetup& p) {
     const int side = p.side & 7, me = p.missionSide & 7;
     if (side == me) return;
@@ -671,7 +695,7 @@ void World::coopAddPartner(const CoopPartnerSetup& p) {
     mp_.coopPartner = static_cast<std::uint8_t>(side);
 }
 
-void World::coopScaleEnemies(int level, bool ownBase) {
+void World::coopScaleEnemies(int level, bool ownBase, unsigned fixedCreditSides) {
     namespace r = mp_rules;
     if (level == r::kEnemyNormal && !ownBase) return;  // Normal without Own base: nothing (as before the rule)
     // Credits + cash * num / 4, build rate intervals - v / rateDiv, attack strength + a * pct / 100 (Own base: + a / 4,
@@ -685,7 +709,7 @@ void World::coopScaleEnemies(int level, bool ownBase) {
     for (int s = 0; s < kMaxSides; ++s) {
         if (!ai_[s].enabled() || isHuman(s) || !hostileToHuman(s)) continue;
         Side& S = sides_[s];
-        S.cash += creditsQuarters == 2 ? S.cash / 2 : S.cash * creditsQuarters / 4;
+        if (!(fixedCreditSides & (1u << s))) S.cash += creditsQuarters == 2 ? S.cash / 2 : S.cash * creditsQuarters / 4;
         AiState& a = ai_[s];
         const auto faster = [&](std::size_t off) {
             const std::uint32_t v = a.get<std::uint32_t>(off);

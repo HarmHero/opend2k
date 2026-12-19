@@ -33,15 +33,18 @@ bool inRange(int x1, int y1, int x2, int y2, std::uint32_t range) {
 
 // Square spiral used by the target searches (tables 0x4eb2d8/0x4eb2dc/0x4eb2e0): W, S, E, N
 // legs whose length grows by one every second leg. Coordinates are bytes (wrap at 256).
+// Large maps (docs/large-maps.md): above 255 the coordinates are plain integers (callers test the bounds).
 struct Spiral {
-    std::uint8_t x, y;
+    int x, y;
     int dir = 0;
     std::uint8_t count = 1, leg = 1;
-    Spiral(int sx, int sy) : x(static_cast<std::uint8_t>(sx)), y(static_cast<std::uint8_t>(sy)) {}
+    bool wrap = true;
+    Spiral(int sx, int sy, bool byteWrap = true)
+        : x(byteWrap ? static_cast<std::uint8_t>(sx) : sx), y(byteWrap ? static_cast<std::uint8_t>(sy) : sy), wrap(byteWrap) {}
     void step() {
         static constexpr int kDx[4] = {-1, 0, 1, 0}, kDy[4] = {0, 1, 0, -1}, kInc[4] = {0, 1, 0, 1};
-        x = static_cast<std::uint8_t>(x + kDx[dir]);
-        y = static_cast<std::uint8_t>(y + kDy[dir]);
+        x = wrap ? static_cast<std::uint8_t>(x + kDx[dir]) : x + kDx[dir];
+        y = wrap ? static_cast<std::uint8_t>(y + kDy[dir]) : y + kDy[dir];
         if (--count == 0) {
             leg = static_cast<std::uint8_t>(leg + kInc[dir]);
             count = leg;
@@ -161,7 +164,8 @@ bool World::canUnitAttackTile(const Unit& u, int x, int y, bool air) const {
     if (t.primaryWeapon == -1) return false;
     std::uint32_t range = 0;
     if (!pickRange(rules_.templates->bin, t.primaryWeapon, t.secondaryWeapon, air, range)) return false;
-    return inRange(u.blockFromX * 32 + 16, u.blockFromY * 32 + 16, (x & 0xff) * 32 + 16, (y & 0xff) * 32 + 16, range);
+    range = veterancy::reach(range, veteranBonuses(u).range);
+    return inRange(u.blockFromX * 32 + 16, u.blockFromY * 32 + 16, coords().t8(x) * 32 + 16, coords().t8(y) * 32 + 16, range);
 }
 
 // CanBuildingAttackTile 0x497140: from the centre of the art box's top-left tile.
@@ -170,7 +174,7 @@ bool World::canBuildingAttackTile(const Building& b, int x, int y, bool air) con
     if (t.primaryWeapon == -1) return false;
     std::uint32_t range = 0;
     if (!pickRange(rules_.templates->bin, t.primaryWeapon, t.secondaryWeapon, air, range)) return false;
-    return inRange(px16(b.posX) + 16, px16(b.posY) - t.artHeight + 16, (x & 0xff) * 32 + 16, (y & 0xff) * 32 + 16,
+    return inRange(px16(b.posX) + 16, px16(b.posY) - t.artHeight + 16, coords().t8(x) * 32 + 16, coords().t8(y) * 32 + 16,
                    range);
 }
 
@@ -196,22 +200,23 @@ bool World::unitTileOccupiedByBuilding(const Unit& u) const {  // 0x49d280
 // (anti-aircraft weapons only) and wandering sandworms are searched too.
 bool World::findNearestEnemy(int px, int py, int side, std::uint32_t fixedRange, int& ox, int& oy, int& oSide,
                              int& oIndex, int primary, int secondary, bool includeCloaked, bool air,
-                             bool worms) const {
+                             bool worms, int rangeBonus) const {
     const auto& W = rules_.templates->bin.weapons;
+    const auto reach = [&](int type) { return veterancy::reach(W[type].range, rangeBonus); };
     oIndex = kNoIndex;
     if (primary < 0) return false;  // DebugFatal "Primary bullet invalid"
     std::uint32_t range = fixedRange;
     if (fixedRange == 0) {
-        range = W[primary].range;
-        if (secondary != -1 && range < W[secondary].range) range = W[secondary].range;
+        range = reach(primary);
+        if (secondary != -1 && range < reach(secondary)) range = reach(secondary);
     }
     const int sx = div32(px), sy = div32(py);
     int legs = spiralLegs(range);
     if (legs > 1) {
-        Spiral sp(sx, sy);
+        Spiral sp(sx, sy, !coords().large());
         do {
             sp.step();
-            if (sp.x < width_ && sp.y < height_) {
+            if (inBounds(sp.x, sp.y)) {
                 const std::uint32_t f = cell(sp.x, sp.y).flags;
                 if ((f & kAnyUnit) && diplomacy(side, static_cast<int>(f & kOwnerMask)) == 1) {
                     const int cx = sp.x * 32 + 16, cy = sp.y * 32 + 16;
@@ -234,18 +239,18 @@ bool World::findNearestEnemy(int px, int py, int side, std::uint32_t fixedRange,
         const bool sAA = secondary != -1 && W[secondary].antiAircraft != 0;
         if (pAA || sAA) {
             if (secondary == -1 || !pAA || !sAA) {
-                if (pAA) range = W[primary].range;
+                if (pAA) range = reach(primary);
             } else {
-                range = W[primary].range;
-                if (range <= W[secondary].range) range = W[secondary].range;
+                range = reach(primary);
+                if (range <= reach(secondary)) range = reach(secondary);
             }
             const int frigate = rules_.templates->bin.groupIds[14];
             legs = spiralLegs(range);
             if (legs > 1) {
-                Spiral sp(sx, sy);
+                Spiral sp(sx, sy, !coords().large());
                 do {
                     sp.step();
-                    if (sp.x < width_ && sp.y < height_ && (cell(sp.x, sp.y).flags & kFlyer)) {
+                    if (inBounds(sp.x, sp.y) && (cell(sp.x, sp.y).flags & kFlyer)) {
                         for (int o = 0; o < kMaxSides; ++o) {
                             if (diplomacy(side, o) != 1) continue;
                             const Side& s = sides_[o];
@@ -268,14 +273,14 @@ bool World::findNearestEnemy(int px, int py, int side, std::uint32_t fixedRange,
         }
     }
     if (worms) {
-        range = W[primary].range;
-        if (secondary != -1 && range <= W[secondary].range) range = W[secondary].range;
+        range = reach(primary);
+        if (secondary != -1 && range <= reach(secondary)) range = reach(secondary);
         legs = spiralLegs(range);
         if (legs > 1) {
-            Spiral sp(sx, sy);
+            Spiral sp(sx, sy, !coords().large());
             do {
                 sp.step();
-                if (sp.x < width_ && sp.y < height_ && (cell(sp.x, sp.y).flags & kWorm)) {
+                if (inBounds(sp.x, sp.y) && (cell(sp.x, sp.y).flags & kWorm)) {
                     for (int o = 0; o < kMaxSides; ++o) {  // no diplomacy test: worms belong to nobody
                         const Side& s = sides_[o];
                         for (int i = s.firstUnit; i != -1; i = s.nextObject(i)) {
@@ -300,18 +305,19 @@ bool World::findNearestEnemy(int px, int py, int side, std::uint32_t fixedRange,
 // FindNearestEnemyBuilding 0x4a4fd0: same spiral but the start tile is tested first; walls
 // never, and only turrets when `turretsOnly`. Returns the tile centre in pixels.
 bool World::findNearestEnemyBuilding(int px, int py, int side, int& ox, int& oy, int& oSide, int& oIndex,
-                                     int primary, int secondary, bool turretsOnly) const {
+                                     int primary, int secondary, bool turretsOnly, int rangeBonus) const {
     const auto& W = rules_.templates->bin.weapons;
+    const auto reach = [&](int type) { return veterancy::reach(W[type].range, rangeBonus); };
     oIndex = kNoIndex;
     oSide = 0;
     if (primary < 0) return false;
-    std::uint32_t range = secondary == -1 ? 0 : W[secondary].range;
-    if (range <= W[primary].range) range = W[primary].range;
+    std::uint32_t range = secondary == -1 ? 0 : reach(secondary);
+    if (range <= reach(primary)) range = reach(primary);
     const int legs = spiralLegs(range);
     if (legs < 2) return false;
-    Spiral sp(div32(px), div32(py));
+    Spiral sp(div32(px), div32(py), !coords().large());
     do {
-        if (sp.x < width_ && sp.y < height_) {
+        if (inBounds(sp.x, sp.y)) {
             const std::uint32_t f = cell(sp.x, sp.y).flags;
             int bs = 0, bi = 0;
             const Building* b = nullptr;
@@ -338,7 +344,8 @@ bool World::findNearestEnemyBuilding(int px, int py, int side, int& ox, int& oy,
 // NewBestBullet 0x49e9d0: anti-aircraft weapon against flyers; otherwise the secondary
 // weapon unless the primary is in range and strictly more effective (warhead % x damage
 // against the target's armour). targetKind 1 = unit, 2 = building.
-int World::newBestBullet(int p, int s, std::uint32_t dist2, int targetSide, int targetIndex, int targetKind) const {
+int World::newBestBullet(int p, int s, std::uint32_t dist2, int targetSide, int targetIndex, int targetKind,
+                         int rangeBonus) const {
     const auto& W = rules_.templates->bin.weapons;
     int armour = 0;
     bool flying = false;
@@ -367,7 +374,8 @@ int World::newBestBullet(int p, int s, std::uint32_t dist2, int targetSide, int 
     auto eff = [&](int w) {
         return static_cast<std::uint32_t>(warheadVersus(w, armour)) * W[w].damage;
     };
-    const std::uint32_t rp = W[p].range, rs = W[s].range;
+    const auto rp = veterancy::reach(W[p].range, rangeBonus);
+    const auto rs = veterancy::reach(W[s].range, rangeBonus);
     if (rp < rs) {
         if (dist2 <= rp * rp && eff(s) < eff(p)) return p;
         return s;
@@ -498,7 +506,8 @@ void World::fireAt(Unit& u, int tx, int ty, int targetSide, int targetIndex, int
     const std::uint32_t d2 = static_cast<std::uint32_t>(dx * dx + dy * dy);
     const std::uint16_t dist = static_cast<std::uint16_t>(static_cast<std::int64_t>(std::sqrt(static_cast<double>(d2))));
     const std::uint32_t distSq = static_cast<std::uint32_t>(dist) * dist;
-    const int w = newBestBullet(t.primaryWeapon, t.secondaryWeapon, distSq, targetSide, targetIndex, targetKind);
+    const auto bonus = veteranBonuses(u);
+    const int w = newBestBullet(t.primaryWeapon, t.secondaryWeapon, distSq, targetSide, targetIndex, targetKind, bonus.range);
     u.lastFired = 0;
     const std::uint32_t n = dist >> 5;
     if (n != 0) {
@@ -520,7 +529,7 @@ void World::fireAt(Unit& u, int tx, int ty, int targetSide, int targetIndex, int
     addBullet(u.side, w, 0, u.index, static_cast<int>(mx & 0xffff), static_cast<int>(my & 0xffff),
               static_cast<int>(utx & 0xffff), static_cast<int>(uty & 0xffff), targetIndex, targetSide);
     u.flags |= kFired;
-    u.reloadDelay = t.primaryWeaponLongDelay;
+    u.reloadDelay = static_cast<std::uint8_t>(veterancy::adjust(t.primaryWeaponLongDelay, -bonus.recovery));
     if (t.isInfantry) setInfantryAnim(u, 2);
 }
 
@@ -553,7 +562,9 @@ bool World::unitAutoTarget(Unit& u) {
     }
     const int cx = u.blockFromX * 32 + 16, cy = u.blockFromY * 32 + 16;
     int x = 0, y = 0, fs = 0, fi = kNoIndex;
-    if (findNearestEnemy(cx, cy, u.side, 0, x, y, fs, fi, t.primaryWeapon, t.secondaryWeapon, false, true, true)) {
+    const int rangeBonus = veteranBonuses(u).range;
+    if (findNearestEnemy(cx, cy, u.side, 0, x, y, fs, fi, t.primaryWeapon, t.secondaryWeapon, false, true, true,
+                         rangeBonus)) {
         u.enemySide = fs;
         u.enemyIndex = fi;
         if (const Unit* e = unit(fs, fi)) {
@@ -564,7 +575,7 @@ bool World::unitAutoTarget(Unit& u) {
         }
         return true;
     }
-    if (!findNearestEnemyBuilding(cx, cy, u.side, x, y, fs, fi, t.primaryWeapon, t.secondaryWeapon, true))
+    if (!findNearestEnemyBuilding(cx, cy, u.side, x, y, fs, fi, t.primaryWeapon, t.secondaryWeapon, true, rangeBonus))
         return false;
     u.enemySide = fs;
     u.enemyIndex = fi;
@@ -603,6 +614,50 @@ bool World::attackUnit(Unit& u) {
         return true;
     }
     return false;
+}
+
+// "Firing on the move" (not original; World::fireOnTheMove): only vehicles whose weapon turns with the turret (the body
+// keeps driving), not a fixed barrel (the body would have to turn), never infantry or aircraft; only in the attack
+// states 4 / 5 (an ordered or acquired attack; not Guarding).
+bool World::canFireOnTheMove(const Unit& u) const {
+    if (!fireOnTheMove_ || (u.state != UnitState::AttackingUnit && u.state != UnitState::AttackingBuilding)) return false;
+    const auto& t = unitTemplate(u);
+    return t.primaryWeaponUseBarrel && !t.isInfantry && !(u.flags & (kFixedBarrel | kFlying));
+}
+
+// UpdateUnit states 4 / 5 between tile centres (the original only calls MoveUnit there) with "Firing on the move": the
+// same target checks as AttackUnit / AttackBuilding; in range and reloaded, FireAt (turns the turret, fires once it
+// faces the target), else the turret just turns towards it. MoveUnit then leaves the turret alone (movement.cpp).
+// Called before MoveUnit; it never moves the unit or changes its state.
+void World::aimOnTheMove(Unit& u) {
+    if (u.enemyIndex == kNoIndex || u.enemySide < 0 || u.enemySide >= kMaxSides) return;
+    Side& s = sides_[u.enemySide];
+    int tx = 0, ty = 0, kind = 0;
+    bool inRange = false;
+    if (u.state == UnitState::AttackingUnit) {
+        const Unit& e = s.units[u.enemyIndex];
+        if (s.links[u.enemyIndex].kind != SlotKind::Unit || e.state == UnitState::Dead || e.blockToX >= width_ ||
+            e.blockToY >= height_)
+            return;
+        tx = px16(e.posX);
+        ty = px16(e.posY);
+        kind = 1;
+        inRange = canUnitAttackTile(u, e.blockFromX, e.blockFromY, false);
+    } else {
+        const Building& b = s.buildings[u.enemyIndex];
+        if (s.links[u.enemyIndex].kind != SlotKind::Building || b.state == 17) return;
+        int x = 0, y = 0;
+        closestBuildingTile(px16(u.posX) >> 5, px16(u.posY) >> 5, b, x, y);
+        tx = x * 32 + 16;
+        ty = y * 32 + 16;
+        kind = 2;
+        inRange = canUnitAttackTile(u, x, y, false);
+    }
+    if (inRange && u.reloadDelay == 0) {
+        fireAt(u, tx, ty, u.enemySide, u.enemyIndex, kind);
+        return;
+    }
+    rotateTurret(u, getFacing(px16(u.posX), px16(u.posY), tx, ty));
 }
 
 // AttackBuilding 0x496d10 (state 5). Engineers/saboteurs walk up to the building and
@@ -719,8 +774,8 @@ Unit* World::changeUnitOwner(int fromSide, int toSide, int index, bool keepState
     if (std::uint32_t* f = linearCellFlags(u.blockFromX, u.blockFromY)) release(*f);
     if (u.flags & kBlockToMarked)
         if (std::uint32_t* f = linearCellFlags(u.blockToX, u.blockToY)) release(*f);
-    const int ni = addUnit(toSide & 7, u.type, u.blockFromX & 0xff, u.blockFromY & 0xff, u.blockFromX & 0xff,
-                           u.blockFromY & 0xff);
+    const int ni = addUnit(toSide & 7, u.type, coords().t8(u.blockFromX), coords().t8(u.blockFromY), coords().t8(u.blockFromX),
+                           coords().t8(u.blockFromY));
     if (ni < 0) return nullptr;
     Unit& n = sides_[toSide & 7].units[static_cast<std::size_t>(ni)];
     const bool alive = n.alive;
@@ -849,7 +904,7 @@ void World::breakAlliance(int victimSide, int attackerSide) {  // 0x49f870
 // DamageTiles 0x49d2e0. Damage = trunc(base * (R - d) / R) with base = warhead% * damage / 100
 // and d the pixel distance (from the closest solid tile centre for buildings). Bullets above
 // 6 px (z > 0x60000) only hit flyers. Sides 0..7 in order, buildings before units.
-void World::damageTiles(int px, int py, std::int32_t z, int w, int side, int firer, bool deviate) {
+void World::damageTiles(int px, int py, std::int32_t z, int w, int side, int firer, bool deviate, int damageBonus) {
     const bool high = static_cast<std::uint32_t>(z) > 0x60000;
     if (!high) {  // a low hit on a growing spice bloom (stage 8..10) bursts it, no damage
         const int cx = static_cast<int>(static_cast<std::uint32_t>(px) >> 5), cy = static_cast<int>(static_cast<std::uint32_t>(py) >> 5);
@@ -869,6 +924,14 @@ void World::damageTiles(int px, int py, std::int32_t z, int w, int side, int fir
     if (!inBounds(tx, ty)) return;  // DebugFatal "out of range"; the original carries on
     const int attacker = static_cast<std::int8_t>(side);
     const int sideByte = side & 0xff;
+    const auto credit = veterancy_ && w != spiceWeapon ? veteranSource(attacker, firer) : VeteranSource{};
+    // Resolve direct hits once. The first casualty in a group can promote
+    // the source, but that must not change the rest of the same impact.
+    if (!veterancy_ || w == spiceWeapon) damageBonus = 0;
+    else if (damageBonus < 0) {
+        const Unit* source = unit(attacker, firer);
+        damageBonus = source ? veteranBonuses(*source).damage : 0;
+    }
     const double r = static_cast<double>(R);
     auto amount = [&](int armour, int dx, int dy, std::uint32_t& out) {
         if (std::abs(dx) >= static_cast<int>(R) || std::abs(dy) >= static_cast<int>(R)) return false;
@@ -876,6 +939,7 @@ void World::damageTiles(int px, int py, std::int32_t z, int w, int side, int fir
         if (!(d < r)) return false;
         const std::uint32_t base = static_cast<std::uint32_t>(warheadVersus(w, armour)) * weapon(w).damage / 100;
         out = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::trunc(static_cast<double>(base) * ((r - d) / r))));
+        if (damageBonus) out = veterancy::adjust(out, damageBonus);
         return true;
     };
     const int rInt = static_cast<int>(R);
@@ -916,6 +980,8 @@ void World::damageTiles(int px, int py, std::int32_t z, int w, int side, int fir
                 } else {
                     if (bt.specialBehavior != building_behaviour::kWall) mentat(vs, "BUILDINGLOST", true);
                     if (w != spiceWeapon) {
+                        if (veterancy_ && bt.specialBehavior != building_behaviour::kWall)
+                            creditDestruction(credit, vs, bt.costBuild);
                         if (attacker != -1 && diplomacy(vs, sideByte) == 2) breakAlliance(vs, sideByte);
                         b.attackerIndex = firer;
                         b.attackerSide = static_cast<std::uint8_t>(attacker);
@@ -943,6 +1009,7 @@ void World::damageTiles(int px, int py, std::int32_t z, int w, int side, int fir
             if (!ok) continue;
             std::uint32_t udmg = 0;
             if (!amount(ut.armorType, px - px16(u.posX), py - px16(u.posY), udmg)) continue;
+            if (u.experience) udmg = veterancy::adjust(udmg, -veteranBonuses(u).armour);
             const std::int32_t dmg = static_cast<std::int32_t>(udmg);
             u.flags = uf | kAttacked;
             if (dmg < u.health) {
@@ -975,6 +1042,8 @@ void World::damageTiles(int px, int py, std::int32_t z, int w, int side, int fir
                 }
             } else {
                 if (w != spiceWeapon) {
+                    if (veterancy_ && notWorm && ut.specialBehavior != behaviour::kFrigate)
+                        creditDestruction(credit, vs, ut.cost, &u);
                     if (attacker != -1 && diplomacy(vs, sideByte) == 2) breakAlliance(vs, sideByte);
                     u.attackerIndex = firer;
                     u.attackerSide = static_cast<std::uint8_t>(attacker);
@@ -1070,6 +1139,7 @@ void World::destroyUnit(Unit& u) {
 // tiles (hidden for 0/1 tick), debris bullets thrown from the art centre, state DEAD with a
 // 30 tick timer (UpdateBuilding state 17 releases survivors at 25 and removes it at 0).
 void World::destroyBuilding(Building& b, bool noSurvivors) {
+    dropFactory(b.side, b.index);
     b.selected = false;
     const auto& t = buildingTemplate(b);
     const auto& G = rules_.templates->bin.groupIds;

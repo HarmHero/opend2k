@@ -10,6 +10,7 @@
 
 #include "formats/colour_ramp.hpp"
 #include "game/lockstep.hpp"
+#include "game/map_policy.hpp"
 #include "net/net_session.hpp"
 #include "net/protocol.hpp"
 #include "net/transport.hpp"
@@ -68,6 +69,11 @@ struct LobbyPlayer {
     // Computer rows (team skirmish, protocol 20): `house` -1 = random (the original), `color` -1 = automatic, and the
     // AI difficulty 0..2 (-1 = the lobby's LobbySettings::difficulty).
     int difficulty = -1;
+    int aiCredits = -1;  // only editable by the host for computer players
+    // Large maps (docs/large-maps.md): the longest map side this player's game plays (game::playableMaxAt; 0 = a build
+    // that does not send it: 128). Defaults to this build's limit (device cap and enabled sizes; not the 3D preset yet).
+    int maxMapSide = game::playableMaxAt(game::MapLimits{}, game::kEnabledMapMax);
+    int mapLimit() const { return maxMapSide > 0 ? maxMapSide : game::kOriginalMapMax; }
 };
 
 // A player of the saved game the lobby loads (shown; the host's rows take these seats).
@@ -81,7 +87,11 @@ struct LobbySettings {
     LobbyMode mode = LobbyMode::Versus;
     std::string map = "2PLAY1.MAP";  // skirmish map file (MultiplayerMaps.ini)
     std::string mapTitle;            // shown
-    int maxPlayers = 2;              // the map's start positions (skirmish); the campaign: 4
+    int maxPlayers = 2;              // capacity, independent of the number of possible locations
+    int startCount = 0;              // actual flags on the chosen map, 0 when unknown
+    int startSlots() const { return startCount > 0 ? startCount : maxPlayers; }
+    int mapSide = 0;                 // the longer side of the host's map (large maps; 0 = unknown, an original map)
+    bool experimentalMap() const { return !loading() && mode != LobbyMode::CoopCampaign && mapSide > game::kByteMapMax; }
     // The host's content fingerprint of the map / mission and everything it loads (formats/content_manifest.hpp),
     // 0 = not checked. Every joiner computes its own (LobbyClient::setContentResolver) and the lobby shows who matches.
     std::uint64_t contentHash = 0;
@@ -113,12 +123,14 @@ struct LobbySettings {
     int techLevel = 7;
     std::uint32_t credits = 5000;
     int unitCount = 10;
+    int readyBases = 0;  // Skirmish start kit, independent of the army size (game/start_kit.hpp).
     int worms = 1;
     int difficulty = 1;  // the computer players' (and a co-op mission's) difficulty 0..2
     bool crates = false;
     game::CoopCutscenes cutscenes = game::CoopCutscenes::Together;  // co-op mission lobby rule "Cutscenes": Off / Each player / Together
     bool briefing = true;  // co-op mission lobby rule "Briefing before the mission": every player sees the briefing first
     std::uint32_t rules = 0;  // game::mp_rules bits
+    std::uint32_t rules2 = 0;  // game::mp_rules2 bits (the second word: "Building placement")
     int gameSpeed = 100;
     int inputDelay = 6;
     bool adaptiveDelay = true;  // the input delay follows the round trips (else inputDelay for the whole game)
@@ -202,6 +214,8 @@ bool lobbyHasEnemies(const LobbyState& s);
 // The file check of the human rows: the first player whose files are not the host's (row index, state), -1 = all same
 // (or nothing to check). The menu translates it; lobbyBlocker words it in English.
 int firstFilesProblem(const LobbyState& s, FilesState* what = nullptr);
+// First player unable to run this map, independent of Ready or file transfer.
+const LobbyPlayer* mapLimitProblem(const LobbyState& s);
 // The identity of what the host chose (mode, map / mission, campaign, fingerprint): a changed key means the players
 // must compute their fingerprint again.
 std::string contentKey(const LobbySettings& s);

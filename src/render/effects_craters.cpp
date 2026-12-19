@@ -1,4 +1,4 @@
-// Modern craters (Effects: Modern + Designed terrain, 2D and 3D): the terrain damage the
+// Modern craters (render/crater_decals.hpp: the designed terrain, 2D and 3D, any effects setting): the terrain damage the
 // simulation keeps per cell (cell +9, DamageTiles; the original draws crater sprite
 // (damage >> 4) + 16 * ((x + y) & 1) of the rock / sand set once it is above 0x10, see
 // MapRenderer::drawDecals) drawn as a soft, lit dent instead of the pixel-art sprite: same cells,
@@ -10,7 +10,7 @@
 // Variants 0-3 are sand craters (wide soft ejecta), 4-7 rock craters (smaller rim, rough
 // chipped walls, more chunks). Purely presentational.
 
-#include "render/effects.hpp"
+#include "render/crater_decals.hpp"
 
 #include "render/effects_internal.hpp"
 #include "render/map_renderer.hpp"
@@ -50,7 +50,13 @@ float fbm(float x, float y, std::uint32_t seed) {
 
 }  // namespace
 
-void Effects::buildCraterTexture() {
+CraterDecals::CraterDecals(SDL_Renderer* r) : r_(r) { buildTexture(); }
+
+CraterDecals::~CraterDecals() {
+    if (tex_) SDL_DestroyTexture(tex_);
+}
+
+void CraterDecals::buildTexture() {
     constexpr int N = kCraterCell, W = N * kCraterVariants, H = N * 2;
     std::vector<std::uint32_t> px(std::size_t(W) * H, 0);
     std::vector<float> hgt(std::size_t(N) * N), dd(std::size_t(N) * N), ang(std::size_t(N) * N);
@@ -158,16 +164,16 @@ void Effects::buildCraterTexture() {
             SDL_DestroySurface(sf);
         }
     }
-    craterTex_ = SDL_CreateTexture(r_, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, W, H);
-    if (craterTex_) {
-        SDL_UpdateTexture(craterTex_, nullptr, px.data(), W * 4);
-        SDL_SetTextureScaleMode(craterTex_, SDL_SCALEMODE_LINEAR);
-        SDL_SetTextureBlendMode(craterTex_, SDL_BLENDMODE_BLEND);
+    tex_ = SDL_CreateTexture(r_, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, W, H);
+    if (tex_) {
+        SDL_UpdateTexture(tex_, nullptr, px.data(), W * 4);
+        SDL_SetTextureScaleMode(tex_, SDL_SCALEMODE_LINEAR);
+        SDL_SetTextureBlendMode(tex_, SDL_BLENDMODE_BLEND);
     }
 }
 
-void Effects::craterDecals(const game::World& w, bool showShroud, int x0, int y0, int x1, int y1,
-                           std::vector<CraterDecal>& out) const {
+void CraterDecals::decals(const game::World& w, const TileAtlas* atlas, bool showShroud, int x0, int y0, int x1, int y1,
+                          std::vector<Decal>& out) const {
     out.clear();
     x0 = std::max(0, x0);
     y0 = std::max(0, y0);
@@ -186,7 +192,7 @@ void Effects::craterDecals(const game::World& w, bool showShroud, int x0, int y0
             const std::uint32_t hsh = hash32(std::uint32_t(x) * 92837111u ^ std::uint32_t(y) * 689287499u);
             const int level = c.damage >> 4;  // 1..15
             const float t = std::sqrt(float(level - 1) / 14.0f);
-            CraterDecal d;
+            Decal d;
             d.size = (rock ? 24.0f : 26.0f) + (rock ? 26.0f : 30.0f) * t;
             d.x = float(x * 32 + 16) + (float(hsh & 7) - 3.5f);
             d.y = float(y * 32 + 16) + (float((hsh >> 3) & 7) - 3.5f);
@@ -199,10 +205,10 @@ void Effects::craterDecals(const game::World& w, bool showShroud, int x0, int y0
             d.sv1 = 1 - 0.5f / (2 * kCraterCell);
             // Material colour of the cell (the designed terrain is colour-locked to the tile means).
             std::uint32_t m = rgba(206, 150, 96, 255);
-            if (craterAtlas_) {
+            if (atlas) {
                 int r = 0, g = 0, b = 0;
                 for (int k = 0; k < 9; ++k) {
-                    const std::uint32_t p = craterAtlas_->pixel(c.tile, 5 + (k % 3) * 11, 5 + (k / 3) * 11);
+                    const std::uint32_t p = atlas->pixel(c.tile, 5 + (k % 3) * 11, 5 + (k / 3) * 11);
                     r += int(p & 0xFF);
                     g += int((p >> 8) & 0xFF);
                     b += int((p >> 16) & 0xFF);
@@ -222,25 +228,24 @@ void Effects::craterDecals(const game::World& w, bool showShroud, int x0, int y0
         }
 }
 
-void Effects::drawCraters(const game::World& w, const TileAtlas& atlas, const Camera& cam, int x0, int y0, int x1,
-                          int y1, bool showShroud) {
-    if (!craterTex_) return;
-    craterAtlas_ = &atlas;
-    craterDecals(w, showShroud, x0 - 1, y0 - 1, x1 + 1, y1 + 1, craterScratch_);
-    if (craterScratch_.empty()) return;
+void CraterDecals::draw(const game::World& w, const TileAtlas& atlas, const Camera& cam, int x0, int y0, int x1, int y1,
+                        bool showShroud) {
+    if (!tex_) return;
+    decals(w, &atlas, showShroud, x0 - 1, y0 - 1, x1 + 1, y1 + 1, scratch_);
+    if (scratch_.empty()) return;
     const float z = cam.zoom, ox = std::round(cam.x * z), oy = std::round(cam.y * z);
     std::vector<SDL_Vertex> v;
-    v.reserve(craterScratch_.size() * 12);
-    auto put = [&](const CraterDecal& d, std::uint32_t c, float a, float u0, float v0, float u1, float v1) {
+    v.reserve(scratch_.size() * 12);
+    auto put = [&](const Decal& d, std::uint32_t c, float a, float u0, float v0, float u1, float v1) {
         const float sx = d.x * z - ox, sy = d.y * z - oy, h = d.size * 0.5f * z;
         const SDL_FColor col{float(c & 0xFF) / 255.0f, float((c >> 8) & 0xFF) / 255.0f, float((c >> 16) & 0xFF) / 255.0f, a};
         const SDL_Vertex p0{{sx - h, sy - h}, col, {u0, v0}}, p1{{sx + h, sy - h}, col, {u1, v0}};
         const SDL_Vertex p2{{sx + h, sy + h}, col, {u1, v1}}, p3{{sx - h, sy + h}, col, {u0, v1}};
         v.insert(v.end(), {p0, p1, p2, p0, p2, p3});
     };
-    for (const auto& d : craterScratch_) put(d, d.tint, 1.0f, d.u0, d.v0, d.u1, d.v1);
-    for (const auto& d : craterScratch_) put(d, 0xFFFFFFFFu, d.soot, d.u0, d.sv0, d.u1, d.sv1);
-    SDL_RenderGeometry(r_, craterTex_, v.data(), int(v.size()), nullptr, 0);
+    for (const auto& d : scratch_) put(d, d.tint, 1.0f, d.u0, d.v0, d.u1, d.v1);
+    for (const auto& d : scratch_) put(d, 0xFFFFFFFFu, d.soot, d.u0, d.sv0, d.u1, d.sv1);
+    SDL_RenderGeometry(r_, tex_, v.data(), int(v.size()), nullptr, 0);
 }
 
 }  // namespace d2k::render

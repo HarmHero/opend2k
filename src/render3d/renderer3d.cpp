@@ -1,7 +1,11 @@
 #include "render3d/renderer3d.hpp"
+
+#include "render/decor_props.hpp"
 #include "render/selection.hpp"
 #include "render/target_log.hpp"
 #include "render/cloak.hpp"
+#include "render/fog_fade.hpp"
+#include "render/fog_view.hpp"
 
 #include "render/side_colour.hpp"
 #include "game/random.hpp"
@@ -10,6 +14,7 @@
 #include "render/bloom.hpp"
 #include "render/frame_probe.hpp"
 #include "render/group_badge.hpp"
+#include "render/veterancy_ui.hpp"
 #include "render/hdr.hpp"
 #include "render/effects.hpp"
 #include "render/lighting.hpp"
@@ -59,7 +64,6 @@ bool stormRaymarchEnv() {
 namespace {
 
 constexpr std::uint32_t kInitialQuads = 8192;
-constexpr int kFrameDigitOne = 18;  // DATA.R16 group digits (17 + n, map_renderer.cpp): "1" = PRIMARY
 constexpr int kSpriteFloats = 19;  // pos3 anchor3 uv2 color4 params4 shadowPoint3
 constexpr float kHazeSpeed = 15.0f;
 constexpr const char* kDriftMode = "both";  // Sand drift: ribbons | ground | both (docs/3d-mode.md "Sand drift")    // Dust haze: world px per game second the veils drift
@@ -188,11 +192,15 @@ Renderer3D::~Renderer3D() {
     rel(white_);
     rel(clearMask_);
     rel(ring_);
+    rel(plume_);
     rel(blob_);
     rel(trackTex_);
     rel(shadowTex_);
     relb(terrainVB_);
     relb(terrainIB_);
+    relb(wormSand_.vb);
+    relb(wormSand_.ib);
+    if (sandTB_) SDL_ReleaseGPUTransferBuffer(dev_, sandTB_);
     relb(surroundVB_);
     relb(surroundIB_);
     rel(surroundTex_);
@@ -362,6 +370,7 @@ bool Renderer3D::init() {
     white_ = tex2d(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 1, 1);
     clearMask_ = tex2d(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 1, 1);
     ring_ = tex2d(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 64, 64);
+    plume_ = tex2d(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, sandworm::kCloudSide * sandworm::kCloudCount, sandworm::kCloudSide);
     blob_ = tex2d(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 32, 32);
     if (!white_ || !clearMask_ || !ring_ || !blob_) return false;
     {
@@ -495,10 +504,129 @@ Mat4 Renderer3D::fitLight(float mapW, float mapH, float& depthRange) const {
 void Renderer3D::setAtlas(render::TileAtlas& atlas) {
     if (atlas_ == &atlas) return;
     atlas_ = &atlas;
-    atlasDirty_ = true;
+    atlasDirty_ = radarDirty_ = true;
+}
+
+void Renderer3D::setDecor(const render::decor::Layer* layer) {
+    if (decor_ == layer) return;
+    decor_ = layer;
+    terrainBuilt_ = false;  // the guide's boulders and the clutter skip the prop cells
+    if (models_) models_->setDecor(layer);
+}
+
+void Renderer3D::releaseRadar() {
+    if (radarSdl_) SDL_DestroyTexture(radarSdl_);
+    radarSdl_ = nullptr;
+    for (auto** t : {&radarTex_, &radarMsaa_, &radarDepth_}) {
+        if (*t) SDL_ReleaseGPUTexture(dev_, *t);
+        *t = nullptr;
+    }
+    radarDirty_ = true;
+}
+
+// The minimap has a fixed north-up sun and an orthographic eye. Never sample
+// the main camera's shadows, point lights, decals, clutter, or units. A change
+// to the actual ground (e.g. harvested spice) refreshes both stereo eyes once.
+void Renderer3D::drawRadarTerrain(SDL_GPUCommandBuffer* cmd, int cellsW, int cellsH, bool designed) {
+    if (!terrainVB_ || !terrainIB_ || !terrainIndexCount_ || (!designed && (!tileArray_ || !tileMap_))) return;
+    const int n = std::clamp(768 / std::max(cellsW, cellsH), 3, 10);
+    const int w = cellsW * n, h = cellsH * n;
+    if (!radarSdl_ || radarSdl_->w != w || radarSdl_->h != h) {
+        releaseRadar();
+        SDL_GPUTextureCreateInfo ci{};
+        ci.type = SDL_GPU_TEXTURETYPE_2D;
+        ci.width = Uint32(w);
+        ci.height = Uint32(h);
+        ci.layer_count_or_depth = ci.num_levels = 1;
+        ci.format = colorFormat_;
+        ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        radarTex_ = SDL_CreateGPUTexture(dev_, &ci);
+        ci.sample_count = samples_;
+        if (samples_ != SDL_GPU_SAMPLECOUNT_1) {
+            ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+            radarMsaa_ = SDL_CreateGPUTexture(dev_, &ci);
+        }
+        ci.format = depthFormat_;
+        ci.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        radarDepth_ = SDL_CreateGPUTexture(dev_, &ci);
+        if (radarTex_) radarSdl_ = wrapScene(radarTex_, w, h);
+        if (!radarSdl_ || !radarDepth_ || (samples_ != SDL_GPU_SAMPLECOUNT_1 && !radarMsaa_)) {
+            releaseRadar();
+            return; // the tile atlas is still available
+        }
+    }
+    SDL_GPUColorTargetInfo ct{};
+    ct.texture = radarMsaa_ ? radarMsaa_ : radarTex_;
+    ct.resolve_texture = radarMsaa_ ? radarTex_ : nullptr;
+    ct.clear_color = {0, 0, 0, 1};
+    ct.load_op = SDL_GPU_LOADOP_CLEAR;
+    ct.store_op = radarMsaa_ ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
+    SDL_GPUDepthStencilTargetInfo dt{};
+    dt.texture = radarDepth_;
+    dt.clear_depth = 1;
+    dt.load_op = SDL_GPU_LOADOP_CLEAR;
+    dt.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    dt.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
+    if (!pass) return;
+    const float mapW = float(cellsW * 32), mapH = float(cellsH * 32);
+    const auto vp = orthoRH(0, mapW, -mapH, 0, 3000, 5000) *
+                    lookAt(Vec3{0, 4000, 0}, Vec3{0, 0, 0}, Vec3{0, 0, -1});
+    const Vec3 sun = normalize(Vec3{-.82f, .94f, -.62f});
+    const PointLightsU neutral;
+    if (designed) {
+        DesignedTerrain::Frame df;
+        df.viewProj = vp;
+        df.eye = {mapW * .5f, 4000, mapH * .5f};
+        df.sun = sun;
+        df.ambient = .46f;
+        df.diffuse = .78f;
+        df.fogStart = 1e8f;
+        df.fogEnd = 2e8f;
+        df.mapW = mapW;
+        df.mapH = mapH;
+        df.shroudOn = false;
+        df.bake = true;
+        df.shroud = clearMask_;
+        df.linearClamp = linearClamp_;
+        df.linearMirror = linearMirror_;
+        df.lightVP = vp;
+        df.shadowMap = shadowTex_;
+        df.shadowSampler = shadowSampler_;
+        df.lights = &neutral;
+        df.reimagined = terrain_.reimagined();
+        df.naturalGrade = gradeOn_;
+        df.photo = photoOn_;
+        drawCalls_ += designed_->draw(pass, cmd, terrainVB_, terrainIB_, terrainIndexCount_, df);
+    } else {
+        SDL_BindGPUGraphicsPipeline(pass, terrainPipe_);
+        bindLightGrid(pass, nullptr, lightFallback_, dev_);
+        TerrainVU tvu;
+        std::memcpy(tvu.viewProj, vp.m, sizeof tvu.viewProj);
+        SDL_PushGPUVertexUniformData(cmd, 0, &tvu, sizeof tvu);
+        TerrainFU tfu{{sun.x, sun.y, sun.z, 0}, {.46f, .78f, 1 / (.46f + .78f * sun.y), .42f},
+                      {}, {mapW * .5f, 4000, mapH * .5f, 1e8f}, {2e8f, mapW, mapH, 0}, {}, {}};
+        SDL_PushGPUFragmentUniformData(cmd, 0, &tfu, sizeof tfu);
+        SDL_PushGPUFragmentUniformData(cmd, 1, &neutral, sizeof neutral);
+        SDL_GPUBufferBinding vb{terrainVB_, 0}, ib{terrainIB_, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+        SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        SDL_GPUTextureSamplerBinding sb[] = {{tileArray_, tileSampler_}, {tileMap_, pointClamp_}, {clearMask_, linearClamp_},
+                                            {shadowTex_, shadowSampler_}};
+        SDL_BindGPUFragmentSamplers(pass, 0, sb, 4);
+        SDL_DrawGPUIndexedPrimitives(pass, terrainIndexCount_, 1, 0, 0, 0);
+        ++drawCalls_;
+    }
+    SDL_EndGPURenderPass(pass);
+    radarDirty_ = false;
+    radarGrade_ = gradeOn_;
+    radarPhoto_ = photoOn_;
+    ++radarRevision_;
 }
 
 void Renderer3D::releaseTargets() {
+    releaseRadar();
     for (SDL_Texture** t : {&sceneSdl_, &sceneSdl2_}) {
         if (*t) SDL_DestroyTexture(*t);
         *t = nullptr;
@@ -714,6 +842,7 @@ bool Renderer3D::cellHidden(int cx, int cy) const {
 }
 
 bool Renderer3D::buildingHidden(const game::Building& b) const {
+    if (frameWorld_ && render::fogHidesBuilding(*frameWorld_, b)) return true;  // (fog of war: never seen as it is)
     const auto& t = t_.bin.buildings[b.type];
     const int fw = std::max(1, int(t.artWidth) / 32), fh = std::max(1, int(t.artHeight) / 32);
     for (int y = 0; y < fh; ++y)
@@ -1099,6 +1228,11 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
     }
     flightSmoother().beginFrame(frameDt_);
     for (const game::Unit& g : ghosts_.units()) flightSmoother().adopt(std::uint32_t(g.side) << 16 | std::uint32_t(ghosts_.origIndex(std::size_t(&g - ghosts_.units().data()))), std::uint32_t(g.side) << 16 | std::uint32_t(g.index));
+    if (o.flyerFade)  // (large maps: FlyerFade's ghosts keep the smoothed flight of the craft they were)
+        for (std::size_t k = 0; k < o.flyerFade->ghosts().size(); ++k) {
+            const game::Unit& g = o.flyerFade->ghosts()[k];
+            flightSmoother().adopt(std::uint32_t(g.side) << 16 | std::uint32_t(o.flyerFade->origIndex(k)), std::uint32_t(g.side) << 16 | std::uint32_t(g.index));
+        }
     infScale_ = o.infantryScale;
     infSprites_ = o.infantrySprites;
     fx_ = o.effects;
@@ -1106,13 +1240,13 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
     lenses_.clear();
     // Decals first, in the 2D draw order: craters, building bases, crates, buildings (sorted like
     // AddToDisplayList 0x42aa90), then unit shadows, silhouettes and selection rings.
-    // Modern effects on the designed terrain: modern craters (same cells and damage levels,
-    // render/effects_craters.cpp) instead of the original crater sprites.
-    const bool modernCraters = o.effects && o.effects->craterTexture() && designedTerrainActive();
+    // The designed terrain: modern craters (same cells and damage levels, render/crater_decals.hpp) instead of the
+    // original crater sprites, whatever the effects setting (their own sand / rock pixels do not match this ground).
+    const bool modernCraters = o.craters && o.craters->texture() && designedTerrainActive();
     if (modernCraters) {
-        std::vector<render::Effects::CraterDecal> craters;
-        o.effects->craterDecals(w, o.showShroud, 0, 0, w.width(), w.height(), craters);
-        if (SDL_GPUTexture* ct = tex(o.effects->craterTexture())) {
+        std::vector<render::CraterDecals::Decal> craters;
+        o.craters->decals(w, atlas_, o.showShroud, 0, 0, w.width(), w.height(), craters);
+        if (SDL_GPUTexture* ct = tex(o.craters->texture())) {
             for (const auto& d : craters) {
                 const float h = d.size * 0.5f;
                 groundQuad(ct, d.x, d.y, h, h, 0, kAlpha, float(d.tint & 0xFF) / 255.0f, float((d.tint >> 8) & 0xFF) / 255.0f,
@@ -1148,7 +1282,7 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
             if (t.buildingArt < 0 || t.buildingArt >= formats::kMaxBuildingArt || (bld.flags & 0x100000)) continue;
             if ((bld.flags & 0x6) && bld.buildupCounter / 3 < t.buildupFramesToShow) continue;
             const int house = render::sideColour(w, side.id);
-            const int first = t_.buildingArtFirstFrame[t.buildingArt];
+            const int first = buildingFirstFrame(w, bld);
             const int n = t_.bin.buildingArtDirections[t.buildingArt];
             int frame = first;
             const char* bn = t_.bin.buildingNames[bld.type];
@@ -1194,23 +1328,42 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
         decal(originalObjects() ? originalSprites_->get(102 + c.image, -1) : sprite(102 + c.image, -1), false, float(c.x * 32),
               float(c.y * 32), kAlpha);
     }
+    // The fog of war's fades (render/fog_fade.hpp): the cards pushed for one object get its alpha (shadow decals too).
+    const render::FogFade* fogFade = render::currentFogFade();
+    auto faded = [&](float a, auto&& push) {
+        const std::size_t n = insts_.size();
+        push();
+        if (a < 1.0f)
+            for (std::size_t k = n; k < insts_.size(); ++k) insts_[k].a *= a;
+    };
     {
-        struct Entry { int key; int order; const game::Building* b; };
+        struct Entry { int key; int order; const game::Building* b; float a = 1; };
         std::vector<Entry> list;
         int order = 0;
+        auto spriteOnly = [&](const game::Building& b) { return !(models_ && models_->active() && models_->hasBuildingModel(b.type)); };
+        auto push = [&](const game::Building& b, float a) {
+            const auto& t = t_.bin.buildings[b.type];
+            int key = b.tileY * 32 + t.artHeight;
+            if (t.flags & 0x200000) key -= 32;
+            list.push_back({key, order++, &b, a});
+        };
         for (const auto& side : w.sides())
             for (int bi = side.firstBuilding; bi >= 0; bi = side.nextObject(bi)) {
                 const auto& b = side.buildings[bi];
                 if (!b.alive || buildingHidden(b)) continue;
-                if (models_ && models_->active() && models_->hasBuildingModel(b.type)) continue;  // drawn by the model pass
-                const auto& t = t_.bin.buildings[b.type];
-                int key = b.tileY * 32 + t.artHeight;
-                if (t.flags & 0x200000) key -= 32;
-                list.push_back({key, order++, &b});
+                if (!spriteOnly(b)) continue;  // drawn by the model pass
+                push(b, render::fogBuildingAlpha(b));
             }
+        if (const game::FogOfWar* fog = render::currentFog())  // remembered as last seen, gone out of sight (as the model pass)
+            for (const game::Building& g : fog->ghosts())
+                if (spriteOnly(g)) push(g, 1.0f);
+        if (fogFade)  // remembered ones seen gone: dissolving
+            for (const auto& fb : fogFade->fadingBuildings())
+                if (spriteOnly(fb.b) && fb.alpha > 0.0f) push(fb.b, fb.alpha);
         std::sort(list.begin(), list.end(),
                   [](const Entry& a, const Entry& b) { return a.key != b.key ? a.key < b.key : a.order > b.order; });
-        for (const auto& e : list) addBuilding(w, *e.b);
+        for (const auto& e : list)
+            if (e.a > 0.0f) faded(e.a, [&] { addBuilding(w, *e.b); });
     }
     // Units (ground units, infantry drawn behind vehicles too): billboards + ground shadows.
     for (const auto& side : w.sides())
@@ -1219,8 +1372,17 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
             if (!u.alive || (u.flags & 0x200140) || render::fxHideUnits()) continue;
             if (pointHidden(float(game::fixToPixel(u.posX)), float(game::fixToPixel(u.posY)))) continue;
             if (models_ && models_->active() && models_->hasUnitModel(u.type)) continue;  // drawn by the model pass
-            addUnit(w, u, o);
+            if (breaches_.replaces(u, w.gameTicks())) continue;
+            if (const float a = render::fogUnitAlpha(u); a > 0.0f) faded(a, [&] { addUnit(w, u, o); });
         }
+    if (fogFade && !render::fxHideUnits())  // fog of war: units gone out of sight, frozen where last seen, fading out
+        for (const game::Unit& g : fogFade->ghosts()) {
+            if (g.flags & 0x140) continue;  // (flyers: addFlyers)
+            if (pointHidden(float(game::fixToPixel(g.posX)), float(game::fixToPixel(g.posY)))) continue;
+            if (models_ && models_->active() && models_->hasUnitModel(g.type)) continue;  // drawn by the model pass
+            if (const float a = fogFade->unitAlpha(g); a > 0.0f) faded(a, [&] { addUnit(w, g, o); });
+        }
+    flyerFade_ = o.flyerFade;
     addFlyers(w);
     noteAirborne(w);
     // Explosions (Blitexplosions 0x4282f0): billboards at their height; modes as the 2D blit.
@@ -1232,6 +1394,7 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
                 const auto& e = side.explosions[i];
                 if (!e.alive || (e.flags & (kHidden | kBlinkOff)) || e.flags & 0x800) continue;
                 if (e.type < 0 || e.type >= formats::kMaxExplosions) continue;
+                if (o.effects && o.effects->wormMaw(e.type) && breaches_.replaces(e)) continue;
                 if (o.effects && o.effects->replacesExplosion(e.type)) continue;  // Modern draws its own
                 const int house = (e.flags & 0x8) ? render::sideColour(w, side.id) : -1;
                 const int frame = t_.animationArtFirstFrame[e.type] + e.frame;
@@ -1292,9 +1455,14 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
                           (b.flags & kAdditive) ? kAdd : kAlpha, 1, 0, 14);
             }
     }
+    wormMesh_.clear();
+    breachArcs_.clear();
+    breachLights_.clear();
+    carriedLamps_.clear();
+    if (!breaches_.active().empty()) addSandworms(w, o);
     if (o.effects) addEffects(*o.effects);
     if (o.lamps) addLampFlares(*o.lamps);
-    if (o.lamps && o.lamps->softBeams() && o.light) {
+    if (o.lamps && (o.lamps->softBeams() || !carriedLamps_.empty()) && o.light) {
         // The shafts show at dusk and night only (the lamps' strength: day 0.12, dawn / dusk 0.3 / 0.6, night 1).
         const float x = std::clamp((o.light->lamps - 0.25f) / 0.65f, 0.0f, 1.0f);
         if (x > 0) addHeadlightBeams(*o.lamps, x * x * (3 - 2 * x), double(w.gameTicks()) / 20.0);
@@ -1316,22 +1484,69 @@ void Renderer3D::collect(const game::World& w, const Options& o) {
                     const float h = std::max(16.0f, models_->buildingModelHeight(b.type)) + 10.0f;
                     billboard(icon, cx, cy, h, -icon->frame->width / 2.0f, -icon->frame->height / 2.0f, kAlpha, 1, 0, 40);
                 }
-    if (o.wildlife) {
+    if (o.wildlife || !wormMesh_.idx.empty()) {
         render::FrameProbe::Scope ps("3dWildlife");
-        addWildlife(w, *o.wildlife, o.shadowMap);
+        addWildlife(w, o.wildlife, o.shadowMap);
+    }
+    // Settings::softMapEdge (Nixon, Discord; the PS1 version's vignette): without the world beyond the map, the map's
+    // outermost cells fade to black over 48 px instead of ending at a hard line - bands laid on the relief, in pieces
+    // short enough to follow it.
+    if (o.softMapEdge && !surround_.valid()) {
+        constexpr int kBands = 6;
+        constexpr float kBand = 8.0f, kPiece = 128.0f;
+        const float W = float(w.width() * 32), H = float(w.height() * 32);
+        for (int k = 0; k < kBands; ++k) {
+            const float t = (float(k) + 0.5f) / float(kBands);
+            const float a = 0.85f * std::pow(1.0f - t, 1.6f);
+            const float in = float(k) * kBand;
+            for (float s = 0; s < W; s += kPiece) {
+                const float len = std::min(kPiece, W - s);
+                decalTex(white_, s, in, len, kBand, kAlpha, -1, 0, 0, 0, a);               // north
+                decalTex(white_, s, H - in - kBand, len, kBand, kAlpha, -1, 0, 0, 0, a);   // south
+            }
+            for (float s = (float(k) + 1) * kBand; s < H - (float(k) + 1) * kBand; s += kPiece) {
+                const float len = std::min(kPiece, H - (float(k) + 1) * kBand - s);  // (the corners: the rows above)
+                decalTex(white_, in, s, kBand, len, kAlpha, -1, 0, 0, 0, a);               // west
+                decalTex(white_, W - in - kBand, s, kBand, len, kAlpha, -1, 0, 0, 0, a);   // east
+            }
+        }
     }
     // Selection rings (decals) under selected units; buildings get a footprint frame.
     for (int si = 0; si < game::kMaxSides; ++si) {
         const auto& side = w.sides()[std::size_t(si)];
         const bool own = si == o.playerSide;
         const float cr = own ? 0.55f : 1.0f, cg = own ? 1.0f : 0.35f, cb = own ? 0.6f : 0.3f;
+        // Settings::infantryHalo (Module, Discord): every visible soldier stands in a soft ring of his house colour.
+        float hr = 1, hg = 1, hb = 1;
+        if (o.infantryHalo && o.colours) {
+            int row = render::sideColour(w, si);
+            if (row < 0 || row >= formats::kColourRows) row = 0;
+            const formats::Rgba c = (*o.colours)[std::size_t(row)][8];
+            hr = float(c & 0xFF) / 255.0f, hg = float((c >> 8) & 0xFF) / 255.0f, hb = float((c >> 16) & 0xFF) / 255.0f;
+        }
         for (int ui = side.firstUnit; ui >= 0; ui = side.nextObject(ui)) {
             const auto& u = side.units[ui];
-            if (!u.alive || !u.selected || (u.flags & 0x200000)) continue;
+            const bool inf = t_.bin.units[u.type].isInfantry != 0;
+            const bool halo = o.infantryHalo && inf && u.alive && u.state != game::UnitState::Dead && !(u.flags & 0x1200140) &&
+                              (!(u.flags & 0x4) || own);
+            if (!u.alive || (!u.selected && !halo) || (u.flags & 0x200000)) continue;
             const float gx = float(u.posX) / 65536.0f, gy = float(u.posY) / 65536.0f;
             if (pointHidden(gx, gy)) continue;
-            const float r = t_.bin.units[u.type].isInfantry ? 11.0f * infScale_ : 18.0f;  // (infantry size)
+            if (halo) {  // (a little inside the selection ring; two rings: a soft band)
+                for (const float k : {7.5f, 9.0f}) {
+                    const float r = k * infScale_;
+                    decalTex(ring_, gx - r, gy - r, 2 * r, 2 * r, kAlpha, -1, hr, hg, hb, own ? 0.55f : 0.42f);
+                }
+            }
+            if (!u.selected) continue;
+            const float r = inf ? 11.0f * infScale_ : 18.0f;  // (infantry size)
             decalTex(ring_, gx - r, gy - r, 2 * r, 2 * r, kAlpha, -1, cr, cg, cb, 0.95f);
+            if (o.boldSelection) {  // Settings::boldSelection (CTLN7, Discord): a second, dark ring just outside
+                const float r2 = r * 1.1f;
+                decalTex(ring_, gx - r2, gy - r2, 2 * r2, 2 * r2, kAlpha, -1, 0, 0, 0, 0.55f);
+                const float r3 = r * 0.93f;
+                decalTex(ring_, gx - r3, gy - r3, 2 * r3, 2 * r3, kAlpha, -1, cr, cg, cb, 0.8f);
+            }
         }
         for (int bi = side.firstBuilding; bi >= 0; bi = side.nextObject(bi)) {
             const auto& b = side.buildings[bi];
@@ -1574,7 +1789,7 @@ void Renderer3D::addEffects(const render::Effects& fx) {
     if (FX::hideParticles()) return;  // D2K_FX_HIDE (measurements)
     // The projected centre line includes both terrain and arc height. Leave the actual
     // endpoints in world space so the depth buffer and both stereo eyes see one channel.
-    for (const auto& c : fx.wormChannels()) {
+    auto channel = [&](const render::wormsign::Channel& c) {
         std::array<Vec3, render::wormsign::kSegments + 1> world;
         auto project = [&](const render::wormsign::Point& p, int j) {
             world[j] = {p.x, terrain_.height(p.x, p.y) + p.z, p.y};
@@ -1616,7 +1831,9 @@ void Renderer3D::addEffects(const render::Effects& fx) {
             half(x, y, x + left, y + right, middle, bottom);
         };
         render::wormsign::ribbon(c, project, strip);
-    }
+    };
+    for (const auto& c : fx.wormChannels()) channel(c);
+    for (const auto& c : breachArcs_) channel(c);
     for (const auto& p : fx.beams()) one(p);
     for (const auto& p : fx.particles()) one(p);
 }
@@ -1662,6 +1879,7 @@ void Renderer3D::buildPointLights(const Options& o, int viewW, int viewH, SDL_GP
     // The cinematic particles' fireballs (Reimagined): as brief and strong as the effect lights.
     cineLights_.clear();
     if (cineActive_) cine_->lights(cineLights_);
+    cineLights_.insert(cineLights_.end(), breachLights_.begin(), breachLights_.end());
     for (int i = 0; i < int(cineLights_.size()); ++i) {
         const auto& l = cineLights_[std::size_t(i)];
         if (pointHidden(l.x, l.y)) continue;
@@ -1673,7 +1891,7 @@ void Renderer3D::buildPointLights(const Options& o, int viewW, int viewH, SDL_GP
     // Lamps of the time of day (render/scene_lights.*).
     static thread_local std::vector<render::Lamp> merged;
     merged.clear();
-    const bool lampsOn = o.lamps && !o.lamps->lamps().empty();
+    const bool lampsOn = o.lamps && (!o.lamps->lamps().empty() || !carriedLamps_.empty());
     if (lampsOn) {
         const auto& src = o.lamps->lamps();
         if (int(src.size()) + int(lightCand_.size()) <= budget * 2) {
@@ -1709,13 +1927,17 @@ void Renderer3D::buildPointLights(const Options& o, int viewW, int viewH, SDL_GP
                 weight.push_back(std::max(1e-3f, l.a));
             }
         }
+        // Lights on a rising vehicle have their own elevation and full aim.
+        // Never merge them with a lamp on the road directly below.
+        merged.insert(merged.end(), carriedLamps_.begin(), carriedLamps_.end());
         for (int i = 0; i < int(merged.size()); ++i) {
             const auto& l = merged[std::size_t(i)];
             if (pointHidden(l.x, l.y)) continue;
             // A cone's light lies ahead of the lamp: its middle; a pool around its point.
             const bool cone = l.kind == render::Lamp::Cone;
             const float cx = cone ? l.x + l.dirX * l.reach * 0.5f : l.x, cy = cone ? l.y + l.dirY * l.reach * 0.5f : l.y;
-            const float cov = coverage(Vec3{cx, terrain_.height(cx, cy) + l.z, cy}, l.reach * 0.6f);
+            const float y = l.worldAim ? terrain_.height(l.x, l.y) + l.z + l.dirZ * l.reach * 0.5f : terrain_.height(cx, cy) + l.z;
+            const float cov = coverage(Vec3{cx, y, cy}, l.reach * 0.6f);
             if (cov <= 0) continue;
             lightCand_.push_back({l.priority * l.a * std::sqrt(cov) * l.reach, 1, i});
         }
@@ -1782,7 +2004,8 @@ void Renderer3D::buildPointLights(const Options& o, int viewW, int viewH, SDL_GP
                 // reaches the ground near its far end), a wider cone over which the light fades smoothly, thinning
                 // with the distance from the lamps - bright at the vehicle, no rim, bumps facing it catch the light.
                 const float ahead = l.reach * 0.9f;  // (+ the hull's pitch: the lamps' own axis)
-                const Vec3 d = normalize(Vec3{l.dirX * ahead, -l.z - 1 + l.dirZ * ahead, l.dirY * ahead});
+                const Vec3 d = l.worldAim ? Vec3{l.dirX, l.dirZ, l.dirY} :
+                               normalize(Vec3{l.dirX * ahead, -l.z - 1 + l.dirZ * ahead, l.dirY * ahead});
                 g.posRadius[0] = l.x;
                 g.posRadius[1] = gh + l.z + 1;
                 g.posRadius[2] = l.y;
@@ -1800,7 +2023,8 @@ void Renderer3D::buildPointLights(const Options& o, int viewW, int viewH, SDL_GP
             } else if (l.kind == render::Lamp::Cone) {
                 // A beam from the lamp, tilted down to reach the ground about half way along it.
                 const float ahead = l.reach * 0.5f;
-                const Vec3 d = normalize(Vec3{l.dirX * ahead, -l.z - 2 + l.dirZ * ahead, l.dirY * ahead});
+                const Vec3 d = l.worldAim ? Vec3{l.dirX, l.dirZ, l.dirY} :
+                               normalize(Vec3{l.dirX * ahead, -l.z - 2 + l.dirZ * ahead, l.dirY * ahead});
                 g.posRadius[0] = l.x;
                 g.posRadius[1] = gh + l.z + 2;
                 g.posRadius[2] = l.y;
@@ -1872,16 +2096,20 @@ void Renderer3D::addHeadlightBeams(const render::SceneLights& l, float strength,
     cand.clear();
     const CameraPose& pose = cam_.pose();
     const float vw = float(cam_.viewW()), vh = float(cam_.viewH());
-    for (const render::Lamp& lp : l.lamps()) {
-        if (lp.kind != render::Lamp::Cone || !lp.soft || lp.a < 0.02f || pointHidden(lp.x, lp.y)) continue;
+    auto consider = [&](const render::Lamp& lp) {
+        if (lp.kind != render::Lamp::Cone || (!lp.soft && !lp.worldAim) || lp.a < 0.02f || pointHidden(lp.x, lp.y)) return;
         const float mx = lp.x + lp.dirX * lp.reach * 0.5f, my = lp.y + lp.dirY * lp.reach * 0.5f;
         float sx = 0, sy = 0;
-        const Vec3 mid{mx, terrain_.height(mx, my) + lp.z, my};
-        if (!cam_.project(mid, sx, sy)) continue;
+        const float y = lp.worldAim ? terrain_.height(lp.x, lp.y) + lp.z + lp.dirZ * lp.reach * 0.5f : terrain_.height(mx, my) + lp.z;
+        const Vec3 mid{mx, y, my};
+        if (!cam_.project(mid, sx, sy)) return;
         const float m = lp.reach * 0.6f * cam_.pixelsPerUnit(std::max(1.0f, cam_.depthOf(mid))) + 8 + cullMarginPx_;
-        if (sx < -m || sy < -m || sx > vw + m || sy > vh + m) continue;
+        if (sx < -m || sy < -m || sx > vw + m || sy > vh + m) return;
         cand.push_back({&lp, (mx - pose.cx) * (mx - pose.cx) + (my - pose.cy) * (my - pose.cy)});
-    }
+    };
+    if (l.softBeams())
+        for (const auto& lp : l.lamps()) consider(lp);
+    for (const auto& lp : carriedLamps_) consider(lp);
     if (cand.empty()) return;
     const std::size_t cap = std::size_t(std::max(1.0f, kMaxBeams));
     float fadeFrom = 1e30f, fadeTo = 1e30f;  // squared distances: the beams past fadeFrom fade out by fadeTo
@@ -1897,13 +2125,16 @@ void Renderer3D::addHeadlightBeams(const render::SceneLights& l, float strength,
     for (const Cand& c : cand) {
         const render::Lamp& lp = *c.l;
         float k = strength * std::min(1.0f, lp.a) * 0.85f * gainEnv;
+        // The dust thrown off a breach catches even a warm beam as it lifts.
+        if (!lp.soft) k *= 0.88f * std::clamp((lp.z - 8) / 22, 0.0f, 1.0f);
         if (c.d2 > fadeFrom) k *= std::clamp((fadeTo - c.d2) / std::max(1.0f, fadeTo - fadeFrom), 0.0f, 1.0f);
         if (k < 0.004f) continue;
         const float len = lp.reach * 0.95f;
         const Vec3 p0{lp.x, terrain_.height(lp.x, lp.y) + lp.z, lp.y};
         const float ex = lp.x + lp.dirX * len, ey = lp.y + lp.dirY * len;
         // (the hull pitched up / down lifts / lowers the far end: the lamps' own axis)
-        const Vec3 p1{ex, terrain_.height(ex, ey) + std::max(1.5f, lp.z * 0.3f + lp.dirZ * len * 0.5f), ey};
+        const Vec3 p1{ex, lp.worldAim ? p0.y + lp.dirZ * len :
+                          terrain_.height(ex, ey) + std::max(1.5f, lp.z * 0.3f + lp.dirZ * len * 0.5f), ey};
         const Vec3 axis = p1 - p0;
         const float al = length(axis);
         if (al < 4) continue;
@@ -2036,10 +2267,26 @@ void Renderer3D::addLampFlares(const render::SceneLights& l) {
                            : f.air && frameShroud_ && shroud_ ? shroud_->flyerFade(f.x, f.y) : 1.0f;
         if (fade <= 0) continue;
         const Vec3 base{f.x, terrain_.height(f.x, f.y) + f.z, f.y};
+        // Pulling the quad forward can put a hidden lens on the roof. Only fade
+        // the billboard. The actual headlight beam still lights the road ahead.
+        float alpha = std::min(1.0f, f.a) * fade;
+        if (f.directional()) {
+            const Vec3 v = normalize(cam_.eye() - base);
+            alpha *= f.visibleFrom(v.x, v.z, v.y);
+            if (alpha <= 0) continue;
+        }
         const float s = f.size * 2;
-        pushBillboard(t, base, -s * 0.5f, -s * 0.5f, s, s, 0, kAdd, f.r, f.g, f.b, std::min(1.0f, f.a) * fade, 0, f.pull,
+        pushBillboard(t, base, -s * 0.5f, -s * 0.5f, s, s, 0, kAdd, f.r, f.g, f.b, alpha, 0, f.pull,
                       f.x - s * 0.5f, f.y - f.z - s * 0.5f, false);
     }
+}
+
+int Renderer3D::buildingFirstFrame(const game::World& w, const game::Building& bld) const {
+    const int first = t_.buildingArtFirstFrame[t_.bin.buildings[bld.type].buildingArt];
+    const auto* pack = sprites_.artPack();
+    if (!pack || originalObjects()) return first;
+    const auto& name = t_.bin.buildingNames[bld.type];
+    return first + pack->buildingVariant(first, w.sides()[bld.side].house, {name, strnlen(name, sizeof name)});
 }
 
 void Renderer3D::addBuilding(const game::World& w, const game::Building& bld) {
@@ -2057,7 +2304,7 @@ void Renderer3D::addBuilding(const game::World& w, const game::Building& bld) {
         return sb == 14 || sb == 16;
     };
     static constexpr int kWallFrameMapping[16] = {0, 2, 3, 12, 1, 6, 11, 7, 4, 13, 5, 9, 15, 10, 8, 14};
-    const int first = t_.buildingArtFirstFrame[b.buildingArt];
+    const int first = buildingFirstFrame(w, bld);
     const int n = t_.bin.buildingArtDirections[b.buildingArt];
     int f = 0, wallFrame = 0;
     if (b.specialBehavior == 14 || b.specialBehavior == 16) {
@@ -2294,6 +2541,11 @@ void Renderer3D::addUnit(const game::World& w, const game::Unit& unit, const Opt
         ~CardScale() { s = 1; }
     } cardScale{cardScale_};
     if (u.isInfantry) cardScale_ = infScale_, cardPivotX_ = gx, cardPivotY_ = gy + render::MapRenderer::kInfantryFootY;
+    const auto vehicleFrame = [&](int frame) {
+        const auto* pack = sprites_.artPack();
+        return pack && !u.isInfantry && !originalObjects()
+            ? pack->vehicleFrame(frame, w.sides()[unit.side].house, t_.bin.unitNames[unit.type]) : frame;
+    };
     if (u.unitArt >= 0 && u.unitArt < formats::kMaxUnitArt) {
         const int dirs = t_.bin.unitArtDirectionFrames[u.unitArt];
         const int base = t_.unitArtFirstFrame[u.unitArt] + unit.animFrame * dirs;
@@ -2310,6 +2562,8 @@ void Renderer3D::addUnit(const game::World& w, const game::Unit& unit, const Opt
             rot = 0;
         }
         const char* un = t_.bin.unitNames[unit.type];
+        frame = vehicleFrame(frame);
+        shadowFrame = vehicleFrame(shadowFrame);
         if (const render::Sprite* sh = objectSprite(shadowFrame, house, "unit", unit.type, un); sh && sh->shadow && alpha >= 1)
             decal(sh, true, gx - sh->frame->x, gy - sh->frame->y, kMul);
         if (const render::Sprite* sp = objectSprite(frame, house, "unit", unit.type, un))
@@ -2321,7 +2575,7 @@ void Renderer3D::addUnit(const game::World& w, const game::Unit& unit, const Opt
         float rot = 0;
         if (vis) eased(vis->turret, f32, rot);
         if (t_.bin.unitArtDirectionFrames[u.barrelArt] != 32) rot = 0;
-        const int frame = t_.unitArtFirstFrame[u.barrelArt] + u.directionFrames[(f32 - yawSteps_) & 31];
+        const int frame = vehicleFrame(t_.unitArtFirstFrame[u.barrelArt] + u.directionFrames[(f32 - yawSteps_) & 31]);
         if (const render::Sprite* sp = objectSprite(frame, house, "unit turret", unit.type, t_.bin.unitNames[unit.type]))
             billboard(sp, gx + kickX, gy + kickY, z + deck, -float(sp->frame->x), -float(sp->frame->y), kAlpha, alpha, flash,
                       0.5f + deckBias, 1, 1, 1, rot);
@@ -2352,6 +2606,9 @@ void Renderer3D::addFlyers(const game::World& w) {
         const bool beyondMap = stormBeyond3d_ && shroud_ && !frameWorld_->inBounds(int(std::floor(gx / 32)), int(std::floor(gy / 32)));
         const float beyondFade = beyondMap ? shroud_->flyerFadeBeyond(gx, gy, float(w.width() * 32), float(w.height() * 32)) : 1.0f;
         if (beyondMap ? beyondFade <= 0.0f : pointHidden(gx, gy)) return;
+        // Large maps: a flight's start / end fades (render/flyer_fade.hpp; the model flyers: ModelRenderer::collect).
+        const float largeFade = (flyerFade_ ? flyerFade_->alpha(u.side, u.index) : 1.0f) * render::fogUnitAlpha(u);  // (+ fog of war)
+        if (largeFade <= 0.0f) return;
         if (models_ && models_->active() && models_->hasUnitModel(u.type)) {
             // A model carrier's cargo without a model (Infantry: original sprites) hangs under it as a card.
             if (infSprites_ && (u.flags & 0x20000000) && !(dhLift >= 0)) {
@@ -2379,7 +2636,7 @@ void Renderer3D::addFlyers(const game::World& w) {
                     v[k].a *= fade;  // (its shadow decal too)
                 }
             }
-        } airMark{insts_, insts_.size(), beyondFade};
+        } airMark{insts_, insts_.size(), beyondFade * largeFade};
         const char* fn = t_.bin.unitNames[u.type];
         const render::Sprite* body = objectSprite(frameOf(u.type, u.animFrame, u.facing - yawSteps_), render::sideColour(w, side.id), "flyer", u.type, fn);
         if (!body) return;
@@ -2407,6 +2664,12 @@ void Renderer3D::addFlyers(const game::World& w) {
     // Ghosts (FlyerGhosts): craft the simulation removed beyond the map, flown on until the storm has faded them out.
     for (const game::Unit& g : ghosts_.units())
         if (g.side >= 0 && g.side < int(w.sides().size())) one(w.sides()[std::size_t(g.side)], g);
+    if (flyerFade_)  // large maps: leaving flyers the simulation removed, flown on while they fade out
+        for (const game::Unit& g : flyerFade_->ghosts())
+            if (g.side >= 0 && g.side < int(w.sides().size())) one(w.sides()[std::size_t(g.side)], g);
+    if (const render::FogFade* ff = render::currentFogFade())  // fog of war: flyers gone out of sight, frozen, fading out
+        for (const game::Unit& g : ff->ghosts())
+            if ((g.flags & 0x140) && g.side >= 0 && g.side < int(w.sides().size())) one(w.sides()[std::size_t(g.side)], g);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2536,6 +2799,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
         const TerrainGuide* guide = nullptr;
         if (designed) {
             designed_->setStyle(style);
+            designed_->setPropMask(decor_ && !decor_->empty() ? &decor_->propMask() : nullptr);
             guide = designed_->prepareGuide(w, atlas_, o.reimagined);
         }
         // The faithful terrain is lit from the south-west (like the original tiles and its 2D bake).
@@ -2604,7 +2868,11 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
             ++hazeGroundGen_;
         ++hazeGroundGen_;
         }
-        if (designed) designed_->update(w);
+        if (designed) {
+            radarChanged_.clear();
+            designed_->update(w, radarSdl_ ? &radarChanged_ : nullptr);
+            if (!radarChanged_.empty()) radarDirty_ = true;
+        }
     }
     gradeOn_ = gradeWant && terrain_.reimagined();
     // Photo terrain (docs/3d-mode.md "Photo terrain"): on a Reimagined terrain with the setting and the pack.
@@ -2664,6 +2932,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
     }
     clutterOn_ = clutterOn_ && clutter_;
     if (clutterOn_ && (clutterGen_ != terrainGen_ || clutterDetail_ != o.groundDetail)) {
+        clutter_->setPropMask(decor_ && !decor_->empty() ? &decor_->propMask() : nullptr);
         clutter_->build(w, terrain_, *designed_, o.groundDetail >= 2 ? 1.0f : 0.5f);
         clutterGen_ = terrainGen_;
         clutterDetail_ = o.groundDetail;
@@ -2806,7 +3075,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
     lamps_ = o.lamps;
     // Cinematic particles (Reimagined + Modern effects; docs/3d-mode.md "Reimagined"). Known before collect():
     // the Modern effects' blast sprites they redraw are skipped there (addEffects).
-    const bool cinematic = o.reimagined && o.effects;
+    const bool cinematic = o.modelEffects && o.effects;
     if (cinematic && !cine_ && !cineFailed_) {
         cine_ = CinematicFx::create(dev_, colorFormat_, depthFormat_, samples_);
         cineFailed_ = cine_ == nullptr;
@@ -2815,6 +3084,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
     buildingLifeOn_ = cinematic && models_ && models_->active() && !buildingLifeOff();
     {
         render::FrameProbe::Scope ps("3dCollect");
+        breaches_.update(w, o.playerSide, o.epicSandworm && o.effects, o.showShroud, cam_.right(), o.paused ? 0 : dt);
         collect(w, o);
     }
     const CinematicFx::Hidden cineHidden = [this](float x, float y) { return pointHidden(x, y); };
@@ -2830,18 +3100,23 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
             render::FrameProbe::Scope ps("3dCinematic");
             // Ground dust: trails + placement rings (Drop-in raises its own landing dust instead of the ring).
             cine_->setGroundDust(o.groundDust, !o.dropInPlacement);
-            cine_->update(*o.effects, w, terrain_, dt, cineHidden);
+            cine_->update(*o.effects, w, terrain_, dt, cineHidden, *this);
             if (buildingLifeOn_) buildingLifeFx(w, o);
         } else if (cine_->count() > 0) {
             cine_->reset();
         }
     }
+    const bool useStorm =
+        o.sandstormShroud && o.showShroud && terrainDepthPipe_ && !std::getenv("D2K_SANDSTORM_OFF") && !(gFeatOff && gFeatAB == 4);
+    // Keep the black path intact if this backend cannot compile the storm.
+    if (useStorm && !haze_) haze_ = std::make_unique<ShroudHaze3D>(dev_);
+    const bool stormReady = useStorm && haze_->ready(colorFormat_);
     SDL_GPUTexture* shroudTex = clearMask_;
     int shroudMaskW = 0, shroudMaskH = 0;  // (its texels: the sand smoke's time-eased copy)
     if (o.showShroud && shroud_) {
         render::FrameProbe::Scope ps("3dShroud");
         shroud_->setFrame(dt, o.shroudFade);
-        if (SDL_Texture* m = shroud_->mask(w)) {
+        if (SDL_Texture* m = shroud_->mask(w, stormReady)) {
             if (seen_.insert(m).second) newTextures_ = true;
             if (SDL_GPUTexture* g = gpuTextureOf(m)) {
                 shroudTex = g;
@@ -2979,6 +3254,10 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
                 blob[std::size_t(y) * 32 + x] = (std::uint32_t(t * t * (3 - 2 * t) * 255) << 24) | 0x00FFFFFFu;
             }
         uploadTex(cp, blob.data(), 32 * 32 * 4, blob_, 32, 32);
+        if (plume_) {
+            const auto plume = sandworm::makePlume();
+            uploadTex(cp, plume.data(), Uint32(plume.size() * 4), plume_, sandworm::kCloudSide * sandworm::kCloudCount, sandworm::kCloudSide);
+        }
         if (trackTex_) {
             const TrackTexture tt = buildTrackTexture();
             for (std::size_t l = 0; l < tt.levels.size(); ++l) {
@@ -3001,7 +3280,10 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
             }
         }
     }
+    wormSand_.count = 0;
+    if (o.epicSandworm && o.effects && o.effects->hasWormSand()) uploadWormSand(cp, *o.effects);
     if (terrainDirty_) {
+        radarDirty_ = true;
         terrainDirty_ = false;
         const auto& tv = terrain_.vertices();
         const auto& ti = terrain_.indices();
@@ -3075,6 +3357,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
         surroundNew_ = surroundDirty_ = false;
     }
     if (!designed && tileMapDirty_ && tileMap_) {
+        radarDirty_ = true;
         tileMapDirty_ = false;
         const std::vector<float> idx(tileMapCpu_.begin(), tileMapCpu_.end());
         uploadTex(cp, idx.data(), Uint32(idx.size() * 4), tileMap_, w.width(), w.height());
@@ -3145,12 +3428,18 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
     ModelFrame& mf = frame_.mf;  // (kept for drawView)
     mf = ModelFrame{};
     const bool drawModels = models_ && models_->active();
+    if (cine_) cine_->welds().clear();
     {  // (the wildlife's meshes are drawn with the same frame: filled with or without models)
         mf.world = &w;
         mf.terrain = &terrain_;
         mf.camera = &cam_;
         mf.cullMarginX = cullMarginPx_;  // (stereo: both eyes' parallax; 0 mono)
         mf.viewProj = vp;
+        // Collection needs the light's view even when a caster misses the camera.
+        if (shadowPass) {
+            mf.lightViewProj = lightFit;
+            mf.shadowFormat = shadowFmt_;
+        }
         mf.eye = E;
         mf.sun = sun_;
         mf.fogColor[0] = fogRgb_[0]; mf.fogColor[1] = fogRgb_[1]; mf.fogColor[2] = fogRgb_[2];
@@ -3161,6 +3450,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
         mf.shroudOn = o.showShroud;
         mf.shroudField = o.showShroud && shroudTex != clearMask_ ? shroud_.get() : nullptr;
         mf.ghosts = &ghosts_;
+        mf.flyerFade = o.flyerFade;
         mf.stormBeyond = o.sandstormShroud && o.showShroud && lightsU_.edge[0] > 0.5f && !std::getenv("D2K_SANDSTORM_OFF");
         mf.mapW = mapW;
         mf.mapH = mapH;
@@ -3174,14 +3464,23 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
         mf.time = double(w.gameTicks()) / 20.0;
         // Building life (docs/3d-mode.md "Building life"): part of Reimagined with Modern effects.
         mf.buildingLife = buildingLifeOn_;
+        mf.paused = o.paused;
+        if (cineActive_ && buildingLifeOn_) mf.welds = &cine_->welds();
         mf.frameDt = dt;
+        mf.breaches = breaches_.active().empty() ? nullptr : &breaches_;
     }
     if (drawModels) {
         render::FrameProbe::Scope ps("3dModelPrep");
         models_->prepare(dev_, cmd, mf);
     }
+    // Generate the hide on entering a map with worms. Doing it on the first
+    // bite costs a whole frame just as the sand starts moving.
+    if (o.epicSandworm && o.effects && (o.effects->hasSandworms() || !wormMesh_.idx.empty())) {
+        if (!wild3d_) wild3d_ = std::make_unique<Wildlife3D>(dev_);
+        wild3d_->prepareHide(cmd);
+    }
     // Wildlife (render3d/wildlife3d.hpp): this frame's animals (posed in collect: addWildlife) uploaded.
-    const bool drawWild = o.wildlife != nullptr && wild3d_ != nullptr;
+    const bool drawWild = (o.wildlife || !wormMesh_.idx.empty()) && wild3d_ != nullptr;
     if (drawWild) wild3d_->prepare(cmd);
     // Sun shadow map (docs/3d-mode.md "Sun shadows"): a depth pass from the sun over the terrain,
     // the rocks and the models; everything drawn afterwards samples it.
@@ -3201,8 +3500,6 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
         lightVP = lightFit;
         shadowU[0] = 1;
         shadowU[3] = 1.0f / range;  // 1 world px of extra depth bias
-        mf.lightViewProj = lightVP;
-        mf.shadowFormat = shadowFmt_;
         SDL_GPUDepthStencilTargetInfo sti{};
         sti.texture = shadowTex_;
         sti.clear_depth = 1;
@@ -3220,6 +3517,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
             SDL_GPUBufferBinding ib{terrainIB_, 0};
             SDL_BindGPUIndexBuffer(sp, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
             SDL_DrawGPUIndexedPrimitives(sp, terrainRange.second, 1, terrainRange.first, 0, 0);
+            drawCalls_ += wormSand_.draw(sp);
             ++drawCalls_;
             if (surroundDraw) {  // the land beyond the map casts shadows too (same pipeline, same vertex layout)
                 SDL_GPUBufferBinding svb{surroundVB_, 0};
@@ -3284,7 +3582,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
                     pins.push_back({Vec3{x, terrain_.height(x, y) + 16, y}, 0.45f * std::max(bw, bh), true});
                 }
         }
-        cine_->prepare(cmd, cf, *o.effects, terrain_, cineHidden);
+        cine_->prepare(cmd, cf, o.effects, terrain_, cineHidden);
         // D2K_FX_HALF=0: every particle at full resolution in the scene pass (comparison / measurement).
         static const bool halfOff = [] {
             const char* e = std::getenv("D2K_FX_HALF");
@@ -3299,8 +3597,7 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
     // Sandstorm shroud (docs/3d-mode.md "Sandstorm shroud"; render3d/shroud_haze3d.*): its clock, whether the view needs
     // the pass, and the frame's look - the lightning, the gusts and the clear discs on the ground the (centre) view
     // shows - and the sand smoke's time-eased mask: once per frame (drawView draws it).
-    bool hazeWanted = o.sandstormShroud && o.showShroud && shroudTex != clearMask_ && terrainDepthPipe_ && terrainVB_ &&
-                      terrainIB_ && !std::getenv("D2K_SANDSTORM_OFF") && !(gFeatOff && gFeatAB == 4);
+    bool hazeWanted = stormReady && shroudTex != clearMask_ && terrainVB_ && terrainIB_;
     // The ground the view shows: where the screen's corner rays meet the storm's flat plane (far ones cut short: then
     // false) - for the storm's lightning and gusts, and for leaving the pass out.
     const auto stormQuad = [this](float quad[4][2]) {
@@ -3330,9 +3627,6 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
             return e && e[0] == '1';
         }();
         if (!freeze) hazeClock_ = std::fmod(hazeClock_ + double(dt), 3600.0);
-        // (the pass's pipeline and noise textures are made now - not when the storm first comes into view)
-        if (!haze_) haze_ = std::make_unique<ShroudHaze3D>(dev_);
-        haze_->ready(colorFormat_);
         // No shroud anywhere near the view - all of it inside the map, the mask clear for eight cells round it (the
         // storm's veils and gusts reach about five from the mask's own band): nothing of the storm would be drawn, so
         // the pass is left out (with nothing to draw it still costs about 0.6 ms at 2560x1600: docs/3d-mode.md
@@ -3354,17 +3648,14 @@ bool Renderer3D::prepareFrame(const game::World& w, const CameraPose& want, int 
                 hazeWanted = false;
         }
     }
-    bool hazeReady = false;
+    const bool hazeReady = hazeWanted;
     render::HazeLook& look = frame_.look;
     look = render::HazeLook{};
     frame_.easedMask = nullptr;
-    if (hazeWanted) {
-        if (!haze_) haze_ = std::make_unique<ShroudHaze3D>(dev_);
-        hazeReady = haze_->ready(colorFormat_);  // (false: no pass - the black shroud)
-    }
     if (hazeReady) {
         const float baseSun[3] = {baseSun_.x, baseSun_.y, baseSun_.z};
         look = render::hazeLook(o.light, hazeClock_, mapW, mapH, baseSun);
+        look.map[3] = render::currentFog() ? 1.f : 0.f;
         // (the night's grade deepens the blue of the lightning's light: a little less of it, so the flash stays the
         // pale silver-blue it is in 2D)
         look.flashCol[2] *= 1.0f - 0.13f * look.sun[2];
@@ -3475,6 +3766,8 @@ void Renderer3D::drawView(const game::World& w, const Options& o, const Camera3D
     const std::uint32_t quads = frame_.quads;
     const float fogStart = frame_.fogStart, fogEnd = frame_.fogEnd;
     const float mapW = float(w.width() * 32), mapH = float(w.height() * 32);
+    if (o.detailedRadar && (radarDirty_ || radarPhoto_ != photoOn_ || radarGrade_ != gradeOn_))
+        drawRadarTerrain(cmd, w.width(), w.height(), designed);
     ModelFrame mf = frame_.mf;
     mf.camera = &rc;
     mf.viewCull = rc.eyeOffset() != 0.0f;  // a stereo eye: skip the shared list's models outside its own view
@@ -3533,6 +3826,7 @@ void Renderer3D::drawView(const game::World& w, const Options& o, const Camera3D
         SDL_GPUBufferBinding aib{terrainIB_, 0};
         SDL_BindGPUIndexBuffer(ap, &aib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         SDL_DrawGPUIndexedPrimitives(ap, terrainRange.second, 1, terrainRange.first, 0, 0);
+        drawCalls_ += wormSand_.draw(ap);
         ++drawCalls_;
         // The world beyond the map (same vertex layout), with the Sandstorm look: the storm's pass sees it as land, not
         // the void (the ambient occlusion then has it too; with the black shroud the depth stays as it was).
@@ -3657,6 +3951,7 @@ void Renderer3D::drawView(const game::World& w, const Options& o, const Camera3D
             df.lightGrid = lightBuf_.buffer();
             df.reimagined = terrain_.reimagined();
             df.naturalGrade = gradeOn_;
+            df.patch = wormSand_;
             df.photo = photoOn_;
             df.ssao = mf.ssao;
             df.ssaoSampler = mf.ssaoSampler;
@@ -3698,6 +3993,7 @@ void Renderer3D::drawView(const game::World& w, const Options& o, const Camera3D
                                                   {shadowTex_, shadowSampler_}};
             SDL_BindGPUFragmentSamplers(pass, 0, sb, 4);
             SDL_DrawGPUIndexedPrimitives(pass, terrainIndexCount_, 1, 0, 0, 0);
+            drawCalls_ += wormSand_.draw(pass);
             ++drawCalls_;
         }
         if (drawModels) drawCalls_ += models_->draw(pass, cmd, mf);
@@ -3779,6 +4075,7 @@ void Renderer3D::drawView(const game::World& w, const Options& o, const Camera3D
                 SDL_GPUBufferBinding hib{terrainIB_, 0};
                 SDL_BindGPUIndexBuffer(hp, &hib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
                 SDL_DrawGPUIndexedPrimitives(hp, terrainIndexCount_, 1, 0, 0, 0);
+                drawCalls_ += wormSand_.draw(hp);
                 ++drawCalls_;
                 if (designed) drawCalls_ += designed_->drawShadow(hp, cmd, vp, shadowFmt_, designed_->viewRocks(), false);
                 if (drawModels) {
@@ -4270,7 +4567,7 @@ bool Renderer3D::pick(const game::World& w, float sx, float sy, float& wx, float
             const auto& side = w.sides()[si];
             for (int i = side.firstBuilding; i >= 0; i = side.nextObject(i)) {
                 const auto& b = side.buildings[i];
-                if (!b.alive || (b.flags & 0x100000) || !models_->hasBuildingModel(b.type)) continue;
+                if (!b.alive || (b.flags & 0x100000) || render::fogHidesBuilding(w, b) || !models_->hasBuildingModel(b.type)) continue;
                 if (t_.bin.buildings[b.type].specialBehavior == game::building_behaviour::kConcrete) continue;
                 const auto& bt = t_.bin.buildings[b.type];
                 const float fw = float(std::max(1, int(bt.artWidth) / 32)), fh = float(std::max(1, int(bt.artHeight) / 32));
@@ -4319,6 +4616,31 @@ bool Renderer3D::pick(const game::World& w, float sx, float sy, float& wx, float
     return groundHit;
 }
 
+Renderer3D::BuildingBar Renderer3D::buildingBar(const game::Building& b) const {
+    const auto& t = t_.bin.buildings[b.type];
+    const int fw = std::max(1, int(t.artWidth) / 32), fh = std::max(1, int(t.artHeight) / 32);
+    const float top = terrain_.maxHeight(b.tileX, b.tileY, b.tileX + fw - 1, b.tileY + fh - 1);
+    // Billboard: the top edge of the art box. Model: above the model's top over the middle
+    // of its occupied cells (stays on the building whichever way the camera turns).
+    Vec3 c{b.tileX * 32.0f + fw * 16.0f, top + 4, b.tileY * 32.0f};
+    const float mh = models_ && models_->active() ? models_->buildingModelHeight(b.type) : -1.0f;
+    if (mh >= 0) {
+        const std::uint32_t m = t.tilesOccupiedAll ? t.tilesOccupiedAll : t.tilesOccupiedSolid;
+        int n = 0, sx = 0, sy = 0;
+        for (int k = 0; k < 16; ++k)
+            if ((m >> k) & 1) ++n, sx += k % 4, sy += k / 4;
+        c = Vec3{b.tileX * 32.0f + (n ? (float(sx) / float(n) + 0.5f) * 32 : fw * 16.0f), top + mh + 6,
+                 b.tileY * 32.0f + (n ? (float(sy) / float(n) + 0.5f) * 32 : fh * 16.0f)};
+    }
+    float sx = 0, sy = 0;
+    if (!rcam_->project(c, sx, sy)) return {};
+    const float ppw = rcam_->pixelsPerUnit(rcam_->depthOf(c));
+    const float z = std::round(std::clamp(std::sqrt(ppw), 1.0f, 2.0f) * 2) / 2;
+    const float halfW = std::max(10.0f, (fw * 16.0f - 3) * ppw), barH = std::round(3 * z);
+    const float barY = sy - 4 * z - (mh >= 0 ? barH : 0);
+    return {sx, barY, halfW, barH, z};
+}
+
 bool Renderer3D::worldToScreen(float wx, float wy, float above, float& sx, float& sy) const {
     // (Beyond the map - the red cross of a click out there - the ground is the surrounding land's.)
     const bool outside = surroundOn_ && (wx < 0 || wy < 0 || wx > float(terrain_.cellsW() * 32) || wy > float(terrain_.cellsH() * 32));
@@ -4349,6 +4671,11 @@ void Renderer3D::drawOverlays(const game::World& w, const Options& o) {
     infScale_ = o.infantryScale;
     auto bar = [&](float cx, float y, float halfW, float h, float frac) {
         const SDL_FRect back{std::round(cx - halfW), std::round(y), std::round(2 * halfW), std::round(h)};
+        if (o.boldSelection) {  // Settings::boldSelection (CTLN7, Discord): a dark frame round the bar
+            const SDL_FRect frame{back.x - 1, back.y - 1, back.w + 2, back.h + 2};
+            SDL_SetRenderDrawColor(r_, 0, 0, 0, 220);
+            SDL_RenderFillRect(r_, &frame);
+        }
         SDL_SetRenderDrawColor(r_, 0, 0, 0, 180);
         SDL_RenderFillRect(r_, &back);
         if (frac > 0.5f) SDL_SetRenderDrawColor(r_, 40, 220, 60, 255);
@@ -4358,11 +4685,12 @@ void Renderer3D::drawOverlays(const game::World& w, const Options& o) {
         SDL_RenderFillRect(r_, &fill);
     };
     for (const auto& side : w.sides()) {
+        auto* groupFont = o.badgeSkin ? o.badgeSkin->font(true) : nullptr;
         // Buildings: as 2D Enhanced (MapRenderer::drawHealthBars): selected ones always, others
         // per the setting (Damaged / Always); own selected refinery / silo: the storage pips.
         for (int i = side.firstBuilding; i >= 0; i = side.nextObject(i)) {
             const auto& b = side.buildings[i];
-            if (!b.alive || b.state == 17 || (b.flags & 0x100000)) continue;
+            if (!b.alive || b.state == 17 || (b.flags & 0x100000) || render::fogHidesBuilding(w, b)) continue;
             const auto& t = t_.bin.buildings[b.type];
             if (t.specialBehavior == game::building_behaviour::kConcrete || t.hitPoints == 0) continue;
             if (buildingHidden(b)) continue;
@@ -4370,26 +4698,8 @@ void Renderer3D::drawOverlays(const game::World& w, const Options& o) {
             if (!render::healthBarShown(o.healthBars, false, b.selected, frac < 1.0f,
                                         o.hoverBuildingSide == b.side && o.hoverBuilding == i))
                 continue;  // 1/2 damaged, 3 always, 4 the hovered one
-            const int fw = std::max(1, int(t.artWidth) / 32), fh = std::max(1, int(t.artHeight) / 32);
-            const float top = terrain_.maxHeight(b.tileX, b.tileY, b.tileX + fw - 1, b.tileY + fh - 1);
-            // Billboard: the top edge of the art box. Model: above the model's top over the middle
-            // of its occupied cells (stays on the building whichever way the camera turns).
-            Vec3 c{b.tileX * 32.0f + fw * 16.0f, top + 4, b.tileY * 32.0f};
-            const float mh = models_ && models_->active() ? models_->buildingModelHeight(b.type) : -1.0f;
-            if (mh >= 0) {
-                const std::uint32_t m = t.tilesOccupiedAll ? t.tilesOccupiedAll : t.tilesOccupiedSolid;
-                int n = 0, sx = 0, sy = 0;
-                for (int k = 0; k < 16; ++k)
-                    if ((m >> k) & 1) ++n, sx += k % 4, sy += k / 4;
-                c = Vec3{b.tileX * 32.0f + (n ? (float(sx) / float(n) + 0.5f) * 32 : fw * 16.0f), top + mh + 6,
-                         b.tileY * 32.0f + (n ? (float(sy) / float(n) + 0.5f) * 32 : fh * 16.0f)};
-            }
-            float sx = 0, sy = 0;
-            if (!rcam_->project(c, sx, sy)) continue;
-            const float ppw = rcam_->pixelsPerUnit(rcam_->depthOf(c));
-            const float z = std::round(std::clamp(std::sqrt(ppw), 1.0f, 2.0f) * 2) / 2;
-            const float halfW = std::max(10.0f, (fw * 16.0f - 3) * ppw), barH = std::round(3 * z);
-            const float barY = sy - 4 * z - (mh >= 0 ? barH : 0);
+            const auto [sx, barY, halfW, barH, z] = buildingBar(b);
+            if (!halfW) continue;
             bar(sx, barY, halfW, barH, frac);
             if (b.selected && b.side == o.playerSide && side.maxStorage > 0 &&
                 (t.specialBehavior == game::building_behaviour::kRefinery || t.specialBehavior == game::building_behaviour::kSilo)) {
@@ -4405,26 +4715,42 @@ void Renderer3D::drawOverlays(const game::World& w, const Options& o) {
                     SDL_RenderFillRect(r_, &seg);
                 }
             }
-            // PRIMARY (the original's "1" marker): a small "1" left of the bar.
             if (b.selected && (b.flags & 0x80) && b.side == o.playerSide)
-                if (const render::Sprite* sp = sprites_.get(kFrameDigitOne, -1)) {
-                    const float sc = std::max(1.0f, std::round(z));
-                    const SDL_FRect d{std::round(sx - halfW - sp->width * sc - 2 * z), std::round(barY + barH / 2 - sp->height * sc / 2),
-                                      sp->width * sc, sp->height * sc};
-                    SDL_RenderTexture(r_, sp->texture, nullptr, &d);
-                }
+                render::drawPrimaryBadge(o.badgeSkin, sx - halfW - 2 * z, barY + barH / 2, z);
         }
+        // Sandworms (Settings::wormHealthBar; MrChaser, strategyfun): never drawn as a unit (NOT_DRAWN), so the loop
+        // below skips them; with the option their bar floats over the wormsign on a visible cell.
+        if (o.wormHealthBar)
+            for (int i = side.firstUnit; i >= 0; i = side.nextObject(i)) {
+                const auto& u = side.units[i];
+                const auto& t = t_.bin.units[u.type];
+                if (!u.alive || u.state == game::UnitState::Dead || t.specialBehavior != 5 || t.hitPoints == 0 ||
+                    (u.flags & game::unit_flags::kExcluded))
+                    continue;
+                const float gx = float(u.posX) / 65536.0f, gy = float(u.posY) / 65536.0f;
+                if (pointHidden(gx, gy)) continue;
+                const Vec3 base{gx, terrain_.height(gx, gy), gy};
+                float sx = 0, sy = 0;
+                if (!rcam_->project(base, sx, sy)) continue;
+                const float ppw = rcam_->pixelsPerUnit(rcam_->depthOf(base));
+                const float z = std::round(std::clamp(std::sqrt(ppw), 1.0f, 2.0f) * 2) / 2;
+                bar(sx, sy - 24 * ppw, 16 * ppw, std::round(3 * z), std::clamp(float(u.health) / float(t.hitPoints), 0.f, 1.f));
+                // A mark at half: below it a wandering worm dives and sleeps (ROADMAP 0.0.7; re/notes/crates-worms.md).
+                const SDL_FRect mark{std::round(sx) - 1, std::round(sy - 24 * ppw) - std::round(z), 2, std::round(5 * z)};
+                SDL_SetRenderDrawColor(r_, 255, 255, 255, 220);
+                SDL_RenderFillRect(r_, &mark);
+            }
         for (int i = side.firstUnit; i >= 0; i = side.nextObject(i)) {
             const auto& u = side.units[i];
             if (!u.alive || (u.flags & 0x1200100) || u.state == game::UnitState::Dead) continue;
             const bool own = u.side == o.playerSide;
             const int grp = o.groups ? o.groups->groupOf(u) : u.groupId;
-            const bool badge = own && o.groupNumbers > 0 && o.groupFont && grp >= 1 && grp <= 10 &&
+            const bool badge = own && o.groupNumbers > 0 && groupFont && grp >= 1 && grp <= 10 &&
                                (u.selected || o.groupNumbers == 2);
             const auto& ut = t_.bin.units[u.type];
-            const bool showBar = render::healthBarShown(o.healthBars, true, u.selected, ut.hitPoints > 0 && u.health < ut.hitPoints,
+            const bool showBar = render::healthBarShown(o.healthBars, true, u.selected, ut.hitPoints > 0 && u.health < std::int64_t(ut.hitPoints),
                                                         o.hoverUnitSide == u.side && o.hoverUnit == i);  // (selection.hpp)
-            if (!showBar && !badge) continue;
+            if (!showBar && !badge && !(own && u.experience)) continue;
             if ((u.flags & 0x4) && u.side != o.playerSide) continue;
             if (pointHidden(float(game::fixToPixel(u.posX)), float(game::fixToPixel(u.posY)))) continue;
             const auto& t = t_.bin.units[u.type];
@@ -4444,9 +4770,15 @@ void Renderer3D::drawOverlays(const game::World& w, const Options& o) {
             if (showBar)
                 bar(sx, sy - lift - 3 * z, h * ppw, std::round(3 * z),
                     std::clamp(float(u.health) / float(t.hitPoints), 0.f, 1.f));
+            // Shroud and cloaking checks above also apply to chevrons.
+            const auto marker = render::veteranMarker(w, u, o.playerSide, showBar, false);
+            if (marker.rank)
+                render::drawVeteranMarker(r_, marker, showBar ? sx + h * ppw : sx, sy - lift - 1.5f * z, z, showBar);
+            if (render::showAirliftBadge(u, o.playerSide, showBar, false))
+                render::drawAirliftBadge(r_, sx + h * ppw, sy - lift - 1.5f * z, z, marker.rank != 0);
             // Control-group badge left of the bar (render/group_badge.hpp).
             if (badge)
-                render::drawGroupBadge(r_, o.groupFont, grp, std::round(sx - h * ppw) - std::round(2 * z),
+                render::drawGroupBadge(r_, groupFont, grp, std::round(sx - h * ppw) - std::round(2 * z),
                                        std::round(sy - lift - 3 * z) + std::round(1.5f * z), z);
             if (u.selected && t.specialBehavior == 1 && u.side == o.playerSide) {  // harvester load
                 const int load = std::min<int>(u.byte29, 7);

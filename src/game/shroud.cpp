@@ -7,6 +7,7 @@
 // original; every other human side of a multiplayer game has its own plane (MpState::shroud),
 // updated by the same functions with a side argument. Single player touches only Cell::shroud.
 
+#include "game/shroud_edge.hpp"
 #include "game/world.hpp"
 
 #include <algorithm>
@@ -62,6 +63,10 @@ std::size_t circleOffset(int r) {
 }
 
 }  // namespace
+
+std::uint8_t shroudEdgeFrame(int x, int y, std::uint8_t covered) {
+    return static_cast<std::uint8_t>((((y & 1) * 2) + (x & 1)) * 0x10 + kShroudEdgeTiles[covered]);
+}
 
 // One entry of the CIRCLES.BIN mask of radius r (0..7): 0 = inside the circle, 0xFF = outside
 // (_ptr_circle_1x1grid; also used by the community Spice Bloom event).
@@ -186,7 +191,7 @@ void World::updateShroudInRegionOf(int side, int x0, int y0, int x1, int y1) {
                 m |= 0x07;
             else if (sh(x, y - 1))
                 m |= 0x02;
-            c = static_cast<std::uint8_t>((((y & 1) * 2) + (x & 1)) * 0x10 + kShroudEdgeTiles[m]);
+            c = shroudEdgeFrame(x, y, static_cast<std::uint8_t>(m));
         }
 }
 
@@ -194,7 +199,7 @@ void World::updateShroudInRegionOf(int side, int x0, int y0, int x1, int y1) {
 // the template's sight radius centred at (x + artWidth/64, y + artHeight/64).
 void World::revealBuildingType(int side, int type, int x, int y) {
     const auto& t = rules_.templates->bin.buildings[type & 0xFF];
-    revealCircleOf(side, (t.artWidth >> 6) + (x & 0xFF), (t.artHeight >> 6) + (y & 0xFF), t.sightRadius);
+    revealCircleOf(side, (t.artWidth >> 6) + coords().t8(x), (t.artHeight >> 6) + coords().t8(y), t.sightRadius);
 }
 
 // FUN_0044cff0 (main loop after ModelTick): DAT_0054804c++; for every side whose diplomacy
@@ -218,7 +223,7 @@ void World::revealUnitsSliceOf(int viewer, int slot) {
             const Unit& u = side.units[i];
             const int sight = unitTemplate(u).sightRadius;
             if ((u.index & 7) == slot && sight != 0 && !(u.flags & unit_flags::kCarried))
-                revealCircleOf(viewer, u.blockToX & 0xFF, u.blockToY & 0xFF, sight);
+                revealCircleOf(viewer, coords().off8(u.blockToX), coords().off8(u.blockToY), sight);
         }
     }
 }

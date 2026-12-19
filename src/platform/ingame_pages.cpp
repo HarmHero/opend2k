@@ -14,7 +14,6 @@ InGamePages::InGamePages(SDL_Renderer* r, Ui& ui, Settings& settings) : UilPageS
 void InGamePages::setup(const std::string& dataDir, const formats::StringTable* text, bool skirmish,
                         const std::string& recapFile, const std::string& briefing) {
     res_.setData(dataDir, text);
-    optionsBuilt_ = false;
     menuPageFor_.clear();
     skirmish_ = skirmish;
     recapFile_ = recapFile;
@@ -32,7 +31,6 @@ void InGamePages::openDialog(const std::string& menu) {
 bool InGamePages::openByName(const std::string& name) {
     const std::string base = skirmish_ ? "INGAME_SKIRMISH" : "INGAME";
     if (name == "pause") setStack({base});
-    else if (name == "pause-options") setStack({base, "OPTIONS"});
     else if (name == "pause-save") setStack({base, "SAVE"});
     else if (name == "pause-load") { setStack({base}); jump("LOAD"); }
     else if (name == "pause-delete") { setStack({base}); jump("DELETEGAME"); }
@@ -77,8 +75,8 @@ const formats::UilPage* InGamePages::page(const std::string& menu) const {
 }
 
 bool InGamePages::special(const std::string& menu) {
-    if (menu == "SOUNDOPTIONS") {  // the OPTIONS page's Music button, relabelled "Next track" in a battle
-        nextTrack_ = true;
+    if (menu == "OPTIONS" || menu == "SETTINGS" || menu == "SOUNDOPTIONS") {
+        action_.kind = InGameAction::Options;
         return true;
     }
     if (menu == "ABORT_MP_GAME" || menu == "LOADMISSION") {  // leave the game (FUN_004738b0 remaps)
@@ -130,8 +128,6 @@ void InGamePages::enter(const std::string& menu, UilState& s) {
         for (std::size_t i = 0; i < slots_.size(); ++i)
             if (!slots_[i].used) { l.sel = int(i); break; }
         s.focus = "saveEdit";
-    } else if (menu == "OPTIONS") {
-        enterOptions(s);
     } else if (menu == "RECAP") {
         // The briefing list box: its "EnterText" keys (title, then the IG_ text), wrapped.
         const formats::UilPage* p = page(menu);
@@ -157,11 +153,6 @@ void InGamePages::overrides(const std::string& menu, UilOverrides& ov) {
         if (recapFile_.empty() || !res_.page(recapFile_)) ov.disabled.insert("briefing");
         ov.text["cheats"] = formats::lang::activeCodepage() == formats::lang::kUtf8 ? render::tr("Cheats") : "Cheats";
         if (!gameRunning) ov.disabled.insert("cheats");
-    } else if (menu == "OPTIONS") {
-        ov.hidden.insert("Debug");
-        optionsOverrides(ov);
-        // The music selection is a front-end page, so the Music button is "Next track" here (not original; special()).
-        ov.text["music"] = formats::lang::activeCodepage() == formats::lang::kUtf8 ? render::tr("Next track") : "Next track";
     } else if (menu == "LOAD") {
         const UilList& l = state(menu).lists["loadListBox"];
         if (l.sel < 0 || l.sel >= int(slots_.size()) || !slots_[std::size_t(l.sel)].valid) ov.disabled.insert("loadGame");
@@ -219,15 +210,11 @@ void InGamePages::command(const std::string& menu, const std::string& op, const 
         action_.kind = InGameAction::Restart;
     } else if (op == "D2kCheats") {
         action_.kind = InGameAction::Cheats;
-    } else if (op == "D2kCycleResolution") {
-        cycleResolution();  // Session::layout picks it up at the next frame (new classicTarget_)
     }
 }
 
 void InGamePages::widgetEvent(const std::string& menu, const UilEvents& ev, UilState& s) {
-    if (menu == "OPTIONS") {
-        applyOptions(ev, s);
-    } else if (menu == "LOAD" && !ev.activated.empty()) {
+    if (menu == "LOAD" && !ev.activated.empty()) {
         command(menu, "UILoadGame", "");
     } else if (menu == "SAVE" && ev.selected == "saveListBox") {
         // CopyToEditBox saveEdit

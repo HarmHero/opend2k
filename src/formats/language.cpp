@@ -465,6 +465,64 @@ Id uiLanguageFor(Id chosen, bool explicitChoice, bool stockRussian) {
     return stockRussian && !explicitChoice ? Id::Russian : chosen;
 }
 
+Id textLanguageByWords(const StringTable& t) {
+    // Short function words that are common in one language and rare in the others (game text: briefings, messages,
+    // option labels). Words that two of them share ("a", "de", "en", "la", "die"...) are left out.
+    static const std::array<std::pair<Id, std::array<const char*, 8>>, 4> kWords = {{
+        {Id::English, {"the", "and", "you", "your", "of", "to", "is", "with"}},
+        {Id::French, {"le", "les", "des", "du", "et", "vous", "votre", "est"}},
+        {Id::German, {"der", "und", "das", "ist", "nicht", "mit", "sie", "den"}},
+        {Id::Spanish, {"el", "los", "las", "del", "y", "su", "por", "para"}},
+    }};
+    std::array<int, 4> score{};
+    auto vote = [&](const std::string& w) {
+        for (std::size_t i = 0; i < kWords.size(); ++i)
+            for (const char* k : kWords[i].second)
+                if (w == k) ++score[i];
+    };
+    for (const auto& [k, v] : t.entries) {
+        std::string w;
+        for (unsigned char c : v + " ") {
+            // CP1252 letters: ASCII and the Latin-1 accents (0xC0..0xFF except × ÷); everything else ends a word.
+            const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xC0 && c != 0xD7 && c != 0xF7);
+            if (letter) w += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+            else if (!w.empty()) {
+                vote(w);
+                w.clear();
+            }
+        }
+    }
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < score.size(); ++i)
+        if (score[i] > score[best]) best = i;
+    for (std::size_t i = 0; i < score.size(); ++i)
+        if (i != best && score[best] < 2 * score[i]) return Id::English;
+    return score[best] >= 30 ? kWords[best].first : Id::English;
+}
+
+Id stockTextLanguage(const StringTable& stockText) {
+    if (stockText.entries.empty() || detectCodepage(stockText) == 1251) return Id::English;  // (a Russian repack)
+    if (const std::string* v = stockText.findNoCase("Language")) {
+        std::string value;
+        for (unsigned char c : *v)
+            if (c > ' ') value += static_cast<char>(std::toupper(c));
+        for (Id id : {Id::English, Id::French, Id::German, Id::Spanish}) {
+            std::string suf = info(id).suffix;
+            for (char& c : suf) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (value == suf) return id;
+        }
+    }
+    return textLanguageByWords(stockText);
+}
+
+Id stockLanguage(const StringTable& stockText, const std::string& dataDir) {
+    const Id id = stockTextLanguage(stockText);
+    if (id != Id::French && id != Id::German && id != Id::Spanish) return Id::English;
+    std::string lng = info(id).suffix;
+    for (char& c : lng) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return findFileNoCase(dataDir, "ui_" + lng + ".r16").empty() ? Id::English : id;
+}
+
 void recodeValues(StringTable& t, int from, int to) {
     if (from == to) return;
     for (auto& [k, v] : t.entries) v = recode(v, from, to);
@@ -509,6 +567,11 @@ Availability availability(Id id, const Sources& s) {
         a.text = !s.dataDir.empty();
         a.voices = !s.dataDir.empty();
         a.movies = true;
+        // A French / German / Spanish CD has no English text or speech: English keeps the CD's (only the sidebar art and
+        // OpenD2K's own labels are English).
+        if (s.stockLanguage != Id::English)
+            a.needs = std::string("the game data is the ") + englishName(s.stockLanguage) + " CD: its text and voices stay " +
+                      englishName(s.stockLanguage);
         break;
     case Id::ChineseSimplified:
         // Voices as Ukrainian: the Chinese AI set (zhVoicesDir) when present, file by file, else the English speech;
@@ -519,8 +582,9 @@ Availability availability(Id id, const Sources& s) {
     case Id::French:
     case Id::German:
     case Id::Spanish:
-        a.text = !gruntmodsText(s.dataDir, id).empty();
-        a.voices = !gruntmodsVoices(s.dataDir, id).empty();
+        // The Gruntmods files (TextFre.UIB, GAMESFXFre), or the plain files of a CD in this language (stockLanguage).
+        a.text = !gruntmodsText(s.dataDir, id).empty() || (s.stockLanguage == id && !s.dataDir.empty());
+        a.voices = !gruntmodsVoices(s.dataDir, id).empty() || (s.stockLanguage == id && !subDir(s.dataDir, "GAMESFX").empty());
         a.movies = hasMovies(s.movieDirs, info(id).movie);
         if (!a.text || !a.voices) a.needs = "needs the Gruntmods data (Text" + std::string(info(id).suffix) + ".UIB, GAMESFX" + info(id).suffix + ")";
         else if (!a.movies) a.needs = std::string("no ") + englishName(id) + " cutscenes (English ones play)";
@@ -631,6 +695,8 @@ Resolved resolve(const Selection& sel, const Sources& s) {
         // with Noto Sans SC over them (render::TtfFont::needsBitmapFallback, render/text.cpp, classic_sidebar.cpp).
         r.ownTextTsv = s.zhOwnText;
     } else if (text != Id::English) {
+        // The Gruntmods files (TextFre.UIB, FONTFre.FNT...), else (a CD in this language, stockLanguage) the plain
+        // Text.UIB and fonts, which are this language's: textUib / fonts stay "" = the data folder's own.
         const std::string suf = info(text).suffix;
         r.textUib = gruntmodsText(s.dataDir, text);
         r.fontFnt = findFileNoCase(s.dataDir, "FONT" + suf + ".FNT");
@@ -658,7 +724,11 @@ Resolved resolve(const Selection& sel, const Sources& s) {
         // Russian PC dub when present, else English.
         r.voicesDir = s.translation.voicesDir;
     }
-    else r.voicesDir = gruntmodsVoices(s.dataDir, voices);
+    else {
+        r.voicesDir = gruntmodsVoices(s.dataDir, voices);
+        // A CD in this language: its plain GAMESFX folder is this language's speech.
+        if (r.voicesDir.empty() && voices != Id::English && voices == s.stockLanguage) r.voicesDir = subDir(s.dataDir, "GAMESFX");
+    }
     // Cutscenes.
     const Id movies = sel.movies == Id::ChineseSimplified ? Id::English : sel.movies;
     r.sel.movies = movies;

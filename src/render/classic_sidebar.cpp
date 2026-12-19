@@ -1,4 +1,5 @@
 #include "render/classic_sidebar.hpp"
+#include "render/large_radar.hpp"
 
 #include "render/sidebar.hpp"
 
@@ -391,7 +392,7 @@ void ClassicSidebar::drawBackdrop() {
 
 // FUN_00426000 (radar on: outpost and power >= 100 %) / FUN_00425fa0 (off: the house logo
 // fades in over 64 frames, ColourFadeIn 0x4259f0).
-void ClassicSidebar::drawRadar(const game::World& w, int side, float camX, float camY) {
+void ClassicSidebar::drawRadar(const game::World& w, int side, float camX, float camY, radar::Large* large) {
     const int rx = kMiniMapX + dx_, ry = kRadarY;
     blit(uiFrame(kFrameRadarBack), rx, ry);
     const bool on = radarOn(w, side);
@@ -412,6 +413,34 @@ void ClassicSidebar::drawRadar(const game::World& w, int side, float camX, float
     if (on) radarFade_ = 0;
     const int mw = w.width(), mh = w.height();
     if (mw <= 0 || mh <= 0) return;
+    if (radar::largeMap(mw, mh)) {
+        static_assert(kRadarSize == radar::kClassicSpan);
+        const int vw = gw_ - kSidebarW, vh = gh_ - kOptionsBarH;
+        const int cx = int(camX + vw * .5f) / 32, cy = int(camY + vh * .5f) / 32;
+        radarWindow_ = radar::windowAt(mw, mh, cx, cy);
+        if (!radar_.t || radar_.w != kRadarSize || radar_.h != kRadarSize) {
+            if (radar_.t) SDL_DestroyTexture(radar_.t);
+            radar_ = makeTexture({}, kRadarSize, kRadarSize, true);
+        }
+        if (on && large && radar_.t) {
+            large->classic(cx, cy, radarPx_);
+            SDL_UpdateTexture(radar_.t, nullptr, radarPx_.data(), kRadarSize * 4);
+            SDL_SetTextureBlendMode(radar_.t, SDL_BLENDMODE_NONE);
+            blit(radar_, rx, ry);
+        } else {
+            fill(rx, ry, kRadarSize, kRadarSize, SDL_Color{0, 0, 0, 255});
+        }
+        auto x = [&](int v) { return rx + std::clamp(std::clamp(v, 0, mw - 1) - radarWindow_.x, 0, kRadarSize - 1); };
+        auto y = [&](int v) { return ry + std::clamp(std::clamp(v, 0, mh - 1) - radarWindow_.y, 0, kRadarSize - 1); };
+        const int left = int(camX) / 32, top = int(camY) / 32;
+        const int x0 = x(left), y0 = y(top), x1 = x(left + vw / 32 - 1), y1 = y(top + vh / 32);
+        const SDL_Color green{0, 200, 0, 255};
+        fill(x0, y0, x1 - x0 + 1, 1, green);
+        fill(x0, y1, x1 - x0 + 1, 1, green);
+        fill(x0, y0, 1, y1 - y0 + 1, green);
+        fill(x1, y0, 1, y1 - y0 + 1, green);
+        return;
+    }
     const int ox = (kRadarSize - mw) / 2, oy = (kRadarSize - mh) / 2;
     if (!on) {
         // Minimap without radar: Navigate (not original; the PS1 radar area without a radar): black, nothing
@@ -574,10 +603,15 @@ void ClassicSidebar::drawStrips(const game::World& w, int side) {
                 const int idx = first + i, y = y0 + i * kIconH;
                 if (idx < 0 || idx >= int(list.size())) { blitClipped(icon(kDataFrameEmptyIcon, -1, false), x, y); continue; }
                 const auto& opt = list[std::size_t(idx)];
-                if (!q.active) { blitClipped(icon(opt.iconFrame, house, false), x, y); continue; }
-                if (buildingIconGreyed(q, opt.type)) { blitClipped(icon(opt.iconFrame, house, true), x, y); continue; }
+                const int pending = anim ? 0 : w.buildingCountQueued(side, opt.type);
+                if (!q.active || q.type != opt.type) {
+                    blitClipped(icon(opt.iconFrame, house, buildingIconGreyed(q, opt.type, extendedQueue)), x, y);
+                    if (pending) drawCount({pending}, house, x, y);
+                    continue;
+                }
                 blitClipped(workIcon(0, opt.iconFrame, house, q.progress >> 6), x, y);
                 if (anim) continue;
+                if (pending) drawCount({pending + 1}, house, x, y);
                 if (q.onHold) label(assets_.holdText, x, y);
                 if (q.progress >= game::kBuildDone) {
                     label(assets_.readyText, x, y);
@@ -593,7 +627,7 @@ void ClassicSidebar::drawStrips(const game::World& w, int side) {
                 const auto& opt = list[std::size_t(idx)];
                 // A factory of the same kind is busy (or a palace weapon): others are greyed.
                 const game::QueueState* mine = nullptr;
-                const bool busy = unitIconBusy(w, queues, opt.type, &mine);
+                const bool busy = unitIconBusy(w, queues, opt.type, &mine, w.selectedProducer(side, opt.type));
                 const bool counts = !anim && y >= kPanelsY && y + kIconH <= stripBottom;
                 if (!busy || (!mine && extendedQueue && !specialUnit(T.units[opt.type].specialBehavior))) {
                     blitClipped(icon(opt.iconFrame, house, false), x, y);
@@ -601,8 +635,7 @@ void ClassicSidebar::drawStrips(const game::World& w, int side) {
                     continue;
                 }
                 if (!mine) { blitClipped(icon(opt.iconFrame, house, true), x, y); continue; }
-                const int slot = std::clamp(mine->slot, 0, 9) + 1;
-                blitClipped(workIcon(slot, opt.iconFrame, house, mine->progress >> 6), x, y);
+                blitClipped(workIcon(1 + opt.type, opt.iconFrame, house, mine->progress >> 6), x, y);
                 if (anim) continue;
                 if (counts) drawQueueCount(w, side, opt.type, house, x, y);
                 if (mine->onHold) label(assets_.holdText, x, y);
@@ -620,8 +653,23 @@ void ClassicSidebar::drawStrips(const game::World& w, int side) {
 // infinity mark (two 4x5 loops, the digits have no such glyph) with a dark outline. Shown in
 // Extended mode for any queued type; in Original mode only while the type has queue entries.
 void ClassicSidebar::drawQueueCount(const game::World& w, int side, int type, int house, int x, int y) {
-    const game::AutoQueueState st = w.autoQueueFor(side, type);
+    const game::AutoQueueState st = w.autoQueueFor(side, type, w.selectedProducer(side, type));
     if (!st.infinite && (st.count == 0 || (!extendedQueue && st.count <= 1))) return;
+    drawCount(st, house, x, y);
+}
+
+void ClassicSidebar::drawCount(const game::AutoQueueState& st, int house, int x, int y) {
+    const int n = std::min(st.infinite ? st.repeats : st.count, game::kAutoMaxCount);
+    int dx = x + 4;
+    if (n >= 10) {
+        const Tex& t = icon(kDataFrameGroupDigit0 + n / 10, house, false);
+        blit(t, dx, y + 4);
+        dx += t.w > 0 ? std::min(t.w, 6) : 6;
+    }
+    if (!st.infinite || n > 1) {
+        blit(icon(kDataFrameGroupDigit0 + n % 10, house, false), dx, y + 4);
+        dx += 7;
+    }
     if (st.infinite) {
         static const char* const kMark[5] = {".##...##.", "#..#.#..#", "#...#...#", "#..#.#..#", ".##...##."};
         const SDL_Color shadow{0, 0, 0, 255}, ink{255, 255, 255, 255};  // like the digits
@@ -631,21 +679,12 @@ void ClassicSidebar::drawQueueCount(const game::World& w, int side, int type, in
                     if (kMark[r][c] != '#') continue;
                     if (pass == 0) {
                         for (int oy = -1; oy <= 1; ++oy)
-                            for (int ox = -1; ox <= 1; ++ox) fill(x + 4 + c + ox, y + 5 + r + oy, 1, 1, shadow);
+                            for (int ox = -1; ox <= 1; ++ox) fill(dx + c + ox, y + 5 + r + oy, 1, 1, shadow);
                     } else {
-                        fill(x + 4 + c, y + 5 + r, 1, 1, ink);
+                        fill(dx + c, y + 5 + r, 1, 1, ink);
                     }
                 }
-        return;
     }
-    const int n = std::min(st.count, game::kAutoMaxCount);
-    int dx = x + 4;
-    if (n >= 10) {
-        const Tex& t = icon(kDataFrameGroupDigit0 + n / 10, house, false);
-        blit(t, dx, y + 4);
-        dx += t.w > 0 ? std::min(t.w, 6) : 6;  // (the digit frames carry blank columns)
-    }
-    blit(icon(kDataFrameGroupDigit0 + n % 10, house, false), dx, y + 4);
 }
 
 // Display__DrawUpgradeSideBarMenu 0x4278a0: 8 slots (2 columns x 4 rows), no scrolling.
@@ -664,7 +703,7 @@ void ClassicSidebar::drawUpgradePage(const game::World& w, int side) {
         if (!q.active) blit(icon(opt.iconFrame, house, false), x, y);
         else if (opt.type != q.type) blit(icon(opt.iconFrame, house, true), x, y);
         else {
-            blit(workIcon(11, opt.iconFrame, house, q.progress >> 6), x, y);
+            blit(workIcon(kUpgradeClock, opt.iconFrame, house, q.progress >> 6), x, y);
             if (q.onHold) drawText(assets_.holdText, x + (kIconW - textWidth(assets_.holdText)) / 2, y + 0x10);
         }
     }
@@ -700,9 +739,14 @@ void ClassicSidebar::drawRingIcon(const BuildRingItem& it, int x, int y, const g
     switch (it.kind) {
     case BuildRingItem::Building: {
         const game::QueueState q = w.buildingQueue(side);
-        if (!q.active) { blit(icon(it.iconFrame, house, false), x, y); break; }
-        if (buildingIconGreyed(q, it.type)) { blit(icon(it.iconFrame, house, true), x, y); break; }
+        const int pending = w.buildingCountQueued(side, it.type);
+        if (!q.active || q.type != it.type) {
+            blit(icon(it.iconFrame, house, buildingIconGreyed(q, it.type, extendedQueue)), x, y);
+            if (pending) drawCount({pending}, house, x, y);
+            break;
+        }
         blit(workIcon(0, it.iconFrame, house, q.progress >> 6), x, y);
+        if (pending) drawCount({pending + 1}, house, x, y);
         if (q.onHold) label(assets_.holdText);
         if (q.progress >= game::kBuildDone) {
             label(assets_.readyText);
@@ -713,7 +757,7 @@ void ClassicSidebar::drawRingIcon(const BuildRingItem& it, int x, int y, const g
     case BuildRingItem::Unit: {
         const auto queues = w.unitQueues(side);
         const game::QueueState* mine = nullptr;
-        const bool busy = unitIconBusy(w, queues, it.type, &mine);
+        const bool busy = unitIconBusy(w, queues, it.type, &mine, w.selectedProducer(side, it.type));
         if (!busy || (!mine && extendedQueue && !specialUnit(T.units[it.type].specialBehavior))) {
             blit(icon(it.iconFrame, house, false), x, y);
             drawQueueCount(w, side, it.type, house, x, y);
@@ -944,7 +988,7 @@ void ClassicSidebar::drawButtons() {
 }
 
 void ClassicSidebar::draw(const game::World& w, int side, float camX, float camY, const std::vector<std::string>& messages,
-                          int cursorMode, float mouseX, float mouseY) {
+                          int cursorMode, float mouseX, float mouseY, radar::Large* large) {
     const Uint64 now = SDL_GetTicks();
     if (now - pulseAt_ >= 16) {  // one step per original frame at 60 fps
         pulse_ = (pulse_ + int((now - pulseAt_) / 16)) % 41;
@@ -956,7 +1000,7 @@ void ClassicSidebar::draw(const game::World& w, int side, float camX, float camY
     SDL_SetRenderClipRect(r_, nullptr);
     SDL_SetRenderScale(r_, float(scale_), float(scale_));
     drawBackdrop();
-    drawRadar(w, side, camX, camY);
+    drawRadar(w, side, camX, camY, large);
     drawPower(w, side);
     drawCredits(w, side);
     if (page_ == Page::Normal) drawStrips(w, side);
@@ -983,6 +1027,11 @@ void ClassicSidebar::draw(const game::World& w, int side, float camX, float camY
 
 bool ClassicSidebar::radarCell(float gx, float gy, const game::World& w, int& cx, int& cy) const {
     const int mw = w.width(), mh = w.height();
+    if (radar::largeMap(mw, mh)) {
+        cx = int(gx) - (kMiniMapX + dx_) + radarWindow_.x;
+        cy = int(gy) - kRadarY + radarWindow_.y;
+        return radarWindow_.width == mw && radarWindow_.height == mh && radarWindow_.contains(cx, cy);
+    }
     const int ox = (kRadarSize - mw) / 2, oy = (kRadarSize - mh) / 2;
     const int rx = kMiniMapX + dx_, ry = kRadarY;
     const int x = int(gx), y = int(gy);
@@ -995,6 +1044,12 @@ bool ClassicSidebar::radarCell(float gx, float gy, const game::World& w, int& cx
 
 bool ClassicSidebar::worldToRadar(float wx, float wy, const game::World& w, int side, float& gx, float& gy) const {
     if (!radarOn(w, side) && !navigateWithoutRadar) return false;
+    if (radar::largeMap(w.width(), w.height())) {
+        if (wx < 0 || wy < 0 || !radarWindow_.contains(int(wx / 32), int(wy / 32))) return false;
+        gx = float(kMiniMapX + dx_ + (wx / 32. - radarWindow_.x));
+        gy = float(kRadarY + (wy / 32. - radarWindow_.y));
+        return true;
+    }
     const int ox = (kRadarSize - w.width()) / 2, oy = (kRadarSize - w.height()) / 2;
     gx = float(kMiniMapX + dx_ + ox) + wx / 32.0f;
     gy = float(kRadarY + oy) + wy / 32.0f;
@@ -1100,7 +1155,8 @@ ClassicAction ClassicSidebar::mouseDown(float sx, float sy, int button, const ga
             const game::QueueState q = w.buildingQueue(side);
             if (button == SDL_BUTTON_RIGHT)
                 return idx < int(list.size()) ? A{A::CancelBuilding, list[std::size_t(idx)].type} : A{};
-            if (q.active && q.ready) return {A::BeginPlacement, q.type};
+            if (q.active && q.ready && (!extendedQueue || (idx < int(list.size()) && list[std::size_t(idx)].type == q.type)))
+                return {A::BeginPlacement, q.type};
             return idx < int(list.size()) ? A{A::BuildBuilding, list[std::size_t(idx)].type} : A{};
         }
         const auto list = w.buildableUnits(side);
@@ -1110,7 +1166,7 @@ ClassicAction ClassicSidebar::mouseDown(float sx, float sy, int button, const ga
         const int beh = T.units[type].specialBehavior;
         if (button == SDL_BUTTON_RIGHT) return specialUnit(beh) ? A{} : A{A::CancelUnit, type};
         if (specialUnit(beh)) {
-            const auto q = w.unitQueueFor(side, type);
+            const auto q = w.unitQueueFor(side, type, w.selectedProducer(side, type));
             if (!q.active || !q.ready) return {};
             if (game::palacePowerTargets(beh)) return {A::TargetWeapon, beh};
             return {A::SpecialWeapon, beh};

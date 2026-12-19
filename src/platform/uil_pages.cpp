@@ -1,13 +1,7 @@
 #include "platform/uil_pages.hpp"
 
-#include "formats/language.hpp"
 #include "platform/movies.hpp"
-#include "platform/settings.hpp"
 #include "platform/ui.hpp"
-#include "render/ui_text.hpp"
-
-#include <algorithm>
-#include <cmath>
 
 namespace d2k::platform {
 
@@ -35,90 +29,8 @@ UilPageStack::~UilPageStack() {
 
 std::string UilPageStack::pageFile(const std::string& menu) const { return res_.menuFile(menu); }
 
-// options.uil gets four rows of check boxes (not original; re/notes/campaign-flow.md §6.4):
-// "Extended queue" / "Cheats", "Modern effects" / "HD art", "Rally points" and "Unlimited orders" / "Unlimited
-// units" (re/notes/limits.md), with the tick / cross art of
-// setting.uil's check boxes, below the four value bars, which move closer together (15 px
-// instead of 30) to make room.
 const formats::UilPage* UilPageStack::page(const std::string& menu) const {
-    if (menu != "OPTIONS") return res_.page(pageFile(menu));
-    if (optionsBuilt_) return &optionsPage_;
-    const formats::UilPage* base = res_.page(pageFile(menu));
-    if (!base) return nullptr;
-    const formats::UilWidget* label = base->find("gsText");
-    if (!label) return base;
-    optionsBuilt_ = true;
-    optionsPage_ = *base;
-    const formats::UilWidget labelW = *label;
-    auto& ws = optionsPage_.widgets;
-    static const char* const kRowNames[4][2] = {
-        {"gsText", "gameSpeed"}, {"ssText", "scrollSpeed"}, {"cdvolText", "cdVol"}, {"sfxvolText", "fxVol"}};
-    for (auto& w : ws) {
-        for (int i = 0; i < 4; ++i)
-            if (w.name == kRowNames[i][0] || w.name == kRowNames[i][1]) w.y = 118 + i * 15;
-        if (w.name == "music" || w.name == "done") w.y = 247;
-    }
-    // Second check row: the Enhanced-mode presentation (docs/enhanced-graphics.md): "Modern
-    // effects" (Settings::effects) and "HD art" (artPack upscaled / an art pack vs original).
-    // Third row: "Rally points" (Settings::rallyPoints, game/rally.cpp). Fourth row: the limits
-    // (re/notes/limits.md): "Unlimited orders" (Settings::unlimitedOrders) / "Unlimited units"
-    // (Settings::unlimitedUnits, new games).
-    const char* const extra[] = {"extQueue", "cheats", "modernFx", "hdArt", "rally", "orderLimit", "unitLimit"};
-    for (int i = 0; i < 7; ++i) {
-        const int k = i < 5 ? i : i + 1;  // (slot 5: the resolution button right of "Rally points")
-        formats::UilWidget c;
-        c.kind = "CHECKBOX";
-        c.name = extra[i];
-        c.x = 200 + (k % 2) * 118;
-        c.y = 178 + (k / 2) * 16;
-        c.w = c.h = 16;
-        c.fields = {"JBoxOutLine", "JHighLightText", "Black", "tick", "cross", "SetValueBFTo gD2k TOGGLE"};
-        ws.push_back(c);
-        formats::UilWidget t = labelW;
-        t.name = std::string(extra[i]) + "Text";
-        t.x = c.x + 20;
-        t.y = c.y + 1;
-        t.w = k % 2 == 0 ? 96 : 84;
-        t.h = 16;
-        ws.push_back(t);
-    }
-    // Right of "Rally points": the Original-mode game resolution (Settings::resolution), cycled
-    // like the front end's SETTINGS button (D2kCycleResolution); a plain bevelled button (no art),
-    // so the in-game Game Settings page can change it while a battle runs (next frame).
-    formats::UilWidget res;
-    res.kind = "BUTTON";
-    res.name = "resolution";
-    res.x = 318;
-    res.y = 210;
-    res.w = 84;
-    res.h = 16;
-    res.fields = {"NoText", "LightRed", "VDarkRed", "Red", "DarkRed", "JRubberText", "JRubberTextDn", "None", "None"};
-    res.fields.resize(formats::UilWidget::fixedFields("BUTTON"));
-    res.fields.push_back("D2kCycleResolution");
-    ws.push_back(res);
-    return &optionsPage_;
-}
-
-void UilPageStack::cycleResolution() {
-    const auto& choices = Settings::resolutionChoices();
-    if (choices.empty()) return;
-    const auto it = std::find(choices.begin(), choices.end(), settings_.resolution);
-    const std::size_t i = it == choices.end() ? choices.size() - 1 : std::size_t(it - choices.begin());
-    settings_.resolution = choices[(i + 1) % choices.size()];
-}
-
-void UilPageStack::optionsOverrides(UilOverrides& ov) const {
-    const bool translated = formats::lang::activeCodepage() == formats::lang::kUtf8;
-    auto label = [translated](const char* text) { return translated ? render::tr(text) : text; };
-    ov.text["extQueueText"] = label("Extended queue");
-    ov.text["cheatsText"] = label("Cheats");
-    ov.text["modernFxText"] = label("Modern effects");
-    ov.text["hdArtText"] = label("HD art");
-    ov.text["rallyText"] = label("Rally points");
-    ov.text["orderLimitText"] = label("Unlimited orders");
-    ov.text["unitLimitText"] = label("Unlimited units");
-    const std::string resolution = Settings::resolutionLabel(settings_.resolution);
-    ov.text["resolution"] = std::string(label("Res: ")) + label(resolution.c_str());
+    return res_.page(pageFile(menu));
 }
 
 void UilPageStack::setStack(const std::vector<std::string>& menus) {
@@ -308,45 +220,6 @@ void UilPageStack::drawPages(const UiStage& st) {
         textInput_ = false;
         SDL_StopTextInput(SDL_GetRenderWindow(r_));
     }
-}
-
-// ---- OPTIONS (options.uil) -------------------------------------------------------------------
-// gameSpeed  "15 100 5"  gLimitedModelPct -> Settings::gameSpeed (GameSpeed of dune2000.ini)
-// scrollSpeed "4 40 2"   gScrollSize      -> Settings::scrollRate
-// cdVol      "0 100 5"   gCDVolume        -> Settings::musicVolume (0..1)
-// fxVol      "0 100 5"   gSFXVolume       -> Settings::soundVolume (0..1); PlaySample BUTTON
-
-void UilPageStack::enterOptions(UilState& s) {
-    s.values["gameSpeed"] = settings_.gameSpeed;
-    s.values["scrollSpeed"] = settings_.scrollRate;
-    s.values["cdVol"] = int(std::lround(settings_.musicVolume * 100));
-    s.values["fxVol"] = int(std::lround(settings_.soundVolume * 100));
-    s.checks["extQueue"] = settings_.extendedQueue();
-    s.checks["cheats"] = settings_.cheats;
-    s.checks["modernFx"] = settings_.effects == Settings::Effects::Modern;
-    s.checks["hdArt"] = settings_.artPack != "original";
-    s.checks["rally"] = settings_.rallyPoints;
-    s.checks["orderLimit"] = settings_.unlimitedOrders;
-    s.checks["unitLimit"] = settings_.unlimitedUnits;
-}
-
-void UilPageStack::applyOptions(const UilEvents& ev, UilState& s) {
-    if (ev.changed == "gameSpeed") settings_.gameSpeed = std::clamp(s.values["gameSpeed"], Settings::kMinGameSpeed, Settings::kMaxGameSpeed);
-    else if (ev.changed == "scrollSpeed") settings_.scrollRate = std::clamp(s.values["scrollSpeed"], Settings::kMinScrollRate, Settings::kMaxScrollRate);
-    else if (ev.changed == "cdVol") settings_.musicVolume = std::clamp(s.values["cdVol"], 0, 100) / 100.0f;
-    else if (ev.changed == "fxVol") {
-        settings_.soundVolume = std::clamp(s.values["fxVol"], 0, 100) / 100.0f;
-        ui_.addClickSound();  // "PlaySample BUTTON" on the SFX bar: hear the new volume
-    }
-    if (ev.checked == "extQueue")
-        settings_.productionQueue = s.checks["extQueue"] ? Settings::ProductionQueue::Extended : Settings::ProductionQueue::Original;
-    if (ev.checked == "cheats") settings_.cheats = s.checks["cheats"];
-    if (ev.checked == "modernFx")
-        settings_.effects = s.checks["modernFx"] ? Settings::Effects::Modern : Settings::Effects::Classic;
-    if (ev.checked == "hdArt") settings_.artPack = s.checks["hdArt"] ? "upscaled" : "original";
-    if (ev.checked == "rally") settings_.rallyPoints = s.checks["rally"];
-    if (ev.checked == "orderLimit") settings_.unlimitedOrders = s.checks["orderLimit"];
-    if (ev.checked == "unitLimit") settings_.unlimitedUnits = s.checks["unitLimit"];
 }
 
 std::vector<std::string> UilPageStack::wrapLines(const std::string& s, float w) const {

@@ -34,6 +34,7 @@ MATERIALS = {
     "drill":    ((0.72, 0.61, 0.43), 0, 0.88, "paint"),
     "linen":    ((0.88, 0.78, 0.59), 0, 0.90, "paint"),
     "chalk":    ((0.86, 0.86, 0.79), 0, 0.75, "paint"),
+    "canvas":   ((0.97, 0.955, 0.911), 0, 0.86, "paint"),
     "ceramic":  ((0.23, 0.28, 0.30), 0.17, 0.51, "steel"),
     "burnish":  ((0.59, 0.62, 0.60), 0.53, 0.42, "steel"),
     "seal":     ((0.082, 0.096, 0.12), 0, 0.71, "dark"),
@@ -301,7 +302,7 @@ class Uniform:
 
     def tunic(self, collar=None):
         self.on("chest", self.d["torso_w"], self.d["torso_d"], self.d["neck_z"]/5.55)
-        self.loft(.49 if self.stealth else .71,
+        self.loft("canvas" if self.tech else .49 if self.stealth else .71,
                   [(-.38, 0, -.05, 2.03, 1.31, 2.5), (.89, 0, .04, 2.01, 1.35, 2.6),
                    (2.98, 0, .06, 2.45, 1.59, 2.5), (4.38, 0, .01, 2.69, 1.54, 2.7),
                    (5.16, 0, -.04, 2.29, 1.13), (5.58, 0, .03, 1.18, 1.)], n=12)
@@ -333,12 +334,19 @@ class Uniform:
             self.loft("binding" if self.key == "THUMPER" else .51,
                       [(5.22, 0, -.18, 1.77, 1.69), (5.47, 0, -.21, 1.7, 1.62)], n=12)
         if self.tech:
-            self.faceplate(.94, (0, 1.44, 2.51), (2.19, .43, 3.24))
+            # The yoke joins the ivory sleeves across the back. Keep the
+            # two braces and the shoulder bands in team colours.
+            self.loft("canvas", [(3.93, 0, .03, 2.7, 1.59, 2.7), (4.38, 0, .01, 2.74, 1.58, 2.7),
+                            (5.21, 0, -.04, 2.31, 1.17), (5.52, 0, .03, 1.42, 1.17)], n=12)
+            self.faceplate("canvas", (0, 1.44, 2.51), (2.19, .43, 3.24))
             self.box("ceramic", (0, 1.67, 2.55), (.14, .09, 3.02))
             for s in (-1, 1):
-                self.loft("chalk", [(-.07, 1.16*s, 1.18, .27, .18, 4), (2.29, 1.35*s, 1.55, .28, .2, 4),
+                self.loft(.84, [(-.07, 1.16*s, 1.18, .27, .18, 4), (2.29, 1.35*s, 1.55, .28, .2, 4),
                                     (4.46, 1.51*s, 1.41, .29, .22, 4), (5.16, 1.54*s, .91, .27, .21, 4)], n=8)
-                self.box("chalk", (s*1.37, -1.27, 2.53), (.44, .42, 5.04), ry=s*8, rz=s*16)
+                self.box(.84, (s*1.37, -1.27, 2.53), (.54, .42, 5.04), ry=s*8, rz=s*16)
+                self.faceplate("chalk", (s*.59, 1.55, 1.29), (.81, .38, 1.12))
+                self.box("canvas", (s*.59, 1.76, 1.64), (.85, .11, .33))
+                self.box("burnish", (s*.59, 1.83, 1.61), (.19, .06, .13))
                 self.box("burnish", (s*1.47, 1.64, 3.48), (.66, .22, .58), ry=s*6, rz=-s*17)
                 self.box("weave", (s*1.49, 1.74, 3.49), (.37, .1, .32), ry=s*6, rz=-s*17)
             self.faceplate("ochre", (0, -1.47, 3.28), (1.72, .29, .72), rz=180)
@@ -406,13 +414,15 @@ class Uniform:
         radius = 1.11 if self.heavy else .8 if self.stealth or self.tech else .91
         for s in (-1, 1):
             tm = K.translate((s*self.d["sh_w"]/self.d["torso_w"], 0, 4.45)) @ K.rot_y(s*17)
-            tm = tm @ np.diag((radius, radius, radius, 1))
+            # The right pad has a shallower crown under the Trooper's long prop.
+            height = .84 if self.key == "TROOPER" and s > 0 else 1.
+            tm = tm @ np.diag((radius, radius, radius * height, 1))
             self.loft(.48, [(-1.07, s*.28, 0, 1.08, 1.37, 2.5), (-.45, s*.24, 0, 1.17, 1.56, 2.5),
                             (.46, s*.07, 0, .98, 1.29)], n=12, tm=tm)
             self.loft(.82, [(-.69, s*.32, 0, 1.08, 1.52, 2.5), (-.43, s*.29, 0, 1.21, 1.67, 2.6),
                             (.19, s*.22, -.02, 1.17, 1.71, 2.6), (.79, .04*s, 0, 1., 1.41),
                             (.97, 0, .04, .71, 1.02)], n=12, tm=tm)
-            trim = "glint" if self.guard else "ochre" if self.heavy else "chalk" if self.tech else .52
+            trim = "glint" if self.guard else "ochre" if self.heavy else 1. if self.tech else .52
             self.loft(trim, [(-.54, s*.32, 0, 1.24, 1.72, 2.68), (-.33, s*.29, 0, 1.26, 1.76, 2.68)],
                       n=12, tm=tm)
             if self.desert:
@@ -423,15 +433,15 @@ class Uniform:
                 continue
             # A flat chamfer interrupts the curve below the coloured crown.
             extra = .21 if self.heavy else 0
-            self.loft(1., [(-.04, .24*s, -.02, 1.31, 1.81, 2.85), (.18, .22*s, -.02, 1.29, 1.79, 2.85),
+            self.loft("canvas" if self.tech else 1., [(-.04, .24*s, -.02, 1.31, 1.81, 2.85), (.18, .22*s, -.02, 1.29, 1.79, 2.85),
                            (.87+extra, .04*s, 0, 1.02, 1.53, 2.85), (1.04+extra, 0, 0, .86, 1.21, 2.65)],
                       n=12, tm=tm)
             # Rank marks follow the sloping facet. A single mark stays visible at play size.
             for k in ((-.29, .29) if self.guard or self.tech else (0.,)):
-                self.put("glint" if self.guard else "chalk" if not self.stealth else "ceramic",
+                self.put("glint" if self.guard else .87 if self.tech else "ceramic" if self.stealth else "chalk",
                          box=((0, 0, 0), (.19, .29, .87)),
                          tm=tm @ K.translate((s*1.3, k, .52+extra*.5)) @ K.rot_y(-s*29))
-            self.put(.61, box=((0, .02, 1.03+extra), (.43, 1.86, .09)), tm=tm)
+            self.put(.88 if self.tech else .61, box=((0, .02, 1.03+extra), (.52 if self.tech else .43, 1.86, .09)), tm=tm)
 
     def pack(self):
         self.on("chest", self.d["pack_w"], self.d["pack_d"], self.d["pack_h"])
@@ -447,6 +457,9 @@ class Uniform:
         self.box(.92, (0, -5.44, 1.18), (1.93, .12, .38))
         self.box("binding", (0, -5.08, .11), (.38, .32, 1.41))
         # Bedroll and the bound selvage at the ends. Distinct from the square pack.
+        pack = self.basis
+        if self.key == "TROOPER":
+            self.basis = K.translate((-.65, 0, 0)) @ pack
         self.loft("linen", [(-2.87, -3.12, 5.86, .86, .78), (-2.46, -3.13, 5.93, 1.12, .96),
                             (-1.84, -3.13, 5.91, 1.01, .87), (-.24, -3.1, 5.95, 1.19, .97),
                             (1.8, -3.13, 5.92, 1.03, .86), (2.41, -3.13, 5.91, 1.15, .96),
@@ -457,6 +470,8 @@ class Uniform:
             self.loft("weave", rings, "x", tm=K.translate((s*1.74, 0, 0)))
             self.tube("binding", (s*2.85, -3.1, 5.89), (s*2.91, -3.1, 5.89), .54, 10)
             self.tube("drill", (s*2.9, -3.11, 5.89), (s*2.98, -3.11, 5.89), .32, 8)
+        self.basis = pack
+        for s in (-1, 1):
             self.box("binding", (s*1.54, -4.97, 3.28), (.41, .27, 3.07))
             self.box("binding", (s*1.62, -4.46, 5.1), (.4, .26, 1.49), rx=-43)
             self.box("webbing", (s*1.54, -5.15, 3.91), (.22, .12, .84))
@@ -497,7 +512,7 @@ class Uniform:
     def arm(self, suffix, s, wrist=False):
         r = self.d["arm"]
         self.on("upper_arm"+suffix, r, 1, r)
-        self.loft(.78, [(-.48, 0, 0, .66, .7), (.34, 0, 0, .95, .89),
+        self.loft("canvas" if self.tech else .78, [(-.48, 0, 0, .66, .7), (.34, 0, 0, .95, .89),
                         (1.51, 0, .026*s, .87, .84), (1.94, .03, -.05*s, .79, .76),
                         (2.31, -.07, 0, .92, .85), (2.55, .08, .02*s, .76, .77),
                         (2.89, -.01, 0, .8, .8), (3.45, 0, 0, .65, .63)], "y", 8)
@@ -509,7 +524,7 @@ class Uniform:
         self.loft("weave", [(2.63, -.14, 0, .74, .83), (3.17, -.21, 0, .76, .81),
                             (3.58, -.21, 0, .53, .59)], "y", 8)
         self.on("forearm"+suffix, r, 1, r)
-        fabric = "chalk" if self.tech else "drill" if self.desert else .65
+        fabric = "canvas" if self.tech else "drill" if self.desert else .65
         self.loft(fabric, [(-.26, 0, 0, .68, .69), (.6, 0, 0, .81, .78),
                            (1.43, 0, 0, .79, .75), (2.23, .04, 0, .68, .64),
                            (2.69, 0, 0, .62, .62)], "y", 8)
@@ -563,7 +578,7 @@ class Uniform:
     def leg(self, suffix, s):
         r = self.d["leg"]
         self.on("thigh"+suffix, r, self.b["thigh"]/4.5, r)
-        trouser = "chalk" if self.tech else "drill" if self.desert else .4 if self.stealth else .61
+        trouser = "canvas" if self.tech else "drill" if self.desert else .4 if self.stealth else .61
         self.loft(trouser, [(-.38, -.03, 0, .98, .93), (.51, -.06, 0, 1.19, 1.12),
                              (1.54, -.02, .03*s, 1.21, 1.1), (2.71, .04, 0, 1.08, .99),
                              (3.22, .11, -.07*s, .93, .93), (3.59, -.08, 0, 1.02, .94),
@@ -580,7 +595,7 @@ class Uniform:
         else:
             # Side pocket with a flap, reinforced seam and thigh band.
             self.tube("binding" if self.tech else .42, (1.02*s, .33, .36), (s*.86, 3.33, .39), .083)
-            self.loft(.94 if self.tech else .49, [(2.58, .04, 0, 1.16, 1.09),
+            self.loft("chalk" if self.tech else .49, [(2.58, .04, 0, 1.16, 1.09),
                                                   (2.92, .06, -.02*s, 1.12, 1.07)], "y")
             self.faceplate(.73 if not self.tech else "webbing", (s*1.04, 1.98, 0),
                            (1.58, .56, 1.43), rz=-s*90)

@@ -348,7 +348,7 @@ CampaignAction CampaignScreens::special(const std::string& menu, bool& handled) 
     // The territory map's Load / Save (Globe.uil): Load.uil / Save.uil over the map like the
     // original (UISaveGame FUN_00474e20 writes a campaign-map save there); Enhanced loads from
     // the modern load page (it lists both kinds of saves).
-    else if (m == "LOAD" && settings_.enhanced()) a.kind = CampaignAction::LoadPage;
+    else if (m == "LOAD" && settings_.enhancedMenus()) a.kind = CampaignAction::LoadPage;
     else if (m == "LOAD" || m == "SAVE") openDialog(m);
     else if (m == "RISEOFMERCS") a.kind = CampaignAction::CustomMissions;
     else if (m == "D2K_EMPEROR") a.kind = CampaignAction::EmperorCampaign;  // our button (pageFor)
@@ -617,7 +617,7 @@ bool CampaignScreens::scorePage() const { return current() == "SCORE_SINGLE"; }
 // ---- frame -----------------------------------------------------------------------------------
 
 CampaignAction CampaignScreens::frame() {
-    const bool enhanced = settings_.enhanced();
+    const bool enhanced = settings_.enhancedMenus();
     res_.setSmooth(enhanced);
     st_ = UiStage::fit(r_, enhanced);
     SDL_SetRenderDrawColor(r_, 0, 0, 0, 255);
@@ -703,7 +703,7 @@ void CampaignScreens::drawGlobeBelow() {
 // closing them (Cancel, a save written) returns to the map, Load hands the slot to the menu.
 CampaignAction CampaignScreens::drawDialog() {
     drawGlobeBelow();
-    const InGameAction a = dialog_->frame(settings_.enhanced());
+    const InGameAction a = dialog_->frame(settings_.enhancedMenus());
     for (MenuSound& m : dialog_->takeSounds()) sounds_.push_back(std::move(m));
     CampaignAction out;
     switch (a.kind) {
@@ -773,7 +773,7 @@ void CampaignScreens::rebuildMap() {
         if (!mapTex_) return;
         SDL_SetTextureBlendMode(mapTex_, SDL_BLENDMODE_BLEND);
     }
-    SDL_SetTextureScaleMode(mapTex_, settings_.enhanced() ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
+    SDL_SetTextureScaleMode(mapTex_, settings_.enhancedMenus() ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
     SDL_Texture* old = SDL_GetRenderTarget(r_);
     SDL_Rect vp;
     SDL_GetRenderViewport(r_, &vp);
@@ -806,8 +806,8 @@ CampaignAction CampaignScreens::drawGlobe(const formats::UilPage& page) {
         globe_.acc -= kStepSeconds;
         stepGlobe();
     }
-    if (mapSmooth_ != settings_.enhanced()) {
-        mapSmooth_ = settings_.enhanced();
+    if (mapSmooth_ != settings_.enhancedMenus()) {
+        mapSmooth_ = settings_.enhancedMenus();
         globe_.dirty = true;
     }
     if (globe_.dirty) rebuildMap();

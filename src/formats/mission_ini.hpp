@@ -32,6 +32,7 @@ struct MissionIni {
     std::string textUib;              // replacement for UI_DATA/Text.UIB (mods folder UI_DATA first)
     std::string textUibBriefingKey;   // briefing entry in that table
     std::string briefing;             // raw Briefing= ('_' = line break)
+    std::string coopBriefing;         // raw CoopBriefing= (0.0.7): extra text for co-op games, shown after the briefing
     // Not original (OpenD2K's own missions, see findBuiltinMission): the stem of the map of the
     // player's own data the mission runs on - the mission folder holds no .MAP.
     std::string baseMap;
@@ -68,6 +69,7 @@ IniFile mergeLocalizedIni(const IniFile& base, const IniFile& overlay);
 // font's 0xAC line break). Returns '\n'-separated text.
 std::string missionBriefingText(const std::string& raw);
 std::string missionBriefingUtf8(const MissionIni& mission);
+std::string missionCoopBriefingUtf8(const MissionIni& mission);  // CoopBriefing= (empty: none)
 
 // Paths in the game folder (the parent of the data folder). Empty when missing.
 //   CustomCampaignData/<campaignFolder>

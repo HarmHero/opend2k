@@ -238,7 +238,7 @@ int World::getRefineryIndex(int side) {
 
 // GetNearestBuildingWithBehavior 0x4a5f80: Manhattan distance to the building's Max corner
 // (+0x18/+0x19), u16 compare; returns the building's exit point 1 tile.
-Building* World::nearestBuildingWithBehaviour(int x, int y, int side, int beh, int& ox, int& oy) {
+Building* World::nearestBuildingWithBehaviour(int x, int y, int side, int beh, int& ox, int& oy, bool operationalOnly) {
     Side& s = sides_[side];
     Building* best = nullptr;
     int bestD = 0x4000;
@@ -246,10 +246,12 @@ Building* World::nearestBuildingWithBehaviour(int x, int y, int side, int beh, i
         Building& b = s.buildings[i];
         const auto& t = buildingTemplate(b);
         if (t.specialBehavior != beh) continue;
-        const int d = std::abs((b.maxY & 0xff) - (y & 0xff)) + std::abs((b.maxX & 0xff) - (x & 0xff));
+        if (operationalOnly && (!b.alive || b.health <= 0 || b.state == 17 ||
+                                (b.flags & (building_flags::kSelling | building_flags::kBuildup)))) continue;
+        const int d = std::abs(coords().t8(b.maxY) - coords().t8(y)) + std::abs(coords().t8(b.maxX) - coords().t8(x));
         if (static_cast<std::uint16_t>(d) < static_cast<std::uint16_t>(bestD)) {
-            ox = static_cast<std::uint8_t>(b.tileX + t.exitPoint1X);
-            oy = static_cast<std::uint8_t>(b.tileY + t.exitPoint1Y);
+            ox = coords().t8(b.tileX + t.exitPoint1X);
+            oy = coords().t8(b.tileY + t.exitPoint1Y);
             bestD = d;
             best = &b;
         }
@@ -260,8 +262,8 @@ Building* World::nearestBuildingWithBehaviour(int x, int y, int side, int beh, i
 // The docking tile of a refinery: building top-left (from the position) + exit point 1.
 void World::refineryDock(const Building& b, int& x, int& y) const {
     const auto& t = buildingTemplate(b);
-    x = static_cast<std::uint8_t>(div32(px16(b.posX)) + t.exitPoint1X);
-    y = static_cast<std::uint8_t>(div32(px16(b.posY) - t.artHeight) + t.exitPoint1Y);
+    x = coords().t8(div32(px16(b.posX)) + t.exitPoint1X);
+    y = coords().t8(div32(px16(b.posY) - t.artHeight) + t.exitPoint1Y);
 }
 
 // FUN_0044d970: unless (x,y) holds spice level 3 or 4, look in the 3x3 block around it for a
@@ -283,11 +285,62 @@ bool World::betterSpiceNearby(int& x, int& y) const {
     return found;
 }
 
+// Not original ("Idle harvesters: Back to work"; MrChaser and strategyfun, YouTube co-op stream 2026-12-14): every
+// kIdleHarvesterPeriod ticks, a harvester of any side standing idle (UnitState::Idle, on the ground, taking orders)
+// is noted with the tick it was first seen so; once it has stayed idle kIdleHarvesterTicks it goes back to work as
+// after a delivery: to the spice nearest its last spot (findNearestSpice), or with a load and no spice left to the
+// refinery. A harvester that is anything but idle at a look is forgotten (so any order restarts the wait).
+void World::updateIdleHarvesters() {
+    if ((gameTicks_ % kIdleHarvesterPeriod) != 0) return;
+    std::vector<std::uint32_t> seen;
+    for (int sideId = 0; sideId < kMaxSides; ++sideId) {
+        Side& s = sides_[sideId];
+        for (int i = s.firstUnit; i != -1; i = s.nextObject(i)) {
+            Unit& u = s.units[static_cast<std::size_t>(i)];
+            if (!u.alive || u.state != UnitState::Idle || (u.flags & (kFlying | kCarried)) || !unitCanTakeOrders(&u, false) ||
+                unitTemplate(u).specialBehavior != behaviour::kHarvester)
+                continue;
+            const std::uint32_t key = (static_cast<std::uint32_t>(sideId) << 16) | static_cast<std::uint32_t>(i);
+            std::uint32_t since = gameTicks_;
+            for (std::size_t k = 0; k + 1 < idleHarvesterSince_.size(); k += 2)
+                if (idleHarvesterSince_[k] == key) {
+                    since = idleHarvesterSince_[k + 1];
+                    break;
+                }
+            if (gameTicks_ - since < kIdleHarvesterTicks) {
+                seen.push_back(key);
+                seen.push_back(since);
+                continue;
+            }
+            int x = u.blockFromX, y = u.blockFromY;
+            if (findNearestSpice(u, x, y)) {
+                u.targetX = u.rememberX = x;
+                u.targetY = u.rememberY = y;
+                unitAdjustState(u, UnitState::MovingToHarvest);
+            } else if (u.byte29 != 0) {
+                unitAdjustState(u, UnitState::MovingToRefinery);
+            } else {
+                seen.push_back(key);  // nothing to harvest: look again after another wait
+                seen.push_back(gameTicks_);
+            }
+        }
+    }
+    // (Units are walked in list order, which is not the slot order; sort so the saved list is canonical.)
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;
+    for (std::size_t k = 0; k + 1 < seen.size(); k += 2) pairs.emplace_back(seen[k], seen[k + 1]);
+    std::sort(pairs.begin(), pairs.end());
+    idleHarvesterSince_.clear();
+    for (const auto& p : pairs) {
+        idleHarvesterSince_.push_back(p.first);
+        idleHarvesterSince_.push_back(p.second);
+    }
+}
+
 // FUN_0044d760: the remembered spot if it still has spice, else the spice cell (free of
 // units/buildings) nearest to it; ties go to the one nearest to the refinery. Quirk: the
 // refinery tile comes from PosY, which includes the art height offset.
 bool World::findNearestSpice(const Unit& u, int& ox, int& oy) {
-    const int rx = u.rememberX & 0xff, ry = u.rememberY & 0xff;
+    const int rx = coords().t8(u.rememberX), ry = coords().t8(u.rememberY);
     if (inBounds(rx, ry) && (cell(rx, ry).flags & kSpiceMask)) {
         ox = rx;
         oy = ry;
@@ -321,8 +374,8 @@ bool World::findNearestSpice(const Unit& u, int& ox, int& oy) {
 // tile_driveon_49E290: in the 3x3 block around (x,y), the last free drivable cell; failing
 // that the last drivable cell of `side` that is not a plain building tile (returns false).
 bool World::findDriveOnTileNear(int side, int& x, int& y) const {
-    const int y0 = std::max((y & 0xff) - 1, 0), y1 = std::min((y & 0xff) + 2, height_);
-    const int x0 = std::max((x & 0xff) - 1, 0), x1 = std::min((x & 0xff) + 2, width_);
+    const int y0 = std::max(coords().t8(y) - 1, 0), y1 = std::min(coords().t8(y) + 2, height_);
+    const int x0 = std::max(coords().t8(x) - 1, 0), x1 = std::min(coords().t8(x) + 2, width_);
     bool found = false;
     for (int yy = y0; yy < y1; ++yy)
         for (int xx = x0; xx < x1; ++xx) {
@@ -350,7 +403,7 @@ bool World::findDriveOnTileNear(int side, int& x, int& y) const {
 bool World::nearestFreeTile(int& x, int& y, int radius) const {
     static constexpr int kDx[4] = {-1, 0, 1, 0}, kDy[4] = {0, 1, 0, -1}, kInc[4] = {0, 1, 0, 1};  // 0x4eb2d8..
     const int limit = (radius & 0xff) * 2 + 2;
-    int cx = x & 0xff, cy = y & 0xff, dir = 0;
+    int cx = coords().t8(x), cy = coords().t8(y), dir = 0;
     std::uint8_t leg = 1, count = 1;
     do {
         cx += kDx[dir];
@@ -368,6 +421,15 @@ bool World::nearestFreeTile(int& x, int& y, int radius) const {
         }
     } while (leg < limit);
     return false;
+}
+
+// A carryall's new drop tile when its own is blocked (Carryall FLYING_DOWN: GetNearestFreeTileForUnit, radius 8).
+// The original keeps the old tile when nothing within 8 cells is free, and the carryall descends, climbs and descends
+// there for ever (a crowded base on a small plateau; mod8596, Discord 2026-12-05: a carryall with a harvester looping
+// over a building). Not original, with the rule "Delivery retries": then 16 and 32 cells.
+void World::carryallFreeTile(int& x, int& y) const {
+    if (nearestFreeTile(x, y, 8) || !starportRetry_) return;
+    if (!nearestFreeTile(x, y, 16)) nearestFreeTile(x, y, 32);
 }
 
 // =======================================================================================
@@ -662,12 +724,12 @@ int World::pickupEntryFor(const Side& s, const Unit& c) const {
     for (int i = 0; i < s.pickupCount; ++i) {
         const PickupEntry& e = s.pickup[i];
         if (e.state != 1) continue;
-        const std::uint32_t mine = dist(c, e.x & 0xff, e.y & 0xff);
+        const std::uint32_t mine = dist(c, coords().t8(e.x), coords().t8(e.y));
         bool nearest = true;
         for (int j = s.firstUnit; j != -1; j = s.nextObject(j)) {
             const Unit& o = s.units[j];
             if (unitTemplate(o).specialBehavior == behaviour::kCarryall && o.state == UnitState::Idle &&
-                !(o.flags & kDelivery) && dist(o, e.x & 0xff, e.y & 0xff) < mine)
+                !(o.flags & kDelivery) && dist(o, coords().t8(e.x), coords().t8(e.y)) < mine)
                 nearest = false;
         }
         if (nearest) return i;
@@ -706,10 +768,11 @@ void World::queueDelivery(Side& s, int x, int y, int unitType, int type, int dep
     while (i < 10 && s.deliveries[i].active) ++i;
     if (i >= 10) return;  // DebugFatal "Too many deliveries"
     Delivery& d = s.deliveries[i];
+    d.veteranDrop = false;
     d.active = true;
     d.started = false;
-    d.x = x & 0xff;
-    d.y = y & 0xff;
+    d.x = coords().t8(x);
+    d.y = coords().t8(y);
     d.time = gameTicks_;
     d.deployAction = deployAction;
     d.entryEdge = -1;  // (not original field)
@@ -721,6 +784,17 @@ void World::queueDelivery(Side& s, int x, int y, int unitType, int type, int dep
 // Carryall_GetEntryPoint 0x49e6b0: the nearest map edge, `extra + 4` tiles outside it, as
 // 16-bit coordinates with the original's unsigned comparisons. Returns the facing.
 int World::carryallEntryPoint(int& x, int& y, int extra) const {
+    if (coords().large()) {
+        // Maps above 255 (docs/large-maps.md): flights start and end on the map, 40 cells from the drop tile towards
+        // the nearest edge (a 16.16 position just past the east / south edge of a 1024 map would not fit 32 bits).
+        const int dl = x, dr = width_ - 1 - x, du = y, dd = height_ - 1 - y;
+        const int m = std::min(std::min(dl, dr), std::min(du, dd));
+        if (m == du) { y = std::max(0, y - kLargeFlightDistance); return 0x10; }
+        if (m == dd) { y = std::min(height_ - 1, y + kLargeFlightDistance); return 0; }
+        if (m == dl) { x = std::max(0, x - kLargeFlightDistance); return 8; }
+        x = std::min(width_ - 1, x + kLargeFlightDistance);
+        return 0x18;
+    }
     const int b = (extra + 4) & 0xff;
     const std::uint32_t ux = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(x)));
     const std::uint32_t uy = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(y)));
@@ -744,9 +818,27 @@ int World::carryallEntryPoint(int& x, int& y, int extra) const {
     return 0x18;
 }
 
+// Maps above 255 (not original; protocol 43): an ornithopter that has fired its shots (kLeaving) is
+// removed kLargeFlightDistance cells from its target, or one cell before the map's edge (a 16.16 position past the east
+// edge of a 1024 map would not fit 32 bits), instead of flying across the whole map to its far edge.
+bool World::largeOrnithopterGone(const Unit& u) const {
+    if (!(u.flags & kLeaving)) return false;
+    const int x = u.blockToX, y = u.blockToY;
+    if (x <= 0 || y <= 0 || x >= width_ - 1 || y >= height_ - 1) return true;
+    return std::max(std::abs(x - u.targetX), std::abs(y - u.targetY)) >= kLargeFlightDistance;
+}
+
 // Not original (cheat reinforcements): like carryallEntryPoint, but from a given edge (0 N,
 // 1 E, 2 S, 3 W), 4 tiles outside it, in line with the drop tile.
 int World::edgeEntryPoint(int& x, int& y, int edge) const {
+    if (coords().large()) {  // maps above 255: 40 cells from the drop tile towards that edge, on the map
+        switch (edge & 3) {
+        case 0: y = std::max(0, y - kLargeFlightDistance); return 0x10;
+        case 1: x = std::min(width_ - 1, x + kLargeFlightDistance); return 0x18;
+        case 2: y = std::min(height_ - 1, y + kLargeFlightDistance); return 0;
+        default: x = std::max(0, x - kLargeFlightDistance); return 8;
+        }
+    }
     switch (edge & 3) {
     case 0: y = -4; return 0x10;
     case 1: x = width_ + 4; return 0x18;
@@ -772,8 +864,8 @@ void World::updateDeliveries(Side& s) {
         const int dir = d.entryEdge >= 0 ? edgeEntryPoint(ex, ey, d.entryEdge) : carryallEntryPoint(ex, ey, 0);
         int idx = -1;
         if (d.type == 1) {
-            idx = addUnit(s.id, static_cast<std::uint8_t>(T.groupIds[group_ids::kCarryall]), ex & 0xff, ey & 0xff, ex & 0xff,
-                          ey & 0xff, 0, 0);
+            idx = addUnit(s.id, static_cast<std::uint8_t>(T.groupIds[group_ids::kCarryall]), coords().off8(ex),
+                          coords().off8(ey), coords().off8(ex), coords().off8(ey), 0, 0);
             if (idx < 0) return;
             --s.carryallCount;  // delivery carryalls are not counted
             Unit& c = s.units[idx];
@@ -789,11 +881,13 @@ void World::updateDeliveries(Side& s) {
             // Starport order: one frigate at a time (a frigate still alive postpones it), from the
             // map edge nearest to the drop point (starport tile x + 1, y - 2) to that point.
             const int frigate = static_cast<std::uint8_t>(T.groupIds[group_ids::kFrigate]);
-            if (s.unitsExistPerType[frigate] != 0) {
+            // (Not original, "Starport order limit: 6 per starport": the loads of one purchase fly at the same time,
+            // each to its own starport; a new purchase waits for all of them, starportFrigateBusy.)
+            if (s.unitsExistPerType[frigate] != 0 && !starportPerStarport()) {
                 d.started = false;
                 continue;
             }
-            const int pi = s.primaryBuilding[7];
+            const int pi = frigateStarport(s, d);
             if (pi == kNoIndex) {  // starport gone: refund what is still booked (the delivery stays stuck)
                 starportRefund(s);
                 return;
@@ -803,7 +897,7 @@ void World::updateDeliveries(Side& s) {
             ex = sx;
             ey = sy;
             const int fdir = carryallEntryPoint(ex, ey, 0);
-            idx = addUnit(s.id, frigate, ex & 0xff, ey & 0xff, ex & 0xff, ey & 0xff, 0, 0);
+            idx = addUnit(s.id, frigate, coords().off8(ex), coords().off8(ey), coords().off8(ex), coords().off8(ey), 0, 0);
             if (idx < 0) {
                 if (starportRetry_) {  // not original: try again soon (the original leaves the order started)
                     d.started = false;
@@ -816,8 +910,8 @@ void World::updateDeliveries(Side& s) {
             --s.unitsBuiltPerType[c.type];
             c.posX = static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int16_t>(ex)) << 21);
             c.posY = static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int16_t>(ey)) << 21);
-            c.targetX = sx & 0xff;
-            c.targetY = sy & 0xff;
+            c.targetX = coords().t8(sx);
+            c.targetY = coords().t8(sy);
             c.facing = c.facingTurret = fdir;
             s.starportFrigateBusy = true;
         } else {
@@ -846,7 +940,7 @@ bool World::carryallDrop(Unit& c) {
     const int type = d.type;
     const std::uint32_t period = type != 2 ? 4 : 8;
     if (gameTicks_ % period != 0) return true;
-    int x = c.blockToX & 0xff, y = c.blockToY & 0xff;
+    int x = coords().t8(c.blockToX), y = coords().t8(c.blockToY);
     const std::uint32_t f = inBounds(x, y) ? cell(x, y).flags : 0;
     if (starportRetry_) {
         // Not original ("Starport: retry blocked deliveries", PR #44 by morfidon): a frigate keeps the paid
@@ -908,6 +1002,7 @@ bool World::carryallDrop(Unit& c) {
         }
         if (idx >= 0) {
             Unit& v = s.units[idx];
+            if (d.veteranDrop) grantImperialRank(c.side, idx);
             v.facing = c.facing;
             v.tag = d.tag;  // community patch Mod__UnitDeliver: delivered units get the delivery's tag
             const int beh = unitTemplate(v).specialBehavior;
@@ -944,9 +1039,9 @@ bool World::carryallDrop(Unit& c) {
 // Flying
 
 void World::markFlyer(int x, int y, bool on) {  // MarkTileFlyingUnit 0x49f370 / FUN_0049f330
-    x &= 0xff;
-    y &= 0xff;
-    if (x >= width_ || y >= height_) return;
+    x = coords().off8(x);  // a flyer off the map: bytes in the original (Original maps), signed above 128
+    y = coords().off8(y);
+    if (x < 0 || y < 0 || x >= width_ || y >= height_) return;
     if (on) cell(x, y).flags |= kFlyer;
     else cell(x, y).flags &= ~kFlyer;
 }
@@ -986,13 +1081,21 @@ bool World::flyUnit(Unit& u, bool hover) {
             }
         }
         // A leaving delivery carryall dies once off the map (bytes: x < 0 wraps to >= 252).
-        if ((width_ + 4 <= (u.blockToX & 0xff) || height_ + 4 <= (u.blockToY & 0xff)) && (u.flags & kDelivery) &&
-            (u.flags & kLeaving)) {
+        // Above 128 the tile is kept signed. The original (bytes) drops a carryall leaving west / north at its first
+        // negative tile (-1 = 255) and one leaving east / south at width + 4: the same, read signed.
+        // Maps above 255: the exit point is on the map (carryallEntryPoint): it leaves there.
+        const bool offMap = coords().mode == CoordMode::Original
+                                ? (width_ + 4 <= (u.blockToX & 0xff) || height_ + 4 <= (u.blockToY & 0xff))
+                            : coords().large()
+                                ? (beh == behaviour::kOrnithopter ? largeOrnithopterGone(u)
+                                                                  : (u.blockToX == u.targetX && u.blockToY == u.targetY))
+                                : (u.blockToX < 0 || u.blockToY < 0 || u.blockToX >= width_ + 4 || u.blockToY >= height_ + 4);
+        if (offMap && (u.flags & kDelivery) && (u.flags & kLeaving)) {
             unitAdjustState(u, UnitState::Dead);
             return true;
         }
-        const std::int32_t tcx = (u.targetX & 0xff) * 0x200000 + 0x100000;
-        const std::int32_t tcy = (u.targetY & 0xff) * 0x200000 + 0x100000;
+        const std::int32_t tcx = coords().off8(u.targetX) * 0x200000 + 0x100000;  // (signed above 128: off the map)
+        const std::int32_t tcy = coords().off8(u.targetY) * 0x200000 + 0x100000;
         const int ttx = tcx >> 21, tty = tcy >> 21;
         const int pxX = px16(u.posX), pxY = px16(u.posY);
         if (beh != behaviour::kOrnithopter && ttx == div32(pxX) && tty == div32(pxY)) {
@@ -1037,8 +1140,8 @@ bool World::flyUnit(Unit& u, bool hover) {
     u.posY -= cosTableFlat(idx);
     markFlyer(u.blockToX, u.blockToY, false);
     const int nx = div32(px16(u.posX)), ny = div32(px16(u.posY));
-    u.blockToX = u.blockFromX = nx & 0xff;
-    u.blockToY = u.blockFromY = ny & 0xff;
+    u.blockToX = u.blockFromX = coords().off8(nx);
+    u.blockToY = u.blockFromY = coords().off8(ny);
     markFlyer(nx, ny, true);
     u.posSteps = 0;
     return true;
@@ -1085,15 +1188,15 @@ void World::updateCarryallIdle(Unit& u) {
         return;
     }
     if ((f & kCarrying) && !(f & kLeaving)) {
-        if (u.blockToX == (u.targetX & 0xff) && u.blockToY == (u.targetY & 0xff)) unitAdjustState(u, UnitState::FlyingDown);
+        if (u.blockToX == coords().off8(u.targetX) && u.blockToY == coords().off8(u.targetY)) unitAdjustState(u, UnitState::FlyingDown);
         else unitAdjustState(u, UnitState::Moving);
         return;
     }
     if (!(f & kAssigned)) {  // empty: leave over the nearest edge
-        int tx = u.blockToX & 0xff, ty = u.blockToY & 0xff;
+        int tx = coords().off8(u.blockToX), ty = coords().off8(u.blockToY);
         carryallEntryPoint(tx, ty, 0);
-        u.targetX = tx & 0xff;
-        u.targetY = ty & 0xff;
+        u.targetX = coords().off8(tx);
+        u.targetY = coords().off8(ty);
         unitAdjustState(u, UnitState::Moving);
     }
 }
@@ -1105,7 +1208,7 @@ void World::updateFlyingDown(Unit& u) {
     const std::uint32_t f = u.flags;
     if (f & kDelivery) {
         if (unitTemplate(u).specialBehavior == behaviour::kFrigate && !(f & kLeaving)) {
-            const int pi = s.primaryBuilding[7];
+            const int pi = frigateStarport(s, s.deliveries[u.lastMoved % 10]);  // (original: the primary starport)
             if (pi == kNoIndex) {  // starport gone: leave with the cargo
                 u.flags = (f & ~kAssigned) | kLeaving;
                 u.speed = unitTemplate(u).speed;
@@ -1114,8 +1217,8 @@ void World::updateFlyingDown(Unit& u) {
             }
             // The primary starport moved (destroyed / another one made primary): fly there.
             const Building& sp = s.buildings[static_cast<std::size_t>(pi) % s.buildings.size()];
-            const int sx = (div32(px16(sp.posX)) + 1) & 0xff, sy = (div32(px16(sp.posY)) - 2) & 0xff;
-            if (sx != (u.blockToX & 0xff) || sy != (u.blockToY & 0xff)) {
+            const int sx = coords().t8(div32(px16(sp.posX)) + 1), sy = coords().t8(div32(px16(sp.posY)) - 2);
+            if (sx != coords().t8(u.blockToX) || sy != coords().t8(u.blockToY)) {
                 unitAdjustState(u, UnitState::FlyingUp);
                 u.speed = unitTemplate(u).speed;
                 u.targetX = sx;
@@ -1124,8 +1227,8 @@ void World::updateFlyingDown(Unit& u) {
             }
         }
         if (u.posZ == 0xa0000 || unitTemplate(u).specialBehavior != behaviour::kCarryall ||
-            (canUnitUseSquare(u.targetX & 0xff, u.targetY & 0xff, u, u.side, 0) &&
-             !(starportRetry_ && (cell(u.targetX & 0xff, u.targetY & 0xff).flags & kBuilding)))) {
+            (canUnitUseSquare(coords().t8(u.targetX), coords().t8(u.targetY), u, u.side, 0) &&
+             !(starportRetry_ && (cell(coords().t8(u.targetX), coords().t8(u.targetY)).flags & kBuilding)))) {
             // (Not original, rule "retry blocked deliveries": CanUnitUseSquare lets a vehicle onto an own building's
             // exit tile - a factory exit, a repair pad - but Carryall_DropDelivery never drops onto a building cell
             // and a carryall delivery never gives up: it descended, waited, climbed and descended again for ever,
@@ -1133,7 +1236,10 @@ void World::updateFlyingDown(Unit& u) {
             // building cell sends it to the nearest free tile like any other blocked drop tile, below.)
             if (u.posZ < 0xa0001) {
                 if (!carryallDrop(u)) {
-                    if (unitTemplate(u).specialBehavior == behaviour::kFrigate) {
+                    // ("6 per starport", not original: only once the purchase's last load is down.)
+                    if (unitTemplate(u).specialBehavior == behaviour::kFrigate &&
+                        (!starportPerStarport() ||
+                         std::none_of(s.deliveries.begin(), s.deliveries.end(), [](const Delivery& o) { return o.active && o.type == 2; }))) {
                         s.starportFrigateBusy = false;  // the starport takes orders again
                         s.starportSpent = 0;            // CSide__ClearStarportBusy 0x46eaf0
                     }
@@ -1145,8 +1251,8 @@ void World::updateFlyingDown(Unit& u) {
                 u.posZ -= 0x10000;
             }
         } else {
-            int tx = u.targetX & 0xff, ty = u.targetY & 0xff;
-            nearestFreeTile(tx, ty, 8);
+            int tx = coords().t8(u.targetX), ty = coords().t8(u.targetY);
+            carryallFreeTile(tx, ty);
             u.targetX = tx;
             u.targetY = ty;
             unitAdjustState(u, UnitState::FlyingUp);
@@ -1162,7 +1268,7 @@ void World::updateFlyingDown(Unit& u) {
     if (u.enemyIndex == kNoIndex) return;  // DebugFatal "EnemyIndex out of range"
     if (f & kCarrying) {
         if (!canUnitUseSquare(u.targetX, u.targetY, u, u.side, 0)) {
-            nearestFreeTile(u.targetX, u.targetY, 8);
+            carryallFreeTile(u.targetX, u.targetY);
             pe.destX = u.targetX;
             pe.destY = u.targetY;
             unitAdjustState(u, UnitState::FlyingUp);
@@ -1304,7 +1410,7 @@ void World::updateImperialTribute(Side& s) {
 
 // ModelStarportPick 0x456fd0 (order 0x29): at most 6 units per order, 5 of a type, from the
 // stock; the price is paid now (LOWMONEY when it cannot be). "Starport order limit" (not original):
-// starportOrderCap() instead of 6 (10 / 15 / 20 / 40 = Unlimited).
+// starportOrderCap(side) instead of 6 (10 / 15 / 20 / 40 = Unlimited, 6 per starport).
 void World::starportPick(int side, int type) {
     Side& s = sides_[side & 7];
     std::uint32_t total = 0;
@@ -1316,7 +1422,7 @@ void World::starportPick(int side, int type) {
                                                                                  : s.spiceDrip);
     type &= 0xffff;
     if (type >= formats::kMaxUnitTypes) return;
-    if (total >= static_cast<std::uint32_t>(starportOrderCap()) || s.starportStock[type] == 0 || static_cast<std::uint32_t>(s.starportOrdered[type]) >= 5) return;
+    if (total >= static_cast<std::uint32_t>(starportOrderCap(side)) || s.starportStock[type] == 0 || static_cast<std::uint32_t>(s.starportOrdered[type]) >= 5) return;
     if (!spend(side, s.starportPrice[type])) {
         mentat(side, "LOWMONEY", true);
         return;
@@ -1351,6 +1457,7 @@ void World::starportPurchase(int side) {
     while (i < 10 && s.deliveries[i].active) ++i;
     if (i >= 10) return;  // DebugFatal "Too many deliveries"
     Delivery& d = s.deliveries[i];
+    d.veteranDrop = false;
     d.active = true;
     d.started = false;
     d.x = d.y = 0;
@@ -1369,6 +1476,72 @@ void World::starportPurchase(int side) {
         return;
     }
     s.starportFrigateBusy = true;
+    if (starportPerStarport() && n > 6) splitStarportPurchase(s, i, n);
+}
+
+// Not original ("Starport order limit: 6 per starport", 0.0.7, after Duke Falcon's request, forum.dune2k.com): the
+// purchase in delivery `first` (n units) becomes loads of 6, each its own frigate delivery due at the same time. Load
+// k flies to the k-th starport of the side (the primary first, then the others in pool order; Delivery::x = that
+// starport's slot + 1, see frigateStarport). Without a free delivery slot the rest stays in the last load.
+void World::splitStarportPurchase(Side& s, int first, int n) {
+    std::vector<int> ports{s.primaryBuilding[7]};
+    for (int b = s.firstBuilding; b != -1; b = s.nextObject(b))
+        if (b != s.primaryBuilding[7] && buildingTemplate(s.buildings[b]).specialBehavior == building_behaviour::kStarport) ports.push_back(b);
+    Delivery& head = s.deliveries[first];
+    const std::array<std::uint8_t, 40> all = head.units;
+    int load = 0, from = 0, slot = first;
+    while (from < n) {
+        Delivery& d = s.deliveries[slot];
+        const int take = (n - from > 6 && load + 1 < static_cast<int>(ports.size())) ? 6 : n - from;
+        if (slot != first) {
+            d = head;  // the same due time, type and flags
+            d.started = false;
+        }
+        d.units.fill(0xff);
+        for (int k = 0; k < take; ++k) d.units[static_cast<std::size_t>(k)] = all[static_cast<std::size_t>(from + k)];
+        d.x = ports[static_cast<std::size_t>(load) % ports.size()] + 1;
+        d.y = 0;
+        from += take;
+        if (from >= n) break;
+        ++load;
+        int next = 0;
+        while (next < 10 && s.deliveries[next].active) ++next;
+        if (next >= 10) {  // no slot left: the rest joins this load (up to 40, as the original's one frigate)
+            for (int k = take; k < 40 && from < n; ++k) d.units[static_cast<std::size_t>(k)] = all[static_cast<std::size_t>(from++)];
+            break;
+        }
+        slot = next;
+        s.deliveries[slot].active = true;  // (reserved; filled on the next turn of the loop)
+    }
+}
+
+// The starport a frigate delivery flies to: the primary starport (the original), or with "6 per starport" the one the
+// load was given (Delivery::x - 1) while it still stands, else the primary.
+int World::frigateStarport(const Side& s, const Delivery& d) const {
+    const int primary = s.primaryBuilding[7];
+    if (!starportPerStarport() || d.type != 2 || d.x <= 0 || primary == kNoIndex) return primary;
+    const int b = d.x - 1;
+    if (b >= static_cast<int>(s.buildings.size())) return primary;
+    const Building& sp = s.buildings[static_cast<std::size_t>(b)];
+    if (!sp.alive || buildingTemplate(sp).specialBehavior != building_behaviour::kStarport || (sp.flags & building_flags::kWasSold))
+        return primary;
+    return b;
+}
+
+int World::starportCount(int side) const {
+    if (side < 0 || side >= kMaxSides) return 0;
+    const Side& s = sides_[side];
+    int n = 0;
+    for (int b = s.firstBuilding; b != -1; b = s.nextObject(b))
+        if (buildingTemplate(s.buildings[b]).specialBehavior == building_behaviour::kStarport) ++n;
+    return n;
+}
+
+// The most units one starport order may hold: the original 6, the rule's 10 / 15 / 20, Unlimited = 40, or 6 per
+// starport the side owns (at most 40).
+int World::starportOrderCap(int side) const {
+    if (starportOrderLimit_ == kStarportPerStarport) return std::clamp(6 * starportCount(side), 6, kStarportUnlimitedCap);
+    return starportOrderLimit_ <= 0 ? kStarportUnlimitedCap : std::min(starportOrderLimit_, kStarportUnlimitedCap);
 }
 
 // ModelStarportCancel 0x4572f0 (0x2c): every pick back to the stock and refunded.
@@ -1440,7 +1613,7 @@ std::vector<StarportOption> World::starportUnits(int side) const {
             o.price = s.starportPrice[t];
             o.stock = s.starportStock[t];
             o.ordered = s.starportOrdered[t];
-            o.available = o.stock != 0 && !s.starportFrigateBusy && total < starportOrderCap();  // (original: total <= 5)
+            o.available = o.stock != 0 && !s.starportFrigateBusy && total < starportOrderCap(side);  // (original: total <= 5)
         }
         out.push_back(o);
     }
@@ -1506,8 +1679,8 @@ void World::placeCrate(int x, int y, std::uint32_t timer, int type, int image, i
     if (i < 0) return;
     Crate& c = crates_[i];
     c.active = true;
-    c.x = static_cast<std::uint8_t>(x);
-    c.y = static_cast<std::uint8_t>(y);
+    c.x = static_cast<std::uint16_t>(coords().t8(x));
+    c.y = static_cast<std::uint16_t>(coords().t8(y));
     c.timer = timer;
     c.type = static_cast<std::uint8_t>(type);
     c.image = static_cast<std::uint8_t>(image);
@@ -1576,16 +1749,16 @@ void World::spiceMound(int x, int y, int size) {
         const std::uint32_t r2 = static_cast<std::uint32_t>(rng_.next());
         const std::uint32_t r3 = static_cast<std::uint32_t>(rng_.next());
         const int dir = static_cast<int>(r1 & 0x1f), m = static_cast<int>(r3 % n);
-        const int tx = sinTable(dir, m) / 2048 + (x & 0xff);
-        const int ty = cosTable(dir, m) / 2048 + (y & 0xff);
+        const int tx = sinTable(dir, m) / 2048 + coords().t8(x);
+        const int ty = cosTable(dir, m) / 2048 + coords().t8(y);
         if (tx <= 0 || tx >= width_ || ty <= 0 || ty >= height_) continue;
         if (!(cell(tx, ty).flags & 0x710000u)) continue;
         do side = static_cast<std::uint8_t>((side + 1) & 7);
         while (!sides_[side].participates);
         const std::uint32_t r4 = static_cast<std::uint32_t>(rng_.next());
         const std::uint32_t r5 = static_cast<std::uint32_t>(rng_.next());
-        addBullet(side, static_cast<std::uint8_t>(G[50]), static_cast<int>(r2 & 0xf), kNoIndex, (x & 0xff) * 32 + 16,
-                  (y & 0xff) * 32 + 16, static_cast<int>(r5 & 0x1f) + tx * 32, static_cast<int>(r4 & 0x1f) + ty * 32);
+        addBullet(side, static_cast<std::uint8_t>(G[50]), static_cast<int>(r2 & 0xf), kNoIndex, coords().t8(x) * 32 + 16,
+                  coords().t8(y) * 32 + 16, static_cast<int>(r5 & 0x1f) + tx * 32, static_cast<int>(r4 & 0x1f) + ty * 32);
     }
     playNamed("S_SPICEMOUND", 0, x, y);
 }
@@ -1656,7 +1829,7 @@ void World::makeUnitsStealthInRange(int x, int y, int side) {
     Side& S = sides_[side & 7];
     for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
         Unit& u = S.units[i];
-        const int dx = u.blockFromX - (x & 0xff), dy = u.blockFromY - (y & 0xff);
+        const int dx = u.blockFromX - coords().t8(x), dy = u.blockFromY - coords().t8(y);
         if (static_cast<std::uint32_t>(dx * dx + dy * dy) >= 9) continue;
         if (unitTemplate(u).specialBehavior == behaviour::kSaboteur) {
             u.byte29 = 0xa0;
@@ -1670,7 +1843,7 @@ void World::makeUnitsStealthInRange(int x, int y, int side) {
 // Skirmish colour assignment (Game__MainLoopFrame 0x44a54e, GameType 1, after srand and before
 // Setup_SpawnMapObjects): slot 0 (the player) keeps gNetPlayerColor; slots 1..5 draw rand() & 7
 // until it is neither 4 nor 7 nor the colour of an earlier slot or of the player.
-void World::assignSkirmishColours(const std::array<int, kMaxSides>& fixed, int nFixed) {
+void World::assignSkirmishColours(const std::array<int, kMaxSides>& fixed, int nFixed, int sides) {
     constexpr int kSlots = 6;  // NetPlayersColor 0x6b922d..0x6b9395, stride 0x3c
     nFixed = std::clamp(nFixed, 1, kMaxSides);
     for (int i = 0; i < nFixed; ++i) {
@@ -1704,6 +1877,26 @@ void World::assignSkirmishColours(const std::array<int, kMaxSides>& fixed, int n
             for (int j = i + 1; j < kSlots; ++j)
                 if (fixedAi(j) == c) clash = true;
         } while (clash);
+    }
+    // Not original (the original has 6 player slots; Feda, Discord #bug-reports 2026-12-16): the 7th and 8th side of a
+    // skirmish / multiplayer game take the two colours the draws above skip (4 grey, 7 white), then the first one
+    // still free - in order, with no rand(), so the RNG and every game of up to 6 sides stay as before. A colour picked
+    // in the lobby is kept as for the other slots.
+    for (int i = std::max(nFixed, kSlots); i < std::clamp(sides, 0, kMaxSides); ++i) {
+        if (const int f = fixedAi(i); f >= 0) {
+            playerColors_[i] = f;
+            continue;
+        }
+        static constexpr int kOrder[8] = {4, 7, 0, 1, 2, 3, 5, 6};
+        for (const int c : kOrder) {
+            bool used = nearCustom(c);
+            for (int j = 0; j < i && !used; ++j) used = playerColors_[j] == c;
+            for (int j = i + 1; j < kMaxSides && !used; ++j) used = fixedAi(j) == c;
+            if (!used) {
+                playerColors_[i] = c;
+                break;
+            }
+        }
     }
 }
 

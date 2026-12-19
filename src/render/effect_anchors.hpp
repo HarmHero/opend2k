@@ -2,9 +2,11 @@
 // Named anchor points of 3D models for the Modern effects (docs/3d-models.md "Anchors"): in
 // Graphics: 3D with models, effects that leave a part of an object (the refinery's flue tops,
 // later barrel tips) take the model's anchor positions instead of the offsets measured on the 2D
-// art. Implemented by render3d::Renderer3D (the models' placement on the terrain); without it
-// (2D, sprites in 3D) the effects keep their 2D placement. Render-only.
+// art. Enhanced also uses the exact pose of vehicles drawn on its model sheet.
+// Flat frames keep their pack placement. Render-only.
 
+#include <cmath>
+#include <cstdint>
 #include <string_view>
 #include <vector>
 
@@ -24,9 +26,50 @@ struct EffectAnchor {
     float fx = 0, fy = 0, fz = 0;
 };
 
+// A single animated vehicle attachment, valid for the duration of a flash.
+struct FlashSource {
+    std::int16_t unit = -1;
+    std::uint8_t side = 0, type = 0;
+    // Zero markers selects the existing single fx_muzzle point. Otherwise the
+    // model opts in with an oriented fx_flash_N for each point, in the same order.
+    std::uint8_t slot = 0, markers = 0;
+};
+
+inline bool hasFlashAxis(const EffectAnchor& a) {
+    return a.fx * a.fx + a.fz * a.fz + a.fy * a.fy > 0.25f;
+}
+
+inline bool pairedFlashMarkers(const std::vector<EffectAnchor>& points) {
+    return points.size() == 2 && hasFlashAxis(points[0]) && hasFlashAxis(points[1]);
+}
+
+inline const EffectAnchor* vehicleFlashPoint(const std::vector<EffectAnchor>& points, const FlashSource& src) {
+    const std::size_t count = src.markers ? src.markers : 1;
+    if (points.size() != count || src.slot >= count) return nullptr;
+    const auto& a = points[src.slot];
+    return hasFlashAxis(a) ? &a : nullptr;
+}
+
+// Enhanced draws y - z. Project the posed bore in that same plane and
+// keep the flash's *base* on the muzzle as the gun moves under it.
+inline bool followProjectedFlash(float& x, float& y, float& z, float& angle, const EffectAnchor& a, float offset) {
+    const float dx = a.x - x, dy = a.y - y, dz = a.z - z;
+    const float sy = a.fy - a.fz, len = std::hypot(a.fx, sy);
+    if (!(dx * dx + dy * dy + dz * dz < 24 * 24 && len > .001f)) return false;
+    x = a.x + a.fx * offset / len;
+    y = a.y + sy * offset / len;
+    z = a.z;
+    angle = std::atan2(sy, a.fx);
+    return true;
+}
+
 class EffectAnchors {
 public:
     virtual ~EffectAnchors() = default;
+    // Keep an underground wake from racing away from the animal while its
+    // head and body are still above ground. Only a 3D view can supply one.
+    virtual bool wormSurfaced(int /*side*/, int /*unit*/) const { return false; }
+    virtual bool liveVehicle(int /*side*/, int /*unit*/) const { return false; }
     // The anchors whose name starts with `prefix` (in name order) of the model drawn for building
     // `building` / unit `unit` of `side`; false when it has no model or no such anchor.
     virtual bool buildingAnchors(const game::World& w, int side, int building, std::string_view prefix,

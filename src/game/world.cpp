@@ -6,6 +6,8 @@
 // computer player in ai.cpp. Palace weapons and the ornithopter air strike are at the end.
 
 #include "game/world.hpp"
+#include "game/map_policy.hpp"
+#include <stdexcept>
 
 #include "game/geometry.hpp"
 #include "game/tables.hpp"
@@ -147,6 +149,7 @@ void Side::freeObject(int index) {
 // Construction
 
 void World::initSides(const formats::MisFile* mission) {
+    for (auto& lines : factoryLines_) lines.clear();
     unlimitedObjects_ = rules_.unlimitedObjects;
     for (int s = 0; s < kMaxSides; ++s) {
         auto& side = sides_[s];
@@ -170,8 +173,15 @@ void World::initSides(const formats::MisFile* mission) {
     }
 }
 
+// Large maps (game/map_policy.hpp): no world above the hard limit, whatever the caller.
+static int checkedMapSide(int v) {
+    if (v > kHardMapMax) throw std::invalid_argument("map larger than 16384 x 16384");
+    return v;
+}
+
 World::World(int width, int height, Rules rules, int mySide)
-    : width_(width), height_(height), rules_(rules), mySide_(mySide) {
+    : width_(checkedMapSide(width)), height_(checkedMapSide(height)), rules_(rules), mySide_(mySide) {
+    noBuildingDecay_ = rules_.concreteNotNeeded;  // "Concrete: Not needed" (not original)
     cells_.resize(static_cast<std::size_t>(width_) * height_);
     initSides(nullptr);
     aiInit(nullptr);
@@ -181,8 +191,9 @@ World::World(int width, int height, Rules rules, int mySide)
 World::World(const formats::MapFile& map, const formats::MisFile& mission, const formats::TileAtr& tileAtr,
              const formats::TileData& tileData, Rules rules, int mySide, int scriptSide, int difficultyLevel,
              int yourHouse)
-    : width_(map.width), height_(map.height), rules_(rules), mySide_(mySide & 7) {
+    : width_(checkedMapSide(map.width)), height_(checkedMapSide(map.height)), rules_(rules), mySide_(mySide & 7) {
     difficulty = std::clamp(difficultyLevel, 0, 2);  // gDifficultyLevel, read by ActivateAI (initEconomy)
+    noBuildingDecay_ = rules_.concreteNotNeeded;  // "Concrete: Not needed" (not original): before the map objects
     cells_.resize(static_cast<std::size_t>(width_) * height_);
     initSides(&mission);
     aiInit(&mission);             // InitAI per side, then Mission__LoadObjectives copies the AI segments
@@ -204,8 +215,9 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
 // for the other sides, the player's house) and the skirmish pass of Setup_SpawnMapObjects.
 World::World(const formats::MapFile& map, const formats::MisFile& mission, const formats::TileAtr& tileAtr,
              const formats::TileData& tileData, Rules rules, const SkirmishSetup& setup)
-    : width_(map.width), height_(map.height), rules_(rules), mySide_(0) {
+    : width_(checkedMapSide(map.width)), height_(checkedMapSide(map.height)), rules_(rules), mySide_(0) {
     skirmish = true;
+    noBuildingDecay_ = rules_.concreteNotNeeded;  // "Concrete: Not needed" (not original; multiplayer: the lobby bit below)
     // The Sardaukar drop (not original): an Emperor side in this skirmish / multiplayer game gets the palace power's
     // template (before anything reads the templates; no RNG).
     {
@@ -235,12 +247,13 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
         const std::size_t side = static_cast<std::size_t>(humans) + i;
         if (side < fixedColours.size() && setup.aiColors[i] >= 0) fixedColours[side] = setup.aiColors[i] & 7;
     }
-    assignSkirmishColours(fixedColours, setup.humans.empty() ? 1 : humans);
+    assignSkirmishColours(fixedColours, setup.humans.empty() ? 1 : humans, humans + std::max(setup.aiPlayers, 0));
     if (setup.crates) {  // CratesPerPlayer: only with more than one network player
         const formats::Vars& v = vars();
         numCratesAllowed_ = v.numberOfCrates;
     }
     cells_.resize(static_cast<std::size_t>(width_) * height_);
+    unsigned fixedCreditSides = 0;  // explicit funds replace the co-op cash multiplier only
     initSides(&mission);
     for (int s = 0; s < kMaxSides; ++s) {
         Side& side = sides_[s];
@@ -252,6 +265,10 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
                 setSideDifficulty(s, std::clamp(setup.aiDifficulties[ai], 0, 2));
             const int level = sideDifficulty(s);
             credits = level == 1 ? 0x2904u : level == 2 ? 14000u : 7000u;
+            if (s >= humans && ai < setup.aiCredits.size() && setup.aiCredits[ai] >= 0) {
+                credits = std::uint32_t(std::min(setup.aiCredits[ai], 100000));
+                fixedCreditSides |= (1u << s);
+            }
         }
         side.startingCredits = credits;
         side.cash = static_cast<std::int32_t>(credits);
@@ -261,11 +278,12 @@ World::World(const formats::MapFile& map, const formats::MisFile& mission, const
         sides_[h].house = skirmishHouseValid(setup.humans[static_cast<std::size_t>(h)].house) ? setup.humans[static_cast<std::size_t>(h)].house : 0;
     if (!setup.humans.empty() || setup.playerTeam != 0 || !setup.aiTeams.empty()) applyTeams(setup, humans);
     aiInit(&mission);
+    if (coords().large()) modernAi_ = true;  // maps above 255 (docs/large-maps.md): the Modern AI always plays them
     timerValue_ = mission.timeLimit;  // (MP maps have no events)
     spawnMapObjects(map, tileAtr, tileData, &setup);
     initEconomy(true);
     // Co-op skirmish (not original): the lobby's "Enemy strength" for the computer players (one shared base).
-    if (setup.coopSkirmish && mp_.active) coopScaleEnemies(mp_rules::enemyStrengthOf(setup.mpRules), false);
+    if (setup.coopSkirmish && mp_.active) coopScaleEnemies(mp_rules::enemyStrengthOf(setup.mpRules), false, fixedCreditSides);
     gameTicks_ = 0;
 }
 
@@ -551,13 +569,15 @@ void World::processOrder(const Order& o) {
         return;
     case Order::SellBuilding: sellBuilding(o.side, o.unitIndex); return;
     case Order::BuildingPick: buildingPick(o.side, o.x); return;
+    case Order::QueueBuilding:
+    case Order::UnqueueBuilding: constructionOrder(o); return;
     case Order::BuildingCancel: buildingCancel(o.side, o.x); return;
     case Order::PlaceBuilding: placeBuilding(o.side, o.targetIndex, o.x, o.y); return;
-    case Order::UnitPick: unitPick(o.side, o.x); return;
-    case Order::UnitCancel: unitCancel(o.side, o.x); return;
-    case Order::AutoAdd: autoAdd(o.side, o.x, o.y); return;
-    case Order::AutoInfinite: autoInfinite(o.side, o.x); return;
-    case Order::AutoRemove: autoRemove(o.side, o.x); return;
+    case Order::UnitPick:
+    case Order::UnitCancel:
+    case Order::AutoAdd:
+    case Order::AutoInfinite:
+    case Order::AutoRemove: processProductionOrder(o); return;
     case Order::UpgradePick: upgradePick(o.side, o.x); return;
     case Order::UpgradeCancel: upgradeCancel(o.side, o.x); return;
     case Order::StarportPick: starportPick(o.side, o.x); return;      // case 0x16
@@ -570,8 +590,11 @@ void World::processOrder(const Order& o) {
         processBuildingAttackOrder(o);
         return;
     case Order::AttackMove: processAttackMoveOrder(o); return;  // not original (attack_move.cpp)
+    case Order::QueueOrder: processQueueOrder(o); return;      // not original (order_queue.cpp)
     case Order::GiveUnits: processGiveUnits(o); return;        // not original (transfer.cpp)
     case Order::SendCredits: processSendCredits(o); return;    // not original (transfer.cpp)
+    case Order::RecallHarvesters:
+    case Order::RetreatArmed: dispatchBaseOrders(o.side, o.kind, true); return;
     default: break;
     }
     if (o.kind >= Order::CheatSetCredits) {  // not original (cheats.cpp)
@@ -589,6 +612,7 @@ void World::processOrder(const Order& o) {
         (o.targetIndex < 0 || o.targetIndex >= sides_[o.side].poolSize()))
         return;
     if (!attackMoves_.empty()) cancelAttackMove(o.side, o.unitIndex);  // a new order ends an attack-move
+    if (!orderQueue_.empty() && !dispatchingQueue_) cancelQueuedOrders(o.side, o.unitIndex);  // ... and a Shift list
     if (o.kind == Order::DockRefinery) {  // case 4 (0x17): harvesters go to the given refinery
         if (unitCanTakeOrders(u, true) && unitTemplate(*u).specialBehavior == behaviour::kHarvester &&
             unitAdjustState(*u, UnitState::MovingToRefinery)) {
@@ -631,7 +655,7 @@ void World::processOrder(const Order& o) {
         if (!unitCanTakeOrders(u, true)) return;
         const int st = static_cast<int>(u->state);
         if (st == 0x19 || st == 0x1a || st == 8 || st == 9 || st == 0x14 || st == 0x13 || st == 0x17) return;
-        const int fx = u->blockFromX & 0xff, fy = u->blockFromY & 0xff;
+        const int fx = coords().t8(u->blockFromX), fy = coords().t8(u->blockFromY);
         int cx = fx, cy = fy;
         bool found = false;
         for (int k = 0; k < 8 && !found; ++k) {
@@ -648,8 +672,8 @@ void World::processOrder(const Order& o) {
             if (!unitAdjustState(*u, UnitState::MovingAway)) return;
             u->oldState = UnitState::Moving;
         }
-        u->targetX = cx & 0xff;
-        u->targetY = cy & 0xff;
+        u->targetX = coords().t8(cx);
+        u->targetY = coords().t8(cy);
         return;
     }
     if (o.kind == Order::Deploy) {  // case 0x1c (0x2f)
@@ -741,6 +765,7 @@ void World::tick() {
     sounds_ = std::move(uiSounds_);  // speech of UI clicks since the last tick
     uiSounds_.clear();
     transfers_.clear();
+    std::erase_if(wormMeals_, [&](const WormMeal& e) { return gameTicks_ - e.tick > kShotEventTicks; });
     std::erase_if(shots_, [&](const ShotEvent& e) { return e.tick + std::uint32_t(e.delay) + kShotEventTicks < gameTicks_; });
     if (mp_.active) applyMpRules();  // lobby rules: no frontend setting can change them
     if (timerValue_ != -1) --timerValue_;  // _gTimerValue
@@ -758,10 +783,12 @@ void World::tick() {
     orders_.clear();
     if (modernMovement_) modernIndexVehicles();  // not original: Modern movement's cell index
     for (const auto& o : orders) processOrder(o);
+    updateOrderQueues();  // not original: Shift-queued orders (idle units start their next step)
     if (!formationBatch_.empty()) applyModernFormations();  // not original: Modern group moves
     updateCheats();  // not original: free cheat deliveries waiting for a delivery slot
     updateRally();   // not original: units that left a factory with a rally point
     updateAttackMoves();  // not original: attack-moving units engage / resume / guard
+    if (pushInfantry_) updatePendingPlacements();  // not original: "Building placement: Push infantry"
     modelUpdate();
     updateBuildingRepair();  // FUN_0044a9f0
     updatePower();           // FUN_0044aae0
@@ -809,15 +836,24 @@ void World::modelUpdate() {
     }
 }
 
+// The same slot can be reused before updateBullet next checks its source.
+// A new recruit must not get credit for a shot fired by an earlier occupant.
+static void detachShots(Side& side, int index) {
+    for (int i = side.firstBullet; i != -1; i = side.nextObject(i))
+        if (side.bullets[i].firerIndex == index) side.bullets[i].firerIndex = kNoIndex;
+}
+
 // ModelUpdate: a sold building (flag 0x20000) refunds half its cost (a refinery: half of its
 // cost minus a harvester's), then the slot is freed and the sidebar icons are updated.
 void World::freeBuilding(Side& side, Building& b) {
+    dropFactory(side.id, b.index);
     if (b.flags & building_flags::kWasSold) {
         std::uint32_t v = buildingCost(b.type, 0, side.id);
         if (buildingTemplate(b).specialBehavior == building_behaviour::kRefinery)
             v -= unitCost(static_cast<std::uint8_t>(rules_.templates->bin.groupIds[group_ids::kHarvester]), side.id);
         addCash(side.id, static_cast<std::int32_t>(v >> 1));
     }
+    if (veterancy_) detachShots(side, b.index);
     side.freeObject(b.index);
     updateIcons(side.id);
 }
@@ -830,6 +866,7 @@ void World::freeUnit(Side& side, Unit& u) {
     if (!attackMoves_.empty()) cancelAttackMove(side.id, u.index);  // not original (attack_move.cpp)
     u.state = UnitState::None;
     --side.unitsExistPerType[u.type];
+    if (veterancy_) detachShots(side, u.index);
     side.freeObject(u.index);
 }
 
@@ -908,8 +945,10 @@ bool World::updateUnit(Unit& u) {
         crushCheck(u);
     }
     if (isInf) advanceInfantryAnim(u);
-    if ((u.flags & 0x800000) && u.health * 2 < static_cast<std::int32_t>(t.hitPoints) && (gameTicks_ & 3) == 0)
-        ++u.health;  // self-repair
+    // Elite uses the existing repair cadence and cap. It never stacks with native repair.
+    if ((gameTicks_ & 3) == 0 && std::int64_t(u.health) * 2 < static_cast<std::int32_t>(t.hitPoints) &&
+        ((u.flags & 0x800000) || (u.health > 0 && u.state != UnitState::Dead && veteranRank(u) == veterancy::kRanks)))
+        ++u.health;
     // Saboteur stealth charge (0x497c60..0x497cd0), every 16 ticks: byte 0x29 charges up to 0xa0
     // while not stealthed, drains by 4 while stealthed; empty -> stealth ends (decloak).
     if (t.specialBehavior == behaviour::kSaboteur && (gameTicks_ & 0xf) == 0) {
@@ -1010,6 +1049,7 @@ bool World::updateUnit(Unit& u) {
     case UnitState::AttackingUnit:
     case UnitState::AttackingBuilding:
         if (u.posSteps != 0) {
+            if (canFireOnTheMove(u)) aimOnTheMove(u);  // not original: "Firing on the move: On" (Slon)
             moveUnit(u);
         } else if (!(u.state == UnitState::AttackingUnit ? attackUnit(u) : attackBuilding(u))) {
             // Target gone: stop where we are.
@@ -1141,9 +1181,19 @@ void World::updateGuarding(Unit& u) {
         if (e) {
             // Tile distance from pixel positions, truncated toward zero.
             const int dx = (u.posX - e->posX) / 32 / 65536, dy = (u.posY - e->posY) / 32 / 65536;
+            const int epx = e->posX / 65536, epy = e->posY / 65536;
             if (static_cast<std::uint32_t>(dx * dx + dy * dy) < 36 &&
                 unitTemplate(*e).specialBehavior != behaviour::kSandworm) {
-                if ((e->flags & 0x140) == 0) attackUnit(u);
+                // Modern movement (not original): no chase the leash would cut short (modernGuardCanReach) -
+                // an enemy beyond a ridge is shot from here while in range, else let go.
+                if (isModernVehicle(u) && !modernGuardCanReach(u, epx, epy)) {
+                    if (canUnitAttackTile(u, epx / 32, epy / 32, false)) {
+                        if (u.reloadDelay == 0) fireAt(u, epx, epy, u.enemySide, enemy, 1);
+                    } else {
+                        u.enemyIndex = kNoIndex;
+                        u.enemySide = 0xFF;
+                    }
+                } else if ((e->flags & 0x140) == 0) attackUnit(u);
                 else if (u.reloadDelay == 0) fireAt(u, e->posX / 65536, e->posY / 65536, u.enemySide, enemy, 1);
             } else {
                 u.enemyIndex = kNoIndex;
@@ -1173,7 +1223,9 @@ void World::updateGuarding(Unit& u) {
     int ex = 0, ey = 0, es = 0, ei = kNoIndex;
     if (findNearestEnemy(u.rememberX * 32 + 16, u.rememberY * 32 + 16, u.side, rulesExt().guardModeRadius, ex, ey, es,
                          ei, t.primaryWeapon,
-                         t.secondaryWeapon, false, false, true)) {
+                         t.secondaryWeapon, false, false, true) &&
+        // (Modern movement, not original: no chase the leash would cut short - it looped for ever)
+        (!isModernVehicle(u) || modernGuardCanReach(u, ex, ey))) {  // (ex, ey: pixels)
         u.enemySide = es;
         u.enemyIndex = ei;
         attackUnit(u);
@@ -1316,8 +1368,8 @@ bool World::findThumper(int fromX, int fromY, int& ox, int& oy) {
             const Unit* v = getUnitOnTile(static_cast<int>(x * 32), static_cast<int>(y * 32), vs, vi, false);
             if (!v || unitTemplate(*v).specialBehavior != behaviour::kThumper || v->state != UnitState::Thumpering)
                 continue;
-            const std::uint32_t d = static_cast<std::uint32_t>(std::abs((fromX & 0xff) - static_cast<int>(x)) +
-                                                               std::abs((fromY & 0xff) - static_cast<int>(y)));
+            const std::uint32_t d = static_cast<std::uint32_t>(std::abs(coords().t8(fromX) - static_cast<int>(x)) +
+                                                               std::abs(coords().t8(fromY) - static_cast<int>(y)));
             if ((d & 0xffff) < (best & 0xffff)) {
                 ox = static_cast<int>(x);
                 oy = static_cast<int>(y);
@@ -1330,8 +1382,8 @@ bool World::findThumper(int fromX, int fromY, int& ox, int& oy) {
 // FUN_0044d630: a vehicle on the given cell, else the nearest (Manhattan, u16) cell with a
 // vehicle on sand.
 bool World::findVehicleOnSand(int fromX, int fromY, int& ox, int& oy) const {
-    fromX &= 0xff;
-    fromY &= 0xff;
+    fromX = coords().t8(fromX);
+    fromY = coords().t8(fromY);
     if (const std::uint32_t* f = const_cast<World*>(this)->linearCellFlags(fromX, fromY); f && (*f & kVehicle)) {
         ox = fromX;
         oy = fromY;
@@ -1411,19 +1463,21 @@ void World::updateParticles() {
 // explosions deathExplosion and +1 at the worm, meals (+0x29) + 1.
 void World::wormSwallow(Unit& u, Unit& v, int vs) {
     const auto& t = unitTemplate(u);
+    const int px2 = u.posX / 65536, py2 = u.posY / 65536;
+    WormMeal meal{gameTicks_, u.side, u.index, px2, py2, u.facing, v};
     unitAdjustState(v, UnitState::Dead);  // swallowed: no DestroyUnit, no debris
     ++sides_[vs].unitsLost;
     ++sides_[vs].unitsLostPerType[v.type];
     u.animDelay = 0x32;
     u.flags &= ~kCloaked;
     unitAdjustState(u, UnitState::Eating);
-    const int px2 = u.posX / 65536, py2 = u.posY / 65536;
     const int de = t.deathExplosion;
     if (de >= 0 && static_cast<std::size_t>(de) < explosionCount())
         playSound(explosionTemplate(de).sound, px2 / 32, py2 / 32);
     mentat(vs, "WORMATTACK", true);
-    addExplosion(u.side, static_cast<std::uint8_t>(de), px2, py2, 0);
+    meal.maw = addExplosion(u.side, static_cast<std::uint8_t>(de), px2, py2, 0);
     addExplosion(u.side, static_cast<std::uint8_t>(de + 1), px2, py2, 0);
+    wormMeals_.push_back(meal);
     ++u.byte29;  // units eaten
 }
 
@@ -1537,8 +1591,8 @@ void World::updateWormEating(Unit& u) {
     }
     int x = 0, y = 0, x2 = 0, y2 = 0;
     if (findThumper(u.blockFromX, u.blockFromY, x, y)) {
-        if (findVehicleOnSand(x, y, x2, y2) && std::abs((x & 0xff) - (x2 & 0xff)) < 5 &&
-            std::abs((y & 0xff) - (y2 & 0xff)) < 5) {
+        if (findVehicleOnSand(x, y, x2, y2) && std::abs(coords().t8(x) - coords().t8(x2)) < 5 &&
+            std::abs(coords().t8(y) - coords().t8(y2)) < 5) {
             u.targetX = x2;
             u.targetY = y2;
         } else {
@@ -1559,8 +1613,8 @@ void World::updateWormEating(Unit& u) {
         }
         return;
     }
-    u.targetX = static_cast<std::uint8_t>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(width_));
-    u.targetY = static_cast<std::uint8_t>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(height_));
+    u.targetX = coords().t8(static_cast<int>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(width_)));
+    u.targetY = coords().t8(static_cast<int>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(height_)));
     unitAdjustState(u, UnitState::Wandering);
 }
 
@@ -1576,8 +1630,8 @@ void World::updateWormSleeping(Unit& u) {
         return;
     }
     u.health = static_cast<std::int32_t>(unitTemplate(u).hitPoints);
-    u.targetX = static_cast<std::uint8_t>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(width_));
-    u.targetY = static_cast<std::uint8_t>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(height_));
+    u.targetX = coords().t8(static_cast<int>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(width_)));
+    u.targetY = coords().t8(static_cast<int>(static_cast<std::uint32_t>(rng_.next()) % static_cast<std::uint32_t>(height_)));
     unitAdjustState(u, UnitState::Wandering);
 }
 
@@ -1586,8 +1640,17 @@ void World::updateWormSleeping(Unit& u) {
 // with the self-destruct weapon (groupIds[51]).
 void World::updateSelfdestruct(Unit& u) {
     if (u.posSteps != 0) {
-        u.targetX = u.rememberX;
-        u.targetY = u.rememberY;
+        if (modernMovement_ && isModernVehicle(u)) {
+            // Not original: as in updateDeploying, a Modern vehicle's posSteps is only an "under way" flag and
+            // rememberX/Y still holds the cell it was built at, so "finish the step towards rememberX" drove a
+            // Devastator back to its factory before it blew up (MrChaser and strategyfun's co-op stream). Finish
+            // rolling to the centre of the cell it stands on instead.
+            u.targetX = u.blockFromX;
+            u.targetY = u.blockFromY;
+        } else {
+            u.targetX = u.rememberX;  // (original, 0x497b90 case 0x1d: the step in progress is finished first)
+            u.targetY = u.rememberY;
+        }
         moveUnit(u);
         return;
     }
@@ -1671,8 +1734,8 @@ void World::updateMovingToRepairPad(Unit& u) {
         }
     } else {
         const auto& bt = buildingTemplate(*pad);
-        const int x = static_cast<std::uint8_t>(pad->posX / 65536 / 32 + bt.exitPoint1X);
-        const int y = static_cast<std::uint8_t>((pad->posY / 65536 - bt.artHeight) / 32 + bt.exitPoint1Y);
+        const int x = coords().t8(pad->posX / 65536 / 32 + bt.exitPoint1X);
+        const int y = coords().t8((pad->posY / 65536 - bt.artHeight) / 32 + bt.exitPoint1Y);
         u.targetX = x;
         u.targetY = y;
         if (!moveUnit(u) || (u.blockFromX == x && u.blockFromY == y) ||
@@ -1743,6 +1806,16 @@ void World::updateLeavingRepairPad(Unit& u) {
     if (u.animDelay != 0) --u.animDelay;
     int x = 0, y = 0;
     if (findFreeAdjacentSquare(u.blockFromX, u.blockFromY, u, u.side, x, y, 0)) {
+        // Take the point once the dock is clear, so a blocked exit does
+        // not use up the pending move's timeout. Starport deliveries use
+        // this state too and already carry their own rally instruction.
+        if (rallyPointsEnabled && u.repairPadIndex != kNoIndex && !rallyPoints_.empty()) {
+            int bs = 0, bi = 0;
+            const Building* pad = buildingAt(u.blockFromX, u.blockFromY, bs, bi);
+            if (pad && bs == u.side && bi == u.repairPadIndex &&
+                buildingTemplate(*pad).specialBehavior == building_behaviour::kRepairPad)
+                rallyUnitLeft(u.side, u.index, *pad);
+        }
         u.targetX = x;
         u.targetY = y;
         unitAdjustState(u, UnitState::LeavingBuilding);
@@ -1791,7 +1864,7 @@ void World::specialWeapon(int side, int beh, int tileX, int tileY) {
     if (beh == behaviour::kOrnithopter) {
         int hx = 0, hy = 0;
         homeViewPosition(side, hx, hy);
-        launchOrnithopters(side, (hx / 32) & 0xffff, (hy / 32) & 0xffff, tileX & 0xff, tileY & 0xff);
+        launchOrnithopters(side, (hx / 32) & 0xffff, (hy / 32) & 0xffff, coords().t8(tileX), coords().t8(tileY));
         return;
     }
     int sx = 0, sy = 0, tx = 0, ty = 0;
@@ -1864,7 +1937,8 @@ void World::launchOrnithopters(int side, int homeX, int homeY, int tx, int ty) {
         if (idx < 0) continue;
         Unit& o = sides_[side & 7].units[static_cast<std::size_t>(idx)];
         int ex = homeX, ey = homeY;
-        const int dir = carryallEntryPoint(ex, ey, k * 3);
+        // (protocol 43: large-map ornithopter entry)
+        const int dir = coords().large() ? ornithopterEntryLarge(ex, ey, tx, ty, k) : carryallEntryPoint(ex, ey, k * 3);
         o.posX = static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int16_t>(ex)) << 21);
         o.targetX = tx;
         o.posZ = 0x3c0000;
@@ -1878,6 +1952,28 @@ void World::launchOrnithopters(int side, int homeX, int homeY, int tx, int ty) {
     }
 }
 
+// Maps above 255 (docs/large-maps.md "Flights on large maps"; not original): the k-th ornithopter (k = 0..2) of a strike
+// enters kLargeFlightDistance + 3 k cells from the target (tx, ty) towards the home position (x, y) on input; the
+// original's 4 / 7 / 10 stagger as 40 / 43 / 46 along the dominant axis of that direction (integer: Chebyshev distance),
+// clamped to the map. Home on the target: the nearest edge's direction. Returns the facing (the cardinal one of the
+// dominant axis, as the original's edge entry; FlyUnit turns them towards the target).
+int World::ornithopterEntryLarge(int& x, int& y, int tx, int ty, int k) const {
+    int dx = x - tx, dy = y - ty;
+    if (dx == 0 && dy == 0) {
+        const int dl = tx, dr = width_ - 1 - tx, du = ty, dd = height_ - 1 - ty;
+        const int m = std::min(std::min(dl, dr), std::min(du, dd));
+        if (m == du) dy = -1;
+        else if (m == dd) dy = 1;
+        else if (m == dl) dx = -1;
+        else dx = 1;
+    }
+    const int d = kLargeFlightDistance + 3 * k, m = std::max(std::abs(dx), std::abs(dy));
+    x = std::clamp(tx + dx * d / m, 0, width_ - 1);
+    y = std::clamp(ty + dy * d / m, 0, height_ - 1);
+    if (std::abs(dy) >= std::abs(dx)) return dy < 0 ? 0x10 : 0;  // from the north: heading south (0x10)
+    return dx < 0 ? 8 : 0x18;
+}
+
 // The Sardaukar drop (not original; docs/play-as.md "Sardaukar drop"): one carryall delivery (as a .MIS Reinforcement
 // event: startReinforcement, from the nearest map edge) brings kSardaukarDropSquad of the side's Sardaukar to the tile;
 // the carryall's arrival plays "Reinforcements have arrived" (updateDeliveries).
@@ -1888,7 +1984,8 @@ void World::launchSardaukarDrop(int side, int tileX, int tileY) {
     if (type < 0) return;
     std::array<std::uint8_t, kSardaukarDropSquad> squad{};
     squad.fill(static_cast<std::uint8_t>(type));
-    startReinforcement(side, tileX & 0xff, tileY & 0xff, squad.data(), kSardaukarDropSquad, 0, 1);
+    const int slot = startReinforcement(side, coords().t8(tileX), coords().t8(tileY), squad.data(), kSardaukarDropSquad, 0, 1);
+    if (slot >= 0 && veterancy_ && imperialPerks(side)) sides_[side].deliveries[slot].veteranDrop = true;
 }
 
 // FUN_0049e860: the missile (groupIds[19]) starts at the primary palace (+0x260aa, exit point 2
@@ -1904,8 +2001,8 @@ void World::launchDeathHand(int side, int tileX, int tileY) {
     const int ui = addUnit(side, type, bx, by, bx, by, bt.exitPoint2X, bt.exitPoint2Y);
     if (ui < 0) return;
     Unit& m = S.units[static_cast<std::size_t>(ui)];
-    m.targetX = tileX & 0xff;
-    m.targetY = tileY & 0xff;
+    m.targetX = coords().t8(tileX);
+    m.targetY = coords().t8(tileY);
     m.byte29 = 0x14;
     m.flags |= kNotDrawn;
     unitAdjustState(m, UnitState::Moving);
@@ -1919,8 +2016,14 @@ void World::launchDeathHand(int side, int tileX, int tileY) {
 // weapon in random directions (4 rand each: direction, delay, distance, fall speed).
 bool World::deathHandFlight(Unit& u) {
     if (u.flags & kNotDrawn) {
-        if (u.byte29 == 0) u.flags &= ~kNotDrawn;
-        else --u.byte29;
+        if (u.byte29 == 0) {
+            u.flags &= ~kNotDrawn;
+            // Maps above 255 (not original; protocol 43): byte 0x29 now counts the climb out of the
+            // palace (kLargeDeathHandClimb ticks) instead of the climb to 2 tiles above the map's top.
+            if (coords().large()) u.byte29 = kLargeDeathHandClimb;
+        } else {
+            --u.byte29;
+        }
         return true;
     }
     const auto& G = rules_.templates->bin.groupIds;
@@ -1930,13 +2033,27 @@ bool World::deathHandFlight(Unit& u) {
     u.posX += sinTableFlat(idx);
     u.posY -= cosTableFlat(idx);
     if ((u.facing & 0xff) == 0) {
+        if (coords().large()) {
+            // Maps above 255: after the climb out of the palace it comes down over the target column from
+            // kLargeFlightDistance rows north of the target row (instead of crossing the map twice); the same speed,
+            // the same explosion over the target row (the accuracy roll stays in orderLaunchPalace).
+            if (u.byte29 > 1 && (u.posY / 32) / 65536 >= -2) {
+                --u.byte29;
+                return true;
+            }
+            u.byte29 = 0;
+            u.facing = 0x10;
+            u.posX = static_cast<std::int32_t>(static_cast<std::uint32_t>(coords().t8(u.targetX)) << 21);
+            u.posY = (coords().t8(u.targetY) - kLargeFlightDistance) * 0x200000;
+            return true;
+        }
         if ((u.posY / 32) / 65536 < -2) {
             u.facing = 0x10;
-            u.posX = static_cast<std::int32_t>(static_cast<std::uint32_t>(u.targetX & 0xff) << 21);
+            u.posX = static_cast<std::int32_t>(static_cast<std::uint32_t>(coords().t8(u.targetX)) << 21);
         }
         return true;
     }
-    if (!(static_cast<std::int32_t>(static_cast<std::uint32_t>(u.targetY & 0xff) * 0x200000) <= u.posY) ||
+    if (!(static_cast<std::int32_t>(static_cast<std::uint32_t>(coords().t8(u.targetY)) * 0x200000) <= u.posY) ||
         (u.flags & kFixedBarrel))
         return true;
     u.flags |= kFixedBarrel;  // 0x8000: exploded

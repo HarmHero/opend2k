@@ -8,6 +8,7 @@
 #include "render/effects.hpp"
 
 #include "render/effects_internal.hpp"
+#include "render/infantry_sheet.hpp"
 #include "render/map_renderer.hpp"
 #include "render/muzzle_tips.hpp"
 #include "render/tileset.hpp"
@@ -64,7 +65,7 @@ void Effects::addScorch(float x, float y, float size, float life, std::uint8_t k
 
 void Effects::spawnExplosion(ExClass c, float x, float y, float z, float age, const Camera& cam, int viewW, int viewH,
                              const TileAtlas& atlas, const game::World& w, bool crowded, int house, float sizeMul,
-                             float shakeMul) {
+                             float shakeMul, FxEvent::Kind blastEvent) {
     EventScope ev(*this);  // effects intensity: a hit's / blast's smoke is transient (render/fx_budget.hpp)
     if (age <= 0.05f) {
         switch (c) {  // the busy level: what this event adds to the screen
@@ -94,7 +95,7 @@ void Effects::spawnExplosion(ExClass c, float x, float y, float z, float age, co
     float s = 1.0f, shake = 0;
     if (age <= 0.05f) {
         if (c == ExClass::Huge || c == ExClass::Big || c == ExClass::Medium)
-            note(FxEvent::Explosion, w, x, y, z, (c == ExClass::Huge ? 3.0f : c == ExClass::Big ? 2.0f : 1.0f) * sizeMul);
+            note(blastEvent, w, x, y, z, (c == ExClass::Huge ? 3.0f : c == ExClass::Big ? 2.0f : 1.0f) * sizeMul);
         else if (c == ExClass::Whiten && z < 8)
             note(FxEvent::VehicleDeath, w, x, y, z, 1.0f);
         else if (c == ExClass::Artillery) {
@@ -896,9 +897,9 @@ void Effects::spawnImpact(const game::World& w, const TileAtlas& atlas, float x,
 
 // Muzzle flashes by weapon: a directional flash star (kMuzzle along the shot), a hot core, a
 // short light on the ground and the firer, smoke for cannons / artillery / rocket backblast.
-void Effects::spawnMuzzle(WeaponClass c, float x, float y, float z, float dx, float dy, float age, int house) {
+void Effects::spawnMuzzle(WeaponClass c, float x, float y, float z, float dx, float dy, int house, float scale,
+                          FlashSource source) {
     EventScope ev(*this);  // transient (effects intensity)
-    (void)age;
     const float len = std::hypot(dx, dy);
     const float ux = len > 0 ? dx / len : 0, uy = len > 0 ? dy / len : 1;
     const float ang = std::atan2(uy, ux);
@@ -920,6 +921,8 @@ void Effects::spawnMuzzle(WeaponClass c, float x, float y, float z, float dx, fl
     if (recordEvents_) {  // the cinematic particles (render3d/cinematic_fx.*)
         FxEvent fe;
         fe.kind = FxEvent::Muzzle;
+        fe.scale = scale;
+        fe.source = source;
         fe.x = x;
         fe.y = y;
         fe.z = z;
@@ -928,7 +931,7 @@ void Effects::spawnMuzzle(WeaponClass c, float x, float y, float z, float dx, fl
         fe.ty = uy;
         noteEvent(fe);
     }
-    const float var = rnd(0.8f, 1.2f);
+    const float var = rnd(0.8f, 1.2f) * scale;
     if (L > 0) {  // the flash star, its muzzle end at the barrel
         Particle f{};
         f.x = x + ux * L * var * 0.42f;
@@ -943,22 +946,24 @@ void Effects::spawnMuzzle(WeaponClass c, float x, float y, float z, float dx, fl
         f.size0 = f.size1 = W * var;
         f.c0 = col;
         f.c1 = withAlpha(col, 60);
+        if (cardTilt_ < 0) f.attached = source;
         add(f);
     }
     Particle g{};
-    g.x = x + ux * 3;
-    g.y = y + uy * 3;
+    g.x = x + ux * 3 * scale;
+    g.y = y + uy * 3 * scale;
     g.z = z;
     g.tex = kGlow;
     g.blend = Blend::Add;
     g.life = c == WeaponClass::Gun ? 0.08f : 0.1f;
-    g.size0 = glow;
-    g.size1 = glow * 1.3f;
+    g.size0 = glow * scale;
+    g.size1 = g.size0 * 1.3f;
     g.c0 = withAlpha(col, c == WeaponClass::Gas ? 90 : 210);
     g.c1 = withAlpha(col, 0);
+    if (cardTilt_ < 0) g.attached = source;
     add(g);
-    addFlash(x + ux * 6, y + uy * 6 - z, z, light, withAlpha(col == rgba(255, 226, 150, 255) ? rgba(255, 200, 120, 255) : col, lightA),
-             lightLife);
+    addFlash(x + ux * 6 * scale, y + uy * 6 * scale - z, z, light * scale,
+             withAlpha(col == rgba(255, 226, 150, 255) ? rgba(255, 200, 120, 255) : col, lightA), lightLife);
     if (c == WeaponClass::Sonic) {  // a pressure ring leaving the emitter
         for (int k = 0; k < 2; ++k) {
             Particle r = g;
@@ -1035,6 +1040,20 @@ bool Effects::muzzlePoints(const game::World& w, int s, int unit, std::vector<Ef
     const auto& ut = t_.bin.units[u.type];
     const float ux = float(u.posX) / 65536.0f, uy = float(u.posY) / 65536.0f, uz = float(u.posZ) / 65536.0f;
     if (ut.isInfantry) {
+        if (infantrySheet_) {
+            if (const auto tip = infantrySheet_->slot(s, unit).tip) {
+                out.push_back(EffectAnchor{ux + tip->x, uy + tip->y, uz + tip->z, infantryScale_});
+                return true;
+            }
+        }
+        // Flat Enhanced frames (Smooth Motion off, no GPU or a full sheet).
+        // Their hotspot is scaled about the very same foot pivot as the image.
+        float dx, dy, z;
+        if (cardTilt_ < 0 && tips_ && tips_->tip(u, float(u.facing), dx, dy, z)) {
+            const float k = infantryScale_;
+            out.push_back(EffectAnchor{ux + dx * k, uy + dy * k + MapRenderer::kInfantryFootY * (1 - k), uz + z * k, k});
+            return true;
+        }
         const float a = float(u.facing & 31) * (kPi / 16), fx = std::sin(a), fy = -std::cos(a);
         out.push_back(EffectAnchor{ux + fx * 7 - fy * 1.5f, uy + fy * 7 + fx * 1.5f, 6 + uz, 1});
         return true;
@@ -1071,21 +1090,45 @@ void Effects::spawnShot(const game::World& w, const game::ShotEvent& e, WeaponCl
             LastShot& last = ls[std::size_t(e.firer)];
             const std::size_t n = muzzleTmp_.size();
             const bool twin = c == WeaponClass::Plasma && n >= 2;
-            const EffectAnchor m = muzzleTmp_[twin ? 0 : last.count % n];
+            const auto slot = twin ? 0 : last.count % n;
+            const EffectAnchor m = muzzleTmp_[slot];
             ++last.count;
             last.tick = e.tick + std::uint32_t(std::max(0, e.delay));
             last.valid = true;
             last.at = m;
+            last.pairedFlash = false;
+            FlashSource source;
             for (std::size_t k = 0; k < (twin ? 2u : 1u); ++k) {
                 const EffectAnchor& a = twin ? muzzleTmp_[k] : m;
                 const float dx = float(e.dstX) - a.x, dy = float(e.dstY) - a.y;
                 if (c == WeaponClass::Plasma && !twin) {  // one measured tip: the twin flashes around it (MUZ_DEVAS)
                     const float l = std::max(1.0f, std::hypot(dx, dy)), px = -dy / l, py = dx / l;
                     for (int q = -1; q <= 1; q += 2)
-                        spawnMuzzle(c, a.x + px * kPlasmaTwinHalf * float(q), a.y + py * kPlasmaTwinHalf * float(q), a.z, dx, dy, 0,
+                        spawnMuzzle(c, a.x + px * kPlasmaTwinHalf * float(q), a.y + py * kPlasmaTwinHalf * float(q), a.z, dx, dy,
                                     side.house);
                 } else {
-                    spawnMuzzle(c, a.x, a.y, a.z, dx, dy, 0, side.house);
+                    // HDR bloom is wider than its 2D counterpart. Leave room
+                    // for the face and the shoulder movement at every size.
+                    const int type = side.units[std::size_t(e.firer)].type;
+                    float scale = 1.f;
+                    if (t_.bin.units[type].isInfantry)
+                        scale = cardTilt_ < 0 ? std::clamp(a.size, .5f, 1.f) : std::clamp(.52f * a.size, .33f, .72f);
+                    else if (hasFlashAxis(a) && (recordEvents_ || (anchors_ && anchors_->liveVehicle(e.side, e.firer)))) {
+                        const bool oriented = (c == WeaponClass::Artillery && n == 1) ||
+                                              ((c == WeaponClass::Rocket || c == WeaponClass::Gun) && n == 2);
+                        if (oriented || (c == WeaponClass::Cannon && n == 1))
+                            source = {std::int16_t(e.firer), std::uint8_t(e.side), std::uint8_t(type), std::uint8_t(slot),
+                                      std::uint8_t(oriented ? n : 0)};
+                        if (oriented && anchors_ && (cardTilt_ < 0 || c == WeaponClass::Rocket)) {
+                            // Validate both sockets before suppressing the extra glow.
+                            // Older flat packs keep their static flash at the muzzle.
+                            muzzleTmp_.clear();
+                            const bool found = anchors_->unitAnchors(w, e.side, e.firer, "fx_flash_", muzzleTmp_);
+                            if (cardTilt_ < 0 && (!found || !vehicleFlashPoint(muzzleTmp_, source))) source = {};
+                            last.pairedFlash = c == WeaponClass::Rocket && found && pairedFlashMarkers(muzzleTmp_);
+                        }
+                    }
+                    spawnMuzzle(c, a.x, a.y, a.z, dx, dy, side.house, scale, source);
                 }
             }
             if (twin) {  // the bolt's drawn start: between the two cannons
@@ -1118,9 +1161,9 @@ void Effects::spawnShot(const game::World& w, const game::ShotEvent& e, WeaponCl
     if (c == WeaponClass::Plasma) {
         // The devastator's twin plasma cannons: two flashes 8 px apart across the aim (MUZ_DEVAS).
         for (int k = -1; k <= 1; k += 2)
-            spawnMuzzle(c, x - uy * kPlasmaTwinHalf * float(k), y + ux * kPlasmaTwinHalf * float(k), z, dx, dy, 0, side.house);
+            spawnMuzzle(c, x - uy * kPlasmaTwinHalf * float(k), y + ux * kPlasmaTwinHalf * float(k), z, dx, dy, side.house);
     } else {
-        spawnMuzzle(c, x, y, z, dx, dy, 0, side.house);
+        spawnMuzzle(c, x, y, z, dx, dy, side.house);
     }
     if (c == WeaponClass::Gun) spawnTracer(x, y, z, float(e.dstX), float(e.dstY), 0);
 }
@@ -1184,7 +1227,8 @@ void Effects::spawnTracer(float x, float y, float z, float tx, float ty, float t
 
 // What a projectile in flight looks like this frame (strips / sprites rebuilt every update in
 // beams_): (x, y) ground point, z height, (vx, vy, vz) its velocity (any scale).
-void Effects::projectileLook(WeaponClass c, float x, float y, float z, float vx, float vy, float vz, int house, int seed) {
+void Effects::projectileLook(WeaponClass c, float x, float y, float z, float vx, float vy, float vz,
+                             int house, int seed, float reveal) {
     EventScope ev(*this);  // transient (effects intensity)
     auto put = [&](Tex t, Blend b, float size, float len, float rot, bool aligned, std::uint32_t col, float px, float py,
                    float pz) {
@@ -1218,10 +1262,14 @@ void Effects::projectileLook(WeaponClass c, float x, float y, float z, float vx,
         put(kCapsule, Blend::Alpha, 3.6f, 7, sang, false, rgba(78, 72, 64, 255), x, y, z);
         break;
     case WeaponClass::Rocket: {  // body, a flame jet behind it, a small hot glow at the nozzle
-        put(kGlow, Blend::Add, 12 * flick, 0, 0, false, rgba(255, 150, 60, 120), x - ux * 6, y - uy * 6, z);
-        put(kStreak, Blend::Add, 4.2f * flick, 11 * flick, ang, true, rgba(255, 190, 90, 235), x - ux * 9, y - uy * 9, z);
-        put(kCapsule, Blend::Alpha, 3.2f, 10, ang, true, rgba(222, 216, 206, 255), x, y, z);
-        put(kGlow, Blend::Add, 6, 0, 0, false, rgba(255, 248, 225, 240), x - ux * 5.5f, y - uy * 5.5f, z);
+        if (reveal <= 0) break;
+        put(kGlow, Blend::Add, 12 * flick * reveal, 0, 0, false, rgba(255, 150, 60, 120),
+            x - ux * 6 * reveal, y - uy * 6 * reveal, z);
+        put(kStreak, Blend::Add, 4.2f * flick * reveal, 11 * flick * reveal, ang, true, rgba(255, 190, 90, 235),
+            x - ux * 9 * reveal, y - uy * 9 * reveal, z);
+        put(kCapsule, Blend::Alpha, 3.2f, 10 * reveal, ang, true, rgba(222, 216, 206, 255), x, y, z);
+        put(kGlow, Blend::Add, 6 * reveal, 0, 0, false, rgba(255, 248, 225, 240),
+            x - ux * 5.5f * reveal, y - uy * 5.5f * reveal, z);
         break;
     }
     case WeaponClass::Plasma: {

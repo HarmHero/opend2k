@@ -1,0 +1,10 @@
+// Large maps, radar and previews.
+{"Fit", "Tout", "Alles", "Todo", "Вся"},
+{"Follow", "Suivre", "Folgen", "Seguir", "Следить"},
+{"Centre camera", "Centrer la caméra", "Kamera zentrieren", "Centrar cámara", "Центрировать камеру"},
+{"Modern AI only", "IA moderne uniquement", "Nur moderne KI", "Solo IA moderna", "Только современный ИИ"},
+{"This map file is incomplete.", "Le fichier de cette carte est incomplet.", "Diese Kartendatei ist unvollständig.", "El archivo del mapa está incompleto.", "Файл карты неполный."},
+{"Map limit %d x %d", "Limite de carte %d x %d", "Kartengrenze %d x %d", "Límite del mapa %d x %d", "Предел карты %d x %d"},
+{"3D limit %d x %d", "Limite 3D %d x %d", "3D-Grenze %d x %d", "Límite 3D %d x %d", "Предел 3D %d x %d"},
+{"Use 2D for maps above %d x %d.", "Utilisez la 2D au-delà de %d x %d.", "Über %d x %d auf 2D umstellen.", "Usa 2D con mapas de más de %d x %d.", "Для карт больше %d x %d включите 2D."},
+{"%s supports up to %d x %d", "%s peut jouer jusqu’à %d x %d", "%s unterstützt bis %d x %d", "%s admite hasta %d x %d", "У %s предел %d x %d"},

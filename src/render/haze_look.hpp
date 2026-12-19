@@ -9,7 +9,7 @@ struct HazeLook {
     float mid[4] = {};       // rgb its body, a the detail strength
     float hi[4] = {};        // rgb its thin stretches (a lighter ochre, never pale), a spare
     float wind[4] = {};      // xy the wind's direction (world x, y / 3D z; unit), z clock (s), w world px per screen px (2D)
-    float map[4] = {};       // xy the map's size (px), z 1 = the storm goes on beyond the map (2D), w spare
+    float map[4] = {};       // xy the map's size (px), z 1 = the storm goes on beyond the map (2D), w 1 = fog in the red channel
     float sun[4] = {};       // xy the ground direction towards the light (unit), z night 0..1, w spare
     float warm[4] = {};      // rgb the warm (red ochre) patches' tint, a their strength
     float flash[4] = {};     // lightning (render/storm_lightning.hpp): xy its ground point (px), z its reach (px), w the glow now

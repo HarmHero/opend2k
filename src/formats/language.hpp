@@ -118,6 +118,20 @@ bool fontMapCyrillic(const std::array<std::uint8_t, 256>& charMap);
 // (the settings default, never saved by a pick) Russian, so the screen is not half English; otherwise `chosen`.
 Id uiLanguageFor(Id chosen, bool explicitChoice, bool stockRussian);
 
+// ---- non-English original CDs (docs/languages.md "Non-English CDs") ---------------------
+// A French / German / Spanish retail CD has plain file names: UI_DATA/Text.UIB in its language (CP1252), FONT.FNT,
+// GAMESFX/ with its speech, ui_<FRE|GER|SPA>.r16 next to UI_ENG.R16 and *_<F|G|S>.VQA cutscenes. The language of such
+// a stock Text.UIB: its "Language" value (the key Setup__LoadUI_LanguageFile 0x460ec0 builds "ui_%s.r16" from: ENG /
+// FRE / GER / SPA), else (no or an unknown value) the most frequent of each language's common words in its values
+// (textLanguageByWords). English for a Russian (CP1251) table and when nothing is clear.
+Id stockTextLanguage(const StringTable& stockText);
+// The common-word vote alone: English / French / German / Spanish when that language's short function words ("the",
+// "le"/"les"/"des", "der"/"und", "el"/"los"...) occur at least 30 times and twice as often as any other's; else English.
+Id textLanguageByWords(const StringTable& t);
+// The data folder's stock language: stockTextLanguage(stockText) when it is French / German / Spanish AND the folder
+// has that language's sidebar art ui_<LNG>.r16 (the original loads it from the same value); else English.
+Id stockLanguage(const StringTable& stockText, const std::string& dataDir);
+
 // ---- OpenD2K's own Russian text ----------------------------------------------------------
 // Which Russian text the Russian entries use: the translation's (Fargus) text alone, with OpenD2K's fixes overlay,
 // or OpenD2K's own text (text_ru.tsv over the English Text.UIB). Missing sources fall back (resolve()).
@@ -189,6 +203,10 @@ struct Sources {
     int stockTextCodepage = 1252;  // the code page of data/UI_DATA/Text.UIB: 1252, or 1251 for a Russian repack
     bool stockFontsCyrillic = false;  // data/bin/FONT.BIN maps CP1251 Cyrillic (a repack's Fargus-style fonts)
     bool stockTextRussian() const { return stockTextCodepage == 1251; }
+    // The language of the data folder's plain files (a French / German / Spanish CD: stockLanguage): that language's
+    // text, voices and sidebar art come from Text.UIB, GAMESFX/ and ui_<LNG>.r16, and it is the default language
+    // while the player has not chosen one. English for the Gruntmods data and the US CD.
+    Id stockLanguage = Id::English;
 };
 
 // What a language can offer with the given sources. Missing parts fall back to English.

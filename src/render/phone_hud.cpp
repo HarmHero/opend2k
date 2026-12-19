@@ -1,4 +1,5 @@
 #include "render/phone_hud.hpp"
+#include "render/radar_view.hpp"
 
 #include "render/build_icons.hpp"
 #include "render/ui_text.hpp"
@@ -160,8 +161,12 @@ void PhoneHud::layout(const Params& p, const game::World& w, int side) {
         const float size = std::round(icon_ * (p.radarMode == 1 ? 6.8f : 3.8f));
         const float mw = float(std::max(1, p.mapW)), mh = float(std::max(1, p.mapH));
         float rw = size, rh = size;
-        if (mw >= mh) rh = std::round(size * mh / mw);
-        else rw = std::round(size * mw / mh);
+        // The large radar fits a short axis inside its viewport and can
+        // expand into that space on a pinch without moving the controls.
+        if (!radar::largeMap(p.mapW, p.mapH)) {
+            if (mw >= mh) rh = std::round(size * mh / mw);
+            else rw = std::round(size * mw / mh);
+        }
         const float maxH = sa.y + sa.h - barBottom() - icon_ * 2.6f;
         if (rh > maxH && maxH > 0) {
             rw = std::round(rw * maxH / rh);
@@ -274,14 +279,14 @@ void PhoneHud::progressRing(const SDL_FRect& r, float frac, Colour c, float t) {
 void PhoneHud::drawUnitIcon(const Elem& e, const game::World& w, int side, bool special, bool extendedQueue) {
     const SDL_FRect& rc = e.v;
     const float P = pt_;
-    const int house = w.sides()[side].house;
+    const auto icon = buildPortrait(icons_.artPack(), w, side, e.frame, false, e.beh);
     const auto queues = w.unitQueues(side);
     const game::QueueState* mine = nullptr;
-    const bool busy = unitIconBusy(w, queues, e.type, &mine);
+    const bool busy = unitIconBusy(w, queues, e.type, &mine, w.selectedProducer(side, e.type));
     const bool greyed = busy && !mine && (!extendedQueue || special);
-    const game::QueueState q = w.unitQueueFor(side, e.type);
-    const Sprite* bright = icons_.get(e.frame, house);
-    const Sprite* grey = icons_.get(e.frame, house, true);
+    const game::QueueState q = w.unitQueueFor(side, e.type, w.selectedProducer(side, e.type));
+    const Sprite* bright = icons_.get(icon.frame, icon.colour);
+    const Sprite* grey = icons_.get(icon.frame, icon.colour, true);
     skin_.fill(rc, Colour{0, 0, 0, 120});
     const float in = std::max(1.0f, std::round(P));
     const SDL_FRect ir{rc.x + in, rc.y + in, rc.w - 2 * in, rc.h - 2 * in};
@@ -310,17 +315,18 @@ void PhoneHud::drawUnitIcon(const Elem& e, const game::World& w, int side, bool 
         skin_.glyph({rc.x - sz * 0.2f, rc.y - sz * 0.25f, sz, sz}, UiSkin::Icon::Special, UiSkin::kGold);
     }
     if (!special) {
-        const game::AutoQueueState st = w.autoQueueFor(side, e.type);
+        const game::AutoQueueState st = w.autoQueueFor(side, e.type, w.selectedProducer(side, e.type));
         if (st.infinite || st.count > 1 || (extendedQueue && st.count == 1)) {
             const float th = skin_.textH(ts);
-            const std::string nstr = std::to_string(st.count);
-            const float bw = st.infinite ? th * 1.6f : skin_.textW(nstr, ts, true) + 4 * P;
+            const std::string nstr = std::to_string(st.infinite ? st.repeats : st.count);
+            const float digits = st.infinite && st.repeats <= 1 ? 0.f : skin_.textW(nstr, ts, true) + (st.infinite ? 2 : 4) * P;
+            const float mark = st.infinite ? th * 1.6f : 0.f;
+            const float bw = digits + mark;
             const SDL_FRect b{std::round(rc.x + rc.w - bw), std::round(rc.y + rc.h - th), std::round(bw), std::round(th)};
             skin_.fill(b, Colour{0, 0, 0, 200});
-            if (!st.infinite) {
-                skin_.label(nstr, b.x + 2 * P, b.y, UiSkin::kGold, ts, true);
-            } else {  // a lemniscate
-                const float cx = b.x + b.w / 2, cy = b.y + b.h / 2, a = b.w * 0.38f;
+            if (digits > 0) skin_.label(nstr, b.x + 2 * P, b.y, UiSkin::kGold, ts, true);
+            if (st.infinite) {
+                const float cx = b.x + digits + mark / 2, cy = b.y + b.h / 2, a = mark * 0.38f;
                 constexpr int kN = 32;
                 SDL_FPoint pts[kN + 1];
                 SDL_SetRenderDrawColor(skin_.renderer(), UiSkin::kGold.r, UiSkin::kGold.g, UiSkin::kGold.b, Uint8(255 * skin_.alpha()));

@@ -115,7 +115,7 @@ std::string extraTitle(const formats::ArtPackManifest& e) {
         {"models-reimagined", "3D Reimagined models"}, {"photo-terrain", "Photo terrain"},
         {"ground-clutter", "Ground clutter"},          {"ru-ai-voices", "Russian AI voices"},
         {"uk-ai-voices", "Ukrainian AI voices"},       {"zh-ai-voices", "Chinese AI voices"},
-        {"nl-ai-voices", "Dutch AI voices"}};
+        {"nl-ai-voices", "Dutch AI voices"},           {"models-previous", "Previous models (lighter)"}};
     for (const auto& [n, en] : kNames)
         if (e.name == n) return tr(en);
     return t;
@@ -311,6 +311,14 @@ bool Menu::openArtPackPreview(const std::string& name) {
         e.version = "0.0.6";
         e.size = 4'500'000;
         e.install = formats::kInstallAiVoicesNl;
+        m.extras.push_back(e);
+        e.name = "models-previous";  // (0.0.7: Settings::modelVersion = Previous)
+        e.title = "Previous models (lighter)";
+        e.description = "The earlier OpenD2K models that 0.0.7 replaced (factories, repair pad, vehicles, soldiers): lighter, for slower machines";
+        e.version = "0.0.7";
+        e.size = 95'000'000;
+        e.install.clear();
+        e.requires_ = kArtPackName;
         m.extras.push_back(e);
     }
     auto& dl = ArtPackDownloader::instance();

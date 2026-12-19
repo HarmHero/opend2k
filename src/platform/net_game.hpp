@@ -14,6 +14,7 @@
 #include "net/net_session.hpp"
 #include "net/udp.hpp"
 #include "platform/game_data.hpp"
+#include "platform/host_map.hpp"
 #include "platform/options.hpp"
 #include "platform/settings.hpp"
 
@@ -48,6 +49,8 @@ std::uint64_t mpDataHash(const std::string& dataDir, const std::string& map);
 std::uint64_t mpDataHash(const std::string& dataDir, const game::MpStart& m);
 // "modern,unlimited-units,rally,queue,attack-move,unlimited-orders,pause" -> mp_rules bits.
 std::uint32_t parseMpRules(const std::string& list);
+// The second rules word (game::mp_rules2) from the same --mp-rules list: "push-infantry".
+std::uint32_t parseMpRules2(const std::string& list);
 // What App::startGame / loadGameData need to build that game.
 GameStart gameStartOf(const game::MpStart& m);
 // The World of a multiplayer start: the skirmish constructor, or a co-op mission (the campaign
@@ -63,7 +66,7 @@ struct CoopMissionInfo {
     game::CoopPlan plan;
     std::string error;
 };
-CoopMissionInfo coopMissionInfo(const std::string& dataDir, const std::string& map);
+CoopMissionInfo coopMissionInfo(const std::string& dataDir, const std::string& map, const std::string& overlay = {});
 // The co-op table of every campaign mission (A/H/O 1-9 with their variants from Missions/*.ini, plus the
 // built-in campaigns' missions): coopPlanIni sections in a fixed order (assets/coop/missions.ini).
 // `reviewDir` non-empty: also an overview image per mission (terrain, objects, the spawn and its window).
@@ -145,7 +148,8 @@ public:
     void abort(const std::string& reason);
     // The content fingerprints of the lobby (docs/multiplayer.md "Same files on every machine"): host and joiner
     // fingerprint the chosen map / mission in `dataDir`. Call once after creating the connection.
-    void attachContent(const std::string& dataDir);
+    // Only the host receives the catalog's allowlist of playable, shareable maps.
+    void attachContent(const std::string& dataDir, std::vector<HostMap> packages = {});
     // The lobby.
     net::LobbyHost* lobbyHost() { return host_.get(); }
     net::LobbyClient* lobbyClient() { return join_.get(); }

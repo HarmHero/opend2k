@@ -59,6 +59,8 @@
 {"Make the selected building primary", "Bâtiment choisi principal", "Gewähltes Gebäude als Haupt", "Edificio elegido como principal",
  "Сделать здание основным"},
 {"Select the next unit", "Unité suivante", "Nächste Einheit", "Siguiente unidad", "Следующий юнит"},
+{"Recall all harvesters", "Rappeler toutes les moissonneuses", "Alle Sammler zurückrufen", "Llamar a todas las cosechadoras", "Отозвать все харвестеры"},
+{"Retreat all armed units", "Replier toutes les unités armées", "Alle bewaffneten Einheiten zurückziehen", "Retirar todas las unidades armadas", "Отвести все вооружённые отряды"},
 {"Select all units on screen", "Toutes les unités à l'écran", "Alle Einheiten im Bild", "Todas las unidades en pantalla",
  "Все юниты на экране"},
 {"Centre on the base", "Centrer sur la base", "Zur Basis", "Centrar en la base", "К базе"},

@@ -3,6 +3,429 @@
 All notable changes to OpenD2K. Versions follow `MAJOR.MINOR.PATCH`; while the major version is 0,
 any release may change settings or save games (old saves keep loading where possible).
 
+## Unreleased (0.0.8)
+
+## 0.0.7 - 2026-12-19
+
+### Added
+- **Field orders hint** (the owner and Astra): the first game you start with Field orders shows a small hint once:
+  select your Construction Yard, Barracks or Factory to build with it, or use Quick orders. Click it to close; it
+  also goes once you select a building, and never shows in Graphics: Original. Translated into every language.
+- **AI assistant for the editor** (the owner's idea): your own AI assistant (Claude, ChatGPT or any app that speaks
+  MCP) can build maps, generated terrain and missions for you. Ask in plain words ("a mission where Harkonnen fight
+  the Emperor, who gets waves of Sardaukar") and it paints terrain and spice, places starts, bases and units, runs the
+  generator, writes mission rules (reinforcements, repeating waves, messages in all 8 languages, win and lose), checks
+  the map and saves it as your user map, which then shows in Custom missions or Skirmish. With the game open, Editor,
+  **AI assistant**, switch the connection on and give the assistant the code: you watch every step appear in the
+  editor, Ctrl+Z undoes any of them, and it can start a Test game. Off by default; only this computer can connect.
+  The dialog has a ready configuration to copy (the assistant app starts `OpenD2K --mcp`). Privacy: what the assistant
+  reads goes to its company's servers, so the original game's maps and missions are never sent (save a copy first if
+  you want it to edit one) and it gets plain colour previews, not the game's graphics. Guide: docs/editor-mcp.md.
+- **New Atreides, Ordos and Harkonnen barracks** (3D Reimagined models; Discord barracks thread and vote: omnisightseeing,
+  TAK02, Qbert and X3M; darthskarr8975, YouTube: every barracks shows its house animal; the owner approved them on
+  2026-12-19). Atreides: a bronze eagle with raised wings and open talons over lower, wider arches. Ordos: the serpent's
+  gate now follows its gaze, with the cyan stones back at the base. Harkonnen: the ram skull on a taller red support,
+  smoke from its own nostrils, solid red eyes and an angled iron gate. Each has a damaged look below half health. Same
+  cells, exits, rules and sounds as before; soldiers crouch under the arches with Smooth motion on (render only).
+- **Concrete: Original / Not needed** (Slon, Discord; completed by the owner): Slon's "Building decay" rule is now a
+  complete "no concrete" rule. With Not needed, every building starts at full health without concrete and never wears
+  down, concrete slabs are no longer offered (for you and the computer players), and no concrete is laid by itself
+  under mission and skirmish start buildings, ready bases or a deployed MCV. Concrete drawn on the map stays. Same
+  place as before: Options, Game rules (skirmish uses it from there) and the multiplayer and co-op lobby; Original
+  stays the default in every preset, and your old setting carries over.
+- **Decoration props** (the owner 2026-11-30; strategyfun, YouTube co-op stream: wrecks and the worm skeleton in 3D;
+  TAK02, Discord: "Bit of a shame some detail gets lost in 3D"). The
+  wrecks, bones and ruins that the original tilesets paint into some maps are no longer flattened in Enhanced and 3D:
+  the game finds them on every map and draws our own props there (a 3D model in Graphics: 3D, a sprite made from the
+  same model in Enhanced) over clean sand or rock. Only the look changes: every cell stays passable or blocked exactly
+  as in the original. Original graphics keeps the original tiles. New option **Decoration props** (Options ->
+  Graphics, Enhanced and 3D pages; on by default); a decoration without a model in an installed art pack keeps its
+  painted tiles, so nothing disappears while the models are made. The map editor has a **Decorations** tool (place,
+  move, turn and remove a decoration as one object; it saves as the original tiles) and the map generator a
+  **Decoration props** slider (none / a few / many).
+  The first art set includes 26 decorations. Look for a worm skeleton in the sand, a collapsed radar dish,
+  half-buried silos and a tank with its turret torn loose (the owner's suggestion). The wrecked Quad
+  uses its own wide tyres, with two lying loose in the sand (owner feedback).
+- **Building placement: Push infantry** (disorderforever-cmd, GitHub #90): new option in Options -> Game rules and a
+  multiplayer lobby rule. A building may be placed over your own soldiers: they walk off to free ground nearby and the
+  building goes up as soon as they have left. If they have nowhere to go (or anything else stands there) the building
+  cannot be placed, as before. Computer players and concrete keep the original rule; Original by default.
+- **Setup guide** (the owner, with feedback from Nixon and Slon on Discord). Choose graphics and controls, adjust settings and find optional downloads.
+  You can skip any step and reopen the guide from **Options → General**. After an update it starts with
+  **New in this version** and keeps your current settings.
+- **Choose starts on the map** (MrChaser and strategyfun on YouTube, CTLN7 on Discord,
+  DaveKing12345 on GitHub #85). Select a player in
+  Skirmish or the lobby and pick a numbered flag. Pick it again for Random. The host can set each computer's
+  house, colour, team, start, difficulty and credits. The larger map opens from the lobby's position bar.
+- **Ally calls and route arrows** (MrChaser and strategyfun, YouTube co-op stream). Hold V to choose one of six signals or hold V and
+  drag to draw a route on the map or minimap. Quick pings stay available. On a controller use the command ring.
+  On touch screens long-press the minimap.
+- **AI: Modern attacks from the flanks, defends its base and fights with its allies** (MrChaser and strategyfun,
+  YouTube co-op stream 2026-12-14; disorderforever-cmd, GitHub #90). When the enemy's army guards the direct way to its
+  base, a wave of 12 or more splits into two or three mixed groups that go round to different sides of the base, wait
+  for each other and attack at the same time. After a wave falls back the next one waits for up to twice as many units,
+  and after two fallbacks in a row (Easy three, Hard one) a wave no longer turns back until it has lost 70 %. Easy
+  retreats sooner, Hard later, and Hard sends a few fast vehicles after unguarded harvesters while its wave gathers.
+  Waves come in from the side the enemy army does not cover and go for outlying buildings and refineries before the
+  guarded core. The army now turns back to defend its base when attackers outweigh the base defence (while it
+  gathers or is still on its way; once at the enemy base only when its own base is about to fall), and carries on
+  afterwards. Allied computer players (for example the Mercenaries and the Ordos in E6V1, or a team skirmish) pick the
+  same target, launch together, come in from different sides and attack at the same time. New option **AI strength:
+  Scale to player** (Options -> Game rules, with AI: Modern, single-player games): each wave matches the army it
+  attacks (plus your buildings and money), and while the computer player is ahead its waves come less often. AI:
+  Original is unchanged.
+- **Zoom and pan on large maps.** On maps over 128 tiles across or high, use the wheel, pinch or the controller
+  shoulder buttons to zoom the Enhanced minimap in 2D or 3D. Drag to look around. **Fit** shows the entire map
+  and **Follow** tracks the camera. The Original radar follows the camera in a 128 × 128 window. Skirmish and
+  lobby previews show dimensions, start flags and any restrictions before you play.
+- **Map editor** (the owner). Open any map, paint sand, rock and dunes (the borders are put
+  in for you), spice, cliff and border pieces or single tiles, place start positions, worm spots, spice blooms and, in
+  missions, units and buildings per side; undo / redo, copy / paste of regions and symmetric painting (left-right,
+  top-bottom, both, half turn) for fair maps. Check map lists errors and warnings with their place. Test plays the map
+  at once (cheats available, saving off) and brings you back to the editor where you were. Maps are saved as your own
+  copies under User maps in the user data folder (originals are never changed); up to 128 x 128 they are ordinary
+  .MAP / .MIS / .ini files that also open in Dune 2000 and D2kEditor, and opening and saving a map unchanged gives the
+  same bytes. A map that still has errors is saved as a draft. A copy of an original map is shared in a lobby only when
+  at least 5 % of its cells were changed. Choose **Map editor** on the Enhanced main menu or open **Load mission →
+  Community** in Original menus. Browse and search your maps, translate the description and jump from an issue to its
+  location. Find playable **User maps** and **User missions** in Enhanced menus and share eligible maps in the lobby.
+  See [the editor guide](docs/map-editor.md).
+  Details: docs/map-editor.md.
+- **Map editor: mission events** (owner, 2026-12-19: "where can I setup events for missions?"). A new Mission tab in
+  the map editor shows a mission's events as readable rules, in the order they run ("When side 2 (Harkonnen) has no
+  buildings left and no units left: the player wins the mission", "When the game time reaches 5:00: show the message
+  ..."), and lets you add, change, reorder and delete them: reinforcements by carryall, units appearing, starport
+  deliveries, messages (with their text in all 8 languages), win, lose, reveal the map, the mission timer, allegiance
+  changes, berserk computer players, flags, credits, tech level and build rates, triggered by game time, repeating
+  intervals, a side losing its buildings or units, a side having a unit or building, the player seeing a tile, credits,
+  losses or flags (each with NOT). Places and areas are picked on the map and shown on it. Missions made with the
+  community patch keep all their events: the ones the editor knows are shown as rules, the others as numbered rows you
+  can still edit, and "units / buildings in an area" conditions are available in that format. Check map warns about
+  events that refer to something missing, places outside the map, flags nothing turns on and a win that cannot happen;
+  Test plays the mission. Saved missions open in Dune 2000 and D2kEditor (the community format needs the patched game),
+  and an unchanged mission saves byte for byte. The event and condition facts come from D2kEditor (jkoncick) and the
+  community patch (FunkyFr3sh and contributors). Details: docs/map-editor.md "Mission events".
+- **Map editor: after the owner's first test** (owner, 2026-12-19). All the editor's text (palette names, the check
+  list, buttons, dialogs) follows the UI scale and the screen's density like the rest of the Enhanced UI, and long lines
+  wrap. **New map** offers sizes from 32 to 1024 per side (presets 64, 96, 128, 255, 512, 1024, within what the device
+  plays) and the tileset; **Resize** changes an open map's size (keep it at a corner, an edge or the centre; cut off or
+  add sand; one undo step). Maps larger than 128 x 128 can now be saved as user maps (they play in OpenD2K only).
+  **Open** lists every map the game knows: your user maps, skirmish maps, the three original campaigns by house and
+  mission, community campaigns and missions, and OpenD2K's own missions (the Emperor campaign), with a search and a
+  preview; anything that is not your own opens as a copy and is never overwritten. **Share...** says whether the map can
+  be shared (saved, no errors, and at least 5 % changed from an original map, with how much you changed) and exports
+  the map's folder to a folder you choose; in a multiplayer lobby shareable user maps are sent automatically, sharing on
+  opend2k.com comes later. **Generate** opens the map generator: style, size, players, layout, terrain and spice
+  sliders, start kit, seed, new seed and the map code, with a preview; generating replaces the map as one undo step
+  (it asks first when there are unsaved changes), and Check map adds the generator's playability check. **Copy and
+  paste**: drag a rectangle with Select (M), Ctrl+C / Ctrl+X / Ctrl+V (Cmd on a Mac), the part follows the pointer,
+  click places it, Esc drops it, R turns and F mirrors it; it works between maps. The new **Copies** tab keeps the
+  last 20 copies as thumbnails, and any of them can be kept as a named **stamp** for all your maps (rename, delete;
+  stamps of another tileset are marked and paste only on that tileset).
+- **Map generator** (the owner). New maps from a size, a seed and a few
+  sliders (rock, cliffs, dunes, rough ground, feature size, spice, thick spice, blooms, worm spots, players, start
+  room), built only from your own tileset: plateaus with cliff lines and ramps, ridges, dune fields, outcrops, spice
+  fields, blooms, worm spots and start positions that every player can reach, with room to build and spice nearby.
+  Fair layouts (mirrored, turned, eight-way). The same seed and options give the same map on every computer; a short
+  map code (`OD2K-...`) makes it again. Maps up to 128 x 128 can also load in the original game. Open it with **Generate** in
+  the map editor (also `--generate-map` on the command line, docs/map-generator.md).
+- **Start kits** (the owner). In Skirmish and the lobby, choose what every player starts with.
+  MCV + army is the default. Outpost gives you a construction yard, wind trap and refinery. Base adds
+  barracks and a light factory. Full base adds defences and the available production and support buildings
+  for your house and tech level. Starting units sets army size separately for every kit. In the mission
+  editor, choose a kit and click a start flag to place an editable base and army. Undo removes the whole set.
+- **Experimental maps up to 1024 x 1024** (the owner). Maps larger than 255 x 255 run on whole-number
+  coordinates and are labelled Experimental; the Modern AI plays them (the original base building with wide
+  coordinates), carryalls and frigates fly in and out 40 cells from their drop point (fading in when they
+  arrive and out as they fly off, owner 2026-12-18), ornithopter strikes enter about 40 cells from their target (the
+  three craft apart) and leave there, the Death Hand comes down from 40 cells north of its target, saves and online games work.
+  Original and Enhanced graphics (Enhanced draws the upscaled terrain there); the 3D graphics and missions stay at
+  255 x 255 and below.
+- **Larger maps: up to 255 x 255** (the owner). Maps larger than the original 128 x 128 play with the original
+  game logic (stable, original AI and Modern AI); a carryall, frigate or reinforcement next to any edge arrives and
+  leaves as on the original maps. The lobby tells you when another player's game cannot play the chosen map size. A
+  map that is too large for this version, this device or the 3D graphics is refused with a message in your language.
+  Original maps play exactly as before.
+- **Fog of war** (Mihail, Discord, "dynamic fog" in PvP; snowgoos and strategyfun, YouTube co-op stream). Explored
+  ground outside your current sight hides enemy units on the battlefield and minimap. You cannot click or
+  target them. Enemy buildings there show what you saw last (one put
+  up out of sight stays unseen, one destroyed out of sight stays until you look again). Your own and your allies'
+  units are never hidden. A multiplayer lobby rule, on by default in versus and off in co-op; in single player and
+  skirmish, Options -> Game rules -> "Fog of war" (off). Each player's fog is drawn on their own computer only, so it
+  cannot desync a game. Off keeps the original shroud. With fog on, Original graphics use shaped edges.
+  In Enhanced and 3D, the sandstorm setting leaves a thin drifting haze over explored ground and a tint
+  on the detailed minimap (the owner). Enemy units and buildings fade in and out of sight over the same 0.3 seconds
+  as the fog instead of popping; a unit that leaves your sight fades out where you last saw it (Enhanced and 3D;
+  Original keeps the instant switch; asked by the owner). See [Fog of war](docs/fog-of-war.md).
+- **Easier to read battlefield** (Enhanced and 3D; Options -> Graphics -> Interface; none of it in Graphics:
+  Original). **Unit silhouettes** (Random Bystander and TAK02, Discord #suggestions): your units hidden behind a
+  building show through it as a thin outline in your colour (off by default; Options, Graphics, also in the in-game
+  options). **Bold selection** (CTLN7, Discord): thicker selection
+  marks with a dark outline and outlined health bars. **Infantry halo** (Module, Discord): a soft ring in the house
+  colour under every visible soldier, so small infantry stand out on dark ground. **Sandworm health bar** (MrChaser and
+  strategyfun, YouTube co-op stream 2026-12-14; off by default): a worm's health with a mark at half, where a wandering
+  worm gives up and dives. **Unit names** (DaveKing12345, GitHub #96): point at a unit to see its name, as with
+  buildings. **Soft map edge** (Nixon, Discord): the map's outermost cells fade softly into darkness instead of ending
+  at a hard line. All are on except the worm bar.
+- **Model version: Latest / Previous (lighter)** (owner; the low-poly soldiers asked for by TAK02 and Nixon, Discord).
+  Options -> Graphics picks the current OpenD2K models or the earlier ones that 0.0.7 replaced, from the new optional
+  art pack *Previous models (lighter)* (Options -> Art pack, also in the Launcher; one-click updates): the soldiers of
+  0.0.5 and the Reimagined light / heavy factories, repair pad and Atreides trike, quad, combat, missile and siege tank
+  of 0.0.6 (the factories and tanks the Reimagined pack only got in 0.0.7 use the redesign pack's model again). For 3D
+  Reimagined, 3D Classic and the Enhanced 2D live models; about 200 MB less memory in a base view. Without the pack the
+  row says it is needed. It replaces the 0.0.7 test switch "Low-poly soldiers" (its setting carries over).
+- **Shift-queued orders and target lines** (LongJohnNova, Discord #suggestions "Target lines and Shift-queued
+  (chained) orders"; CTLN7, Discord; DaveKing12345, GitHub #97 "Add sequential orders"). With Modern controls, hold
+  Shift while giving an order (right click, A + click, the minimap): it is added to the end of each selected unit's
+  order list (move, attack a unit or building, attack-move, attack the ground, dock at a refinery, go to a repair pad),
+  and the units carry the orders out one after another. An order without Shift clears the list. In Enhanced and 3D,
+  target lines show where the selected units are going: green for a move, red for an attack, orange for an
+  attack-move, with a marker at each waypoint; they stay while Shift is held or a unit has queued orders, and show
+  for a moment after every order. Options -> Controls: "Shift queues orders" and "Target lines" (both on). Original
+  controls and Graphics: Original are unchanged. Lists are saved and work in multiplayer and replays.
+- **Game rule "Build speed"** (DaveKing12345, GitHub #86): Original / 1.5x / 2x / 3x production speed for buildings,
+  upgrades and units, the same for every player (the computer players too); low power, several factories and the
+  difficulty still work as in the original. Options -> Game rules (used by the skirmish) and the multiplayer lobby.
+  Original is the default.
+- **Game rule "Multiplayer-only units"** (DaveKing12345, GitHub #88): On (original) / Off. Off leaves the Thumper,
+  Grenadier, Stealth Raider and multiplayer Sardaukar out of the skirmish and multiplayer build lists (the computer
+  players too), for a skirmish closer to the campaign.
+- **Game rule "Idle harvesters: Back to work"** (MrChaser and strategyfun, YouTube co-op stream 2026-12-14): a
+  harvester that stands idle for about a minute (for example after you moved it somewhere) goes back to harvesting the
+  nearest spice on its own, as after a delivery. Every player; Original keeps it waiting for orders.
+- **Starport order limit "6 per starport"** (after Duke Falcon's request, Dune2k forum): 6 units for every starport
+  you own. The first 6 land at the primary starport, the rest at your other starports, each load with its own frigate,
+  all at the same time; a starport lost on the way sends its load to the primary one. The original 6 stays the default.
+- **Game rule "Start positions: Shared"** (Pirate667, Discord #suggestions): several armies may begin on one start
+  position. In the multiplayer lobby two players may pick the same start; every army without a picked start (in a
+  skirmish all of them) begins on one random start, for a brawl from the first second. Original: one army per start.
+- **Art pack updates download only what changed** (Luca, Discord #suggestions "Launcher updater"; MrChaser and strategyfun,
+  YouTube co-op stream 2026-12-14). An installed art pack, 3D extra or AI voice set now fetches only its new
+  and changed files (for example tens of MB instead of the whole 616 MB redesign pack), also when versions were
+  skipped, and removes files the new version no longer has. Every file is checked before anything installed is
+  touched; an interrupted update continues where it stopped. Without the new file list (an older release) or when
+  most of the pack changed, the whole zip is downloaded as before.
+- **OpenD2K Launcher** for Windows, macOS and Linux (MrChaser and strategyfun, YouTube co-op stream 2026-12-14;
+  Discord #suggestions "Launcher updater"). A small program that shows the installed and the latest version with
+  what's new, **Update** and **Play**. Update downloads the new version (only its changed files when possible) and
+  the changed art pack files, checks every file and installs the new version beside the old one before switching to
+  it, so a broken download never leaves a half-installed game; settings, saves and art packs are kept. Play starts the
+  game, also offline. Windows asks once (unsigned); on macOS see the next entry. The game still runs on its own as before.
+- **macOS: signed and notarised by Apple** (the owner). The game and the OpenD2K Launcher no longer need
+  Privacy & Security -> Open Anyway on the first start: macOS only asks once whether to open an app from the internet.
+- **Native stereo on Meta Quest** (rodion-dolin, GitHub PR #84). On Meta Horizon OS 2.7 or later (Meta VR OS
+  SDK 207+) the headset composes the stereo picture itself in the ordinary app window: no immersive VR session, PC
+  streaming or external viewer. There the Stereo setting is just Off / On; Eye separation and Convergence stay, Swap
+  eyes is hidden (the system knows the eyes). If the headset cannot switch, the setting goes back and a notice says
+  so; without the native composition it falls back to the usual side by side. Other devices are unchanged.
+- **Co-op briefings** (MrChaser and strategyfun, YouTube co-op stream): a mission can carry a co-op note
+  (`CoopBriefing=`) shown after its briefing in co-op, in the lobby and in the game menu's Mission briefing. E6V1 says
+  that the Emperor's player at the main base should take the starport (its Sardaukar and frigates come only there), in
+  all eight languages. Online co-op games of the Emperor campaign and community missions now have their briefing in
+  the game menu too (it was empty).
+- **[Unit veterancy](docs/veterancy.md)** is an optional rule for new games. Earn a stripe by destroying
+  enemies worth three times the unit's cost. Each house has its own bonuses. Elite units recover to half
+  health. Trained Imperial Sardaukar and palace drops start with one stripe in skirmish and multiplayer
+  skirmish. Enable it under Game rules or in the lobby. Thanks to pouqya, morfidon (GitHub #51), Luca,
+  X3M, TAK02, Tempgame and everyone who voted on Discord.
+- **Full Options in both menu styles** (Ax! on Discord and the owner). The main menu and the pause
+  menu now open the same four settings tabs. Back returns to the selected menu style. Under General,
+  Menu style follows the graphics preset by default. Choose Enhanced there for the larger Skirmish
+  setup with Original graphics. Music preview lets you listen to installed tracks from the main menu.
+- **Group repairs** (the owner). With Modern controls, press T and drag a box around damaged buildings.
+  Shift+B starts repairs on all damaged buildings. Shift+V sends damaged vehicles to a Repair Pad.
+  A rally point helps vehicles leave the pad. Enable **Group repair buttons** in Options → Controls
+  to add both actions beside the wrench in Enhanced and 3D. They also appear on the gamepad
+  command ring when no units are selected. Left-click empty ground to put away the wrench
+  or sell tool with Modern controls (CTLN7 on Discord).
+- **Build estimates** in Enhanced 2D and 3D. A building card shows its power output or demand.
+  Both building and unit cards estimate production time at current power, difficulty and game speed.
+  Thanks to Nixon and TAK02 on Discord and DaveKing12345 in GitHub #95.
+- **Seven game speeds** in the modern Options menu and multiplayer lobby (Nixon on Discord).
+  Normal speed is 100%. Opening the lobby preserves the host's current speed.
+- **Factory assembly** in Reimagined 3D. Watch a vehicle take shape inside a Light or Heavy
+  Factory. The arms pause when you put the order on hold and take the vehicle apart when
+  you cancel it. The doors fold clear for the finished vehicle. Only you and your allies
+  can see what is being built.
+- **Repair Pad** in Reimagined 3D. With the new model and Building life enabled, two arms work on
+  the vehicle as it regains health. They fold away if credits run out. The lights and arms along the
+  rim lower to make room for traffic. Repair costs and travel orders are unchanged.
+- **Epic sandworm** (bladan83, GitHub #38). In Reimagined and 3D Classic with Modern effects, a giant sandworm
+  erupts under a vehicle and lifts it high above the sand. Blue lightning travels along its back as the hull crumples
+  in its jaws. The worm dives and leaves a cloud of drifting sand. Turn it off under Graphics → Custom → 3D.
+  Vehicles tip into the mouth and keep their lights until the explosion. The attack still happens on the same
+  game tick. The existing **Worms eat thumpers** rule determines whether a deployed thumper can be swallowed.
+- **Devastator self-destruct** (strategyfun and MrChaser, YouTube co-op stream). With Modern effects in
+  Enhanced 2D and both 3D views, the hull tears open in a flash. A shockwave kicks up sand, burning metal
+  tumbles and bounces, and smoke rises from the crater. Each tank breaks apart differently. The countdown
+  and damage are unchanged.
+- **[Factory queues](docs/factory-queues.md)** (X3M on Discord and pouqya on YouTube). Choose Independent before a game
+  to build at several factories or barracks at once. Each building works at normal speed. Shared
+  remains the default. In desktop Enhanced 2D and 3D, **Production menu → Auto** shows a menu
+  beside the selected producer with Independent queues. With Shared queues it keeps the ground
+  clear for rally points. Choose On to use the menu with both. **Make primary** sets the default producer.
+  In Original graphics, select a factory to see its orders in the right column. Saves from before this
+  option use Shared. On desktop, hover a production card to see the shortcuts for your queue settings.
+- **[Field orders](docs/enhanced-graphics.md#desktop-sidebar)** moves the build list to the selected
+  building. Order units, place structures and shop at the Starport. Power icons appear under credits
+  as abilities unlock. Hold the gamepad build ring and use the triggers to switch buildings while
+  keeping your selection. Quick orders can show individual producers below the radar or credits.
+  Click to repeat one order or right-click for the list. An amber Starport count shows reserved picks.
+- **Columns** puts buildings beside units with separate scrolling (theholyark4443). When only one
+  list has entries it fills the panel. Choose Full, Compact, Columns or Field orders in Graphics → Sidebar.
+- **Extended production** queues buildings for placement in order (James-nb5fd and LongJohnNova).
+  Right-click a building to clear its waiting copies. Ctrl-right-click or Cmd-right-click removes one.
+  For a repeating unit mix, Alt-click or Ctrl-Shift-click once for each turn in the cycle (Slon).
+- **[Detailed minimap](docs/enhanced-graphics.md#detailed-minimap)** shows terrain, building
+  footprints and hits on units. Enhanced 2D and 3D start with this look. Switch back in
+  Graphics → Minimap look. Thanks to MrChaser and strategyfun for the suggestion.
+- **Compact sidebar** is an optional desktop layout for Enhanced 2D and 3D. It fits more build
+  choices on screen, moves the power gauge beside the credits and leaves the map below short lists
+  playable. Its warm translucent controls remember their own opacity. The main tabs fit three
+  portraits per row when there is room. Open Options → Graphics during a game to try it.
+- **Moving sand** (feedback from TAK02 on Discord). In Enhanced 2D with Modern effects and with Epic sandworm
+  in 3D, a travelling worm pushes a ridge of sand ahead of it. Short blue sparks play over the crest as the banks
+  settle behind it.
+- **Two optional game rules for Slon** (Slon, Discord). The building rule became **Concrete: Original / Not needed**
+  (see above). **Firing on the move: Original / On**: with
+  On, vehicles with a turret keep driving while they shoot at a target in range, instead of firing only after
+  stopping on a tile. Both are in Options, Game rules (skirmish uses them from there) and in the multiplayer and
+  co-op lobby; Original stays the default in every preset. Multiplayer protocol 38, save version 29.
+
+### Changed
+- **Field orders is the new default in Enhanced and 3D** (the owner and Astra): Quick orders below the radar, the
+  production menu on, special abilities below credits, the detailed minimap; independent factory queues stay
+  optional and off. Original is unchanged and existing players keep their layout (Options, Interface, Sidebar).
+- **Recall harvesters and retreat the army** (TAK02, Discord): Shift+H sends every harvester to its nearest working
+  refinery, Shift+R sends all armed ground units back to your base. Modern key preset; both can be rebound in
+  Options, Controls.
+- **Waiting for a carryall** (CTLN7, Discord): a small up arrow beside the health bar of your unit that is waiting
+  for a carryall, in Enhanced and 3D (Original keeps its own icon).
+- **Ally transfers moved** (TAK02, Discord): the give units / send credits buttons now sit above the minimap, away from
+  the production buttons, and only act when you release on the same button. J and Shift+J still work.
+- **Game rules and Restart** (the owner): rule changes made in the options during a game now say "Changes apply when
+  the next game starts (also Restart)" and mark the changed rows; Restart in single player and skirmish takes the rules
+  from Options (before, it kept the first game's rules). Multiplayer and loaded saves keep their own rules.
+- **Attack-move with Modern controls: right click** (Slon, Discord 2026-12-18). With Modern mouse controls the
+  attack-move (A, then a click) is now given with a right click like every other Modern order (Shift + right click
+  queues it; the minimap's right click too), and a left click cancels it. New option **Attack-move confirm: Right click
+  / Left click** in Options -> Controls (Modern only) brings back the left click. Original controls, touch and gamepad
+  are unchanged.
+- **Modern AI no longer sells its own base** (Discord bug report; the owner 2026-12-18): a computer player that went
+  berserk (no construction yard and no factory, or out of money with no refinery or harvester) sold its buildings one
+  by one, and one short of power and money sold its top sell-priority building. With AI: Modern it keeps them (a
+  berserk side still sends all its groups to hunt). AI: Original is unchanged.
+- **Modern AI keeps attacking while it is winning** (the owner): a wave attacking a base fell back once it had lost 70 %
+  of its units, even with nobody left to fight it, so a winning attack could suddenly turn home. Now it falls back only
+  when the defenders around it (units and turrets) clearly outweigh what is left of it.
+- **Clearer online room choice** (MrChaser and strategyfun, YouTube co-op stream: they looked for their Private game in
+  the public list): when hosting online, Room now says **In the list** or **Code only** instead of Public / Private, in
+  all languages.
+- **Faster map scrolling** (Slon, CTLN7, Discord): Scroll speed (Options, Controls) now goes up to 150 instead of 40.
+  Both menu styles now offer the full range under Options → Controls.
+- **Infantry in Enhanced 2D and 3D** (strategyfun and MrChaser, YouTube co-op stream). The Engineer wears
+  ivory coveralls with house-coloured trim. The Trooper carries the launcher on one shoulder. The Trooper,
+  light infantry, Fremen and Sardaukar keep their feet planted as their upper bodies recoil and settle.
+  The trail follows the animated model in 3D and Enhanced 2D with Smooth motion on. The new uniforms,
+  poses and per-frame points in flat Enhanced 2D require the updated redesign pack.
+- **More co-op pings** (MrChaser and strategyfun, YouTube co-op stream): mark 20-30 or more points at once; before
+  there could be only one ping a second. Only extreme spam is held back (30 at once, then 20 a second). Multiplayer
+  protocol 34.
+- **Reimagined 3D factories** have eight new models. The five Heavy Factories have different
+  roof lines, entrances and moving gates. Dust settles on ledges and around the loading bays.
+- **[Tracked vehicles in Reimagined 3D](docs/3d-models.md#five-tracked-vehicles-reimagined-3d)**
+  have moving wheels and tracks, worn paint and lights at dusk. Look for swept ivory shoulders
+  on the Atreides Combat Tank, a heavy crest on the Harkonnen and a glass dome on the Ordos.
+  The Siege Tank has a high rotating collar and the Missile Tank has two low housings.
+
+### Fixed
+- **Classic-looking artifacts on the battlefield** (Slon, Discord 2026-12-18). Two fixes:
+  - With the Enhanced terrain (Designed or Faithful, 2D or 3D) and Effects: Classic, craters were the original 1998 crater
+    pictures, whose own sand pixels showed as pixelated squares on the new ground. That terrain now always gets the
+    craters made for it; the original tiles (Graphics: Original, Terrain Original / Upscaled, 3D Classic, the classic
+    view) keep the original craters.
+  - In Graphics: Original and in the classic view (Tab), the selection box was filled with a light tint that turned the
+    black unexplored area inside it into a flat grey block with stepped edges. The box is now an outline only, as in the
+    original game. Enhanced keeps its tinted box.
+- **Enhanced 2D vehicles and factories keep their colours** (the owner). Visible models could turn solid black under
+  normal map visibility while their lights stayed on. The map still hides unexplored units and buildings.
+- **Production menu portraits** (the owner). The building menu keeps each portrait's proportions,
+  including the two-column infantry view. The unit name, price and order count stay visible.
+- **Heavy Factory cancellations** (the owner). The hoist keeps its turret until the gate closes. Reordering the same
+  vehicle reuses the load. A different order swaps it behind the closed gate without slowing production.
+- **Large maps in multiplayer** (the owner). A joining player's map limit now reaches the host even when the host can
+  play larger maps. The lobby explains incompatible settings before either player starts.
+- **The frame limit is kept after Alt+Tab or a minimize** (PKgamer425, GitHub #89): the FPS limit (and the VSync cap)
+  could be lost until a restart after switching away from the game or minimizing it; the game then ran at the display's
+  rate or uncapped.
+- **3D: the sandstorm's edge no longer flickers along a plateau's lip** (owner). A thin dark seam ran along the border
+  between the storm and explored high ground and jumped from pixel to pixel while the camera moved; the storm now meets
+  the lip cleanly. Presentation only.
+- **3D: no more black blotches under battle dust** (owner). The ground shadows of the dust that vehicles kick up piled
+  up into large dark blots; they are now faint, short-lived and capped per area and in number, and cheaper to draw.
+- **8-player skirmish: every player has their own colour** (Feda, Discord). The original has 6 player colours for its
+  skirmish draws, so in a game with 7 or 8 players two pairs of computer players shared a colour. The 7th and 8th
+  player now take grey and white (the two colours the original's draws skip, also offered in the lobbies for them).
+  Games with up to 6 players get exactly the colours they had.
+- **Carryall hovering over its drop point for ever** (mod8596, Discord). When nothing within 8 cells of a carryall's
+  drop point is free (a crowded base on a small plateau), the original keeps descending, climbing and descending there
+  for ever. With the rule "Delivery retries" on, it now looks up to 32 cells away for a free cell (delivered units and
+  airlifted harvesters alike). Off keeps the original.
+- **Enemy shadows next to the black shroud** (x3m_bark, Discord). In Enhanced, a unit standing on a fully shrouded cell
+  cast its shadow onto the explored ground next to it, giving away where it was. Units and buildings under the black
+  shroud now cast no shadow.
+- **Windows build with Visual Studio** (MSVC): the OpenD2K Launcher's command-line program is now
+  `opend2k-launcher-cli.exe` on Windows, so it no longer clashes with `OpenD2K-Launcher.exe` (Windows file names ignore
+  case).
+- **French, German and Spanish game CDs play in their own language** (willow3100, GitHub #101). A non-English
+  retail CD has plain file names (its text, voices and fonts look like the English ones), so OpenD2K took it for English:
+  its own menus stayed English, the language could not be chosen and the in-game sidebar used the English art. Now the
+  data folder's language is recognised (the language its text file names, the one the original game also reads, plus
+  that language's sidebar art next to the English one) and becomes the game language until you pick another: the CD's
+  text and voices, its sidebar art, its cutscenes and OpenD2K's own menus in that language. Tested with the French CD
+  v1.02; English data behaves as before.
+- **Fullscreen keeps the mouse in the game** (sankasan, GitHub #91): with two monitors the pointer could leave a fullscreen
+  game for the other screen (seen on Linux). In fullscreen the pointer now stays in the game while it has the focus,
+  and Alt+Tab (or any other focus change) releases it. Windowed play is unchanged: confined only with Confine mouse.
+- **VSync and the FPS limit come back after Alt+Tab or a resolution change** (PKgamer425, GitHub #89): when Windows
+  rebuilt the game's display chain (Alt+Tab, a new resolution, a display change), VSync or the frame limit could stay
+  off until a restart. The game now applies both again after those events.
+- **"Box select harvesters: No" works with Original controls too** (zutmkr, GitHub #92): the option only applied to the
+  Modern controls' box and the touch / gamepad box, so with Original controls a box still took the harvesters. Now it
+  applies to every selection box; the default (Yes) keeps the 1998 box unchanged.
+- **Copy log also brings the run that crashed** (Tempgame, Discord; GitHub #73): after a crash you start the game again to
+  press Copy log, and the crashed run's log had just moved to opend2k.prev.log, so it was not copied. Now Copy log puts
+  the previous run first, then this run (each shortened, your home folder still hidden). Copy log is also in Options,
+  General, next to Change... for the game data folder.
+- **Vehicles stay on the heavy factory ramp in 3D.** Buildings with a missing corner now sit on their
+  own levelled ground, even next to a cliff or a higher building.
+- **Enhanced production portraits** follow the player's colour in the sidebar and build ring. Art packs
+  can give the Emperor's barracks and Sardaukar drop their own portraits. The eighth custom colour
+  now has a separate cache entry from the next untinted picture.
+- **Tank flashes in Reimagined 3D** stay attached as the vehicle turns and recoils. A shorter burst makes the
+  starting point visible. The new Missile Tank alternates sides. Lights fade as the lens turns
+  away from the camera. Thanks to r30413 on YouTube for the suggestion about muzzle flashes.
+- **Attack-move answers attackers on the way** (Slon, Discord): attack-moving units could drive on to the point while
+  an enemy that outranged them (a turret, rocket launchers) kept shooting, and fought only on arrival. A unit
+  remembered just the first enemy that ever hit it, so after one earlier fight it never answered a new shooter. Now a
+  unit hit in the last moment turns on whoever can reach it (within the usual chase distance) and then goes on.
+- **The data page scrolls on short screens** (Tempgame, Discord): on a wide phone (2400x1080) the last rows of the data
+  page, Copy log and Back, were below the screen and could not be reached. The page now scrolls when it is taller
+  than the window (finger, wheel or scroll bar).
+- **Continue goes back to the lobby after an online match** (MrChaser and strategyfun, YouTube co-op stream; the owner):
+  on the result page Continue (and Enter, the gamepad's A, Esc) left the room, and the host leaving closed it for
+  everybody. Now Continue takes everyone back to the room's lobby (after a won co-op campaign mission it says **Next
+  mission**, with that mission chosen); leaving is the separate **Leave the room** button. Translated in all languages.
+- **E6V1 in co-op: the partner capturing the starport no longer loses the mission** (MrChaser and strategyfun, YouTube
+  co-op stream): in co-op "Own base" the mission checks "building / unit exists" now count the partner's side as the
+  main player's, as "base destroyed" already did. After the capture the mercenaries now also make peace with the partner (and stay at war with the Ordos), whoever took the port (found in testing by Astra). Single player is unchanged. Multiplayer protocol 35.
+- **A Devastator told to self-destruct while driving no longer rolls back to its factory first** (PaulDreyer09, GitHub #93; MrChaser and
+  strategyfun, same stream; Unit movement: Modern, the default in Enhanced and 3D): it blows up where it is. The MCV had
+  the same bug in 0.0.4.
+- **Mission briefing in online co-op** (the owner): the menu of a network game (Esc) had no Mission briefing button, so
+  co-op players could not read the briefing again during the mission. It is now there, as in single player, for
+  co-op campaign and custom missions (not skirmish or versus).
+
 ## 0.0.6 - 2026-12-13
 
 ### Added

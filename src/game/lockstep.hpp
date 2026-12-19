@@ -18,7 +18,8 @@
 namespace d2k::game {
 
 // Version of the start description + order encoding; peers with another one cannot play together.
-inline constexpr std::uint32_t kMpProtocol = 33;  // 2: campaign co-op fields, pauses, leaver policy (Phase C); 3: co-op modes (own base);
+// 39 (0.0.7): the 0.0.7 rules (mp_rules bits 26..30) and Shift-queued orders (Order::QueueOrder).
+inline constexpr std::uint32_t kMpProtocol = 50;  // 50: E6V1 co-op: the mercenaries' allegiance events also apply to the co-op partner; 49: "Concrete: Not needed" (full health, no auto concrete, no concrete offered); 48: Astra 0.0.7 combined (ally call wheel AWARE signals and routes, lobby map limits, per-AI credits and starts, start kits, oversized order batches); 47: Modern movement: a guard no longer chases an enemy it cannot reach within its leash (World::modernGuardCanReach); 46: push-infantry-007 (GitHub #90): MpStart::rules2 / LobbySettings::rules2 on the wire; 45: large maps: Modern movement plans (A* cell index, 16-bit corners) above 255; 44: the Modern AI never sells its own buildings; 43: large maps: ornithopters and the Death Hand enter ~40 cells from the target; 42: AI: Modern 0.0.7 (flanks, home defence, allied waves, raids); 41: large maps (LobbyPlayer::maxMapSide, LobbySettings::mapSide); 40: fog of war (rule bit 31), 7th / 8th player colours; 39: QueueOrder, build speed / MP-only units / idle harvesters / shared starts / per-starport limit; 2: campaign co-op fields, pauses, leaver policy (Phase C); 3: co-op modes (own base);
                                                 // 4: adaptive delay, pause configuration, resumed saves (startTick, absent players)
                                                 // 5: co-op briefing phase (LobbyState::briefPhase, LobbyPlayer::briefDone, LobbySettings::briefing)
                                                 // 6: content fingerprints in the lobby (LobbySettings::contentHash, LobbyPlayer::content / files), community maps and missions
@@ -71,6 +72,12 @@ inline constexpr std::uint32_t kMpProtocol = 33;  // 2: campaign co-op fields, p
                                                 // 32: "Infantry turns: On the move" (mp_rules bit 21)
                                                 // 33: bullet setup math wraps like the original (projectiles.cpp; the old int overflow
                                                 //     was undefined behaviour and built different bullets per compiler: a Mac / Windows desync)
+                                                // 34: co-op pings practically unlimited (30 at once, then 20 a second), up to 32 per aware message (was 4)
+                                                // 35: co-op own base: Building / Unit Exists count the partner (E6V1); Modern movement: a
+                                                //     Devastator's self-destruct no longer drives back to its build cell first
+                                                // 36: optional unit veterancy (rule bit 22, per-unit experience in the sync hash)
+                                                // 37: per-building queues, bit 23 and the producer in unit orders,
+                                                //     repeating turns and waiting buildings under the extended queue rule
 
 // One player's order in the stream. Issued while the world shows gameTicks() == T, it runs in
 // tick T + 1 + inputDelay on every peer. `player` is the issuing person (co-op shared command:
@@ -151,6 +158,7 @@ struct MpPlayer {
     // Protocol 20 (team skirmish): a computer player's house 0..2, colour 0..7 and AI difficulty 0..2 chosen in
     // the lobby; -1 = the original's choice (house / colour drawn by the RNG, difficulty = MpStart::difficulty).
     int aiHouse = -1, aiColor = -1, difficulty = -1;
+    int aiCredits = -1;  // computer's initial cash, -1 follows its difficulty
 };
 
 // The pause rules of a multiplayer game (docs/multiplayer.md "Tactical pause"): the shared pause always stops
@@ -179,10 +187,12 @@ struct MpStart {
     int techLevel = 7;
     std::uint32_t startingCredits = 5000;
     int unitCount = 10;
+    int readyBases = 0;  // Skirmish start kit, independent of the army size (game/start_kit.hpp).
     int worms = 1;
     int difficulty = 1;      // the computer players' default difficulty (MpPlayer::difficulty) and the humans' cost/speed level
     bool crates = false;
     std::uint32_t rules = 0;  // mp_rules bits (World::setMpRules); cheats are always off
+    std::uint32_t rules2 = 0;  // mp_rules2 bits (not original; the first word is full): GameStart rules, not MpState
     int gameSpeed = 100;      // Settings::gameSpeed of the host: ticks per second for everyone
     std::uint32_t inputDelay = 6;   // ticks between issuing and running an order (adaptive later)
     std::uint32_t syncEvery = 100;  // worldSyncHash compared every N ticks

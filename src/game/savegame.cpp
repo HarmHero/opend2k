@@ -13,12 +13,14 @@
 //     member to io(), bump kSaveVersion if the format changed, then update the size.
 
 #include "game/savegame.hpp"
+#include "game/start_kit_io.hpp"
 
 #include "game/lockstep.hpp"
 
 #include "game/world.hpp"
 
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <type_traits>
 
@@ -77,8 +79,34 @@ constexpr std::uint32_t kModernTailMagic = 0x4E444F4D;  // "MODN"
 constexpr std::uint32_t kRulesTailMagic = 0x4C555352;   // "RSUL": optional rules (v13)
 constexpr std::uint32_t kMpTailMagic = 0x4D4C5550;      // "PULM": several human sides (v11)
 constexpr std::uint32_t kDifficultyTailMagic = 0x46464944;  // "DIFF": per-side AI difficulty (v17)
+constexpr std::uint32_t kFactoryQueuesMagic = 0x53434146;  // "FACS" (v28)
+constexpr std::uint32_t kConstructionMagic = 0x44524159;   // "YARD" (v28)
+constexpr std::uint32_t kVeterancyMagic = 0x53544556;  // "VETS" (v27)
 constexpr std::uint32_t kInfantryTurnsMagic = 0x4E525554;  // "TURN": on foot, move while turning (v26)
+constexpr std::uint32_t kSlonRulesMagic = 0x4E4F4C53;      // "SLON": "Building decay: Off" / "Firing on the move: On"
+// The save version that introduced the Slon rules tail and SaveMeta bits 16 / 32 of the second rules byte (v29).
+constexpr std::uint32_t kSlonRulesVersion = 29;
+// The 0.0.7 rules ("Build speed", "Multiplayer-only units: Off", "Idle harvesters: Back to work", "Starport order
+// limit: 6 per starport", "Start positions: Shared"): an optional "R007" world tail, SaveMeta bit 64 of the second rules
+// byte + a third rules byte, and the starport limit value 255. Nothing of it is written or read by a build whose
+// kSaveVersion is below this, so saves stay byte-identical until the version is bumped.
+// (kRules007Version is savegame.hpp kRules007SaveVersion.)
+constexpr std::uint32_t kRules007Version = kRules007SaveVersion;
+constexpr std::uint32_t kRules007Magic = 0x37303052;  // "R007"
 constexpr std::uint32_t kYourHouseTailMagic = 0x45535548;  // "HUSE": "Your house" swapped sides (v19)
+// Shift-queued orders (World::orderQueue_, order_queue.cpp): a marked tail after the Slon rules, written only when a
+// unit has a list (else the same bytes as version 29).
+constexpr std::uint32_t kOrderQueueMagic = 0x55514853;  // "SHQU"
+constexpr std::uint32_t kOrderQueueVersion = 30;  // (v30: Shift-queued orders)
+constexpr std::uint32_t kLargeMapMagic = 0x4547524C;  // "LRGE": high bytes of tile coordinates on maps above 255
+constexpr std::uint32_t kLargeMapVersion = 31;  // (v31: the large-map tail)
+constexpr std::uint32_t kPushInfantryMagic = 0x48535550;  // "PUSH": "Building placement: Push infantry" + pending placements
+// "AI: Modern" 0.0.7 (ModernAiArmy: flank attacks, fallbacks, home defence, allied waves, raids, scaling), in the
+// armies the rules tail already holds when the rule is on; older saves load these fields as their defaults.
+constexpr std::uint32_t kModernAi007Version = 32;  // (v32: AI: Modern 0.0.7)
+// Modern movement on large maps: ModernMotion::wpX / wpY are 16 bits; the modern tail keeps their low bytes, the large-map
+// tail their high bytes (only on maps above 255 in Modern games: every other save is unchanged).
+constexpr std::uint32_t kLargeModernVersion = 33;  // (v33: Modern movement corners above 255)
 
 
 struct CountAr {
@@ -191,7 +219,9 @@ struct InAr {
         v.clear();
         if (!r.atEnd()) one(v);
     }
-    template <class T> void skip(T&) {}
+    // Loading into a world can reuse its slot storage. A field in an absent
+    // tail must not retain this slot's previous value (e.g. a v26 unit's XP).
+    template <class T> void skip(T& value) { value = T{}; }
     bool presentTail(bool) { return markedTail(kModernTailMagic, false); }
     // (Tails are optional and ordered: a different marker is the next tail's, not consumed.)
     bool markedTail(std::uint32_t magic, bool) {
@@ -221,6 +251,20 @@ struct SaveAccess {
     using Order = World::Order;
     using MpState = World::MpState;
 
+    // Large maps: a tile coordinate kept in 16 bits whose stream form is the original byte (the high byte goes to the
+    // large-map tail), so no save of a map up to 255 changes. One field for the field count.
+    template <class Ar, std::size_t N> static constexpr void lowBytes(Ar& ar, std::array<std::uint16_t, N>& a) {
+        std::array<std::uint8_t, N> lo{};
+        for (std::size_t i = 0; i < N; ++i) lo[i] = static_cast<std::uint8_t>(a[i]);
+        ar(lo);
+        if constexpr (std::is_same_v<Ar, InAr>)
+            for (std::size_t i = 0; i < N; ++i) a[i] = lo[i];
+    }
+    template <class Ar> static constexpr void lowByte(Ar& ar, std::uint16_t& v) {
+        std::uint8_t lo = static_cast<std::uint8_t>(v);
+        ar(lo);
+        if constexpr (std::is_same_v<Ar, InAr>) v = lo;
+    }
     template <class Ar> static constexpr void io(Ar& ar, Unit& u) {
         ar(u.alive, u.index, u.side, u.type, u.speed, u.health, u.flags, u.enemyIndex, u.state, u.oldState);
         ar.local(u.selected);
@@ -231,15 +275,22 @@ struct SaveAccess {
            u.attackerSide, u.stealthTimer, u.attackerIndex, u.posX, u.posY, u.posZ, u.stepTargetX, u.stepTargetY,
            u.targetX, u.targetY, u.blockFromX, u.blockFromY, u.blockToX, u.blockToY, u.posStepsMax, u.posSteps,
            u.rememberX, u.rememberY, u.cellspotTo, u.cellspotFrom, u.facing, u.facingTurret, u.facingTurretTarget,
-           u.refineryIndex, u.repairPadIndex, u.routeX, u.routeY, u.routeSteps, u.routeMode, u.routeTotalSteps,
+           u.refineryIndex, u.repairPadIndex);
+        lowBytes(ar, u.routeX);
+        lowBytes(ar, u.routeY);
+        ar(u.routeSteps, u.routeMode, u.routeTotalSteps,
            u.routeRetryDelay, u.routeBlocked, u.byte2E, u.oldSide, u.tag);
         ar.local(u.prevSelected);
         ar.skip(u.bornTick);  // multiplayer tail (v12): bornTicks
         ar.skip(u.mm);  // Modern movement: the world section's modern tail (v10), only in Modern games
+        ar.skip(u.promotionTick);  // transient, no replay of the cue on load
+        ar.skip(u.experience);  // optional v27 tail
     }
     template <class Ar> static constexpr void io(Ar& ar, ModernMotion& m) {
-        ar(m.heading, m.speed, m.lastX, m.lastY, m.goalX, m.goalY, m.goalTileX, m.goalTileY, m.wpX, m.wpY, m.wpCount,
-           m.wpIndex, m.stall, m.repath, m.flags);
+        ar(m.heading, m.speed, m.lastX, m.lastY, m.goalX, m.goalY, m.goalTileX, m.goalTileY);
+        lowBytes(ar, m.wpX);  // (high bytes: the large-map tail, v33)
+        lowBytes(ar, m.wpY);
+        ar(m.wpCount, m.wpIndex, m.stall, m.repath, m.flags);
     }
     template <class Ar> static constexpr void io(Ar& ar, Building& b) {
         ar(b.alive, b.index, b.side, b.type, b.posX, b.posY, b.attackTileX, b.attackTileY, b.tileX, b.tileY, b.maxX,
@@ -256,6 +307,8 @@ struct SaveAccess {
         ar(b.alive, b.index, b.side, b.moveSteps, b.flags, b.speedX, b.speedY, b.speed, b.firerIndex, b.homingIndex,
            b.type, b.homingSide, b.byte1B, b.targetX, b.targetY, b.delay, b.posX, b.posY, b.posZ, b.fallSpeed,
            b.animFrame, b.dir, b.prevDir, b.tag);
+        ar.skip(b.damageBonus);
+        ar.skip(b.rangeBonus);
     }
     template <class Ar> static constexpr void io(Ar& ar, Explosion& e) {
         ar(e.alive, e.index, e.side, e.type, e.frame, e.delay, e.flags, e.unitIndex, e.posX, e.posY, e.posZ, e.driftX,
@@ -264,16 +317,20 @@ struct SaveAccess {
     template <class Ar> static constexpr void io(Ar& ar, ProductionSlot& q) {
         ar(q.type, q.progress, q.prevProgress, q.costAccum, q.paid, q.onHold, q.placing);
     }
+    template <class Ar> static constexpr void io(Ar& ar, FactoryQueue& q) { ar(q.factory, q.head, q.runs); }
     template <class Ar> static constexpr void io(Ar& ar, AutoBuildEntry& e) { ar(e.type, e.remaining); }
     template <class Ar> static constexpr void io(Ar& ar, PickupEntry& p) {
         ar(p.x, p.y, p.destX, p.destY, p.priority, p.state, p.unitIndex, p.carryallIndex, p.waitTicks, p.origState);
     }
     template <class Ar> static constexpr void io(Ar& ar, Delivery& d) {
         ar(d.x, d.y, d.started, d.active, d.time, d.units, d.type, d.deployAction, d.tag, d.entryEdge);  // entryEdge: v5
+        ar.skip(d.veteranDrop);
     }
     template <class Ar> static constexpr void io(Ar& ar, ObjectLink& l) { ar(l.next, l.prev, l.kind); }
     template <class Ar> static constexpr void io(Ar& ar, Crate& c) {
-        ar(c.x, c.y, c.type, c.active, c.image, c.respawns, c.timer);
+        lowByte(ar, c.x);
+        lowByte(ar, c.y);
+        ar(c.type, c.active, c.image, c.respawns, c.timer);
     }
     template <class Ar> static constexpr void io(Ar& ar, Particle& p) {
         ar(p.x, p.y, p.vx, p.vy, p.life, p.tile, p.tilePx, p.tilePy, p.active);
@@ -282,7 +339,10 @@ struct SaveAccess {
         ar(c.tile, c.flags, c.shroud, c.damage, c.buildingSide, c.buildingIndex);
     }
     template <class Ar> static constexpr void io(Ar& ar, MissionMessage& m) { ar(m.textId, m.tick); }
-    template <class Ar> static constexpr void io(Ar& ar, AiState& a) { ar(a.raw); }
+    template <class Ar> static constexpr void io(Ar& ar, AiState& a) {
+        ar(a.raw);
+        ar.skip(a.hi);  // the large-map tail
+    }
     template <class Ar> static constexpr void io(Ar& ar, ExtVariable& v) { ar(v.value, v.oldValue, v.ticks); }
     template <class Ar> static constexpr void io(Ar& ar, ExtMission& x) {
         ar(x.active, x.events, x.conditions, x.next, x.elseIndex, x.vars, x.tickRandom, x.backupTile, x.tileAtr,
@@ -310,6 +370,9 @@ struct SaveAccess {
     template <class Ar> static constexpr void io(Ar& ar, RallyPending& p) { ar(p.side, p.unit, p.since, p.x, p.y); }
     template <class Ar> static constexpr void io(Ar& ar, AttackMove& m) {
         ar(m.side, m.unit, m.type, m.destX, m.destY, m.phase, m.leashX, m.leashY);
+    }
+    template <class Ar> static constexpr void io(Ar& ar, QueuedOrder& q) {
+        ar(q.side, q.unit, q.type, q.kind, q.x, q.y, q.targetSide, q.targetIndex);
     }
     template <class Ar> static constexpr void io(Ar& ar, Random& r) {
         std::uint32_t seed = r.seed();
@@ -346,7 +409,7 @@ struct SaveAccess {
     }
 
     // World: everything except the static Rules pointers, defaultVars_ (constant) and the
-    // per-tick sound / shot outputs (sounds_ / uiSounds_ / shots_: cleared on load, they never feed the model).
+    // presentation outputs (sound, shot, transfer and worm meal logs, cleared on load).
     template <class Ar> static void io(Ar& ar, World& w) {
         ar(w.width_, w.height_, w.cells_, w.sides_, w.diplomacy_, w.gameTicks_, w.rng_, w.mySide_, w.orders_,
            w.pathFinder_);
@@ -372,8 +435,12 @@ struct SaveAccess {
         } else {
             w.unlimitedObjects_ = false;  // older saves: the original 1000-slot pools
         }
+        const bool pending = std::any_of(w.construction_.begin(), w.construction_.end(),
+                                         [](const auto& queue) { return !queue.empty(); });
         // (Always written when a later tail follows, so the reader knows where it ends.)
-        if (ar.version >= 9) ar.optionalTail(w.attackMoves_, w.modernMovement_ || w.mp_.active || w.starportRetry_ || w.buildTopRow_ || w.modernAi_ || w.wallRepair_ || w.starportOrderLimit_ != 6 || w.ignoreLastHarvesters_ || w.wormsEatThumpers_ || w.freeHarvester_ || w.infantryTurns_ || w.hasSideDifficulties() || w.houseSwapped_ != 0);  // absent when empty (Original)
+        if (ar.version >= 9) ar.optionalTail(w.attackMoves_, w.modernMovement_ || w.mp_.active || w.starportRetry_ || w.buildTopRow_ || w.modernAi_ || w.wallRepair_ || w.starportOrderLimit_ != 6 || w.ignoreLastHarvesters_ || w.wormsEatThumpers_ || w.freeHarvester_ || w.infantryTurns_ || w.veterancy_ || w.factoryQueues_ || w.noBuildingDecay_ || w.fireOnTheMove_ || pending || w.hasSideDifficulties() || w.houseSwapped_ != 0 || !w.orderQueue_.empty() ||
+                                                    (ar.version >= kRules007Version && (w.noMpOnlyUnits_ || w.idleHarvesters_ || w.buildSpeedPercent_ != 100)) ||
+                                                    (ar.version >= kPushInfantrySaveVersion && w.pushInfantry_));  // absent when empty (Original)
         else w.attackMoves_.clear();
         // v10: Modern movement (not original): present only in Modern games, so an Original
         // game saves and hashes exactly as before.
@@ -433,11 +500,128 @@ struct SaveAccess {
         else w.houseSwapped_ = 0;
         // v26: no per-unit data. Keep the world byte-identical with the rule off.
         w.infantryTurns_ = ar.version >= 26 && ar.markedTail(kInfantryTurnsMagic, w.infantryTurns_);
+        // The unit slots are already decoded. Iterate by slot, independent of
+        // draw order and without walking object links before validation.
+        w.veterancy_ = ar.version >= 27 && ar.markedTail(kVeterancyMagic, w.veterancy_);
+        if (w.veterancy_) {
+            for (auto& side : w.sides_) {
+                for (auto& u : side.units)
+                    if (u.alive) ar(u.experience);
+                for (auto& b : side.bullets)
+                    if (b.alive) ar(b.damageBonus, b.rangeBonus);
+                for (auto& d : side.deliveries)
+                    if (d.active) ar(d.veteranDrop);
+            }
+        }
+        // Optional data remains absent when unused, including empty
+        // vectors, so the legacy simulation hash is unchanged.
+        w.factoryQueues_ = ar.version >= 28 && ar.markedTail(kFactoryQueuesMagic, w.factoryQueues_);
+        if (w.factoryQueues_) ar(w.factoryLines_);
+        else if constexpr (std::is_same_v<Ar, InAr>)
+            for (auto& lines : w.factoryLines_) lines.clear();
+        if (ar.version >= 28 && ar.markedTail(kConstructionMagic, pending)) ar(w.construction_);
+        else if constexpr (std::is_same_v<Ar, InAr>)
+            for (auto& queue : w.construction_) queue.clear();
+        // Slon rules tail (not original; see kSlonRulesVersion): a marker and a bit mask (1 "Building decay: Off",
+        // 2 "Firing on the move: On"), only when one is on, so a game with both Original saves and hashes as before.
+        std::uint8_t slonBits = (w.noBuildingDecay_ ? 1 : 0) | (w.fireOnTheMove_ ? 2 : 0);
+        if (ar.version >= kSlonRulesVersion && ar.markedTail(kSlonRulesMagic, slonBits != 0)) ar(slonBits);
+        else slonBits = 0;
+        w.noBuildingDecay_ = (slonBits & 1) != 0;
+        w.fireOnTheMove_ = (slonBits & 2) != 0;
+        // Shift-queued orders (see kOrderQueueMagic): only when a unit has a list.
+        if (ar.version >= kOrderQueueVersion && ar.markedTail(kOrderQueueMagic, !w.orderQueue_.empty())) ar(w.orderQueue_);
+        else if constexpr (std::is_same_v<Ar, InAr>) w.orderQueue_.clear();
+        // 0.0.7 rules tail (not original; see kRules007Version): a marker, a bit mask (1 "Multiplayer-only units: Off",
+        // 2 "Idle harvesters: Back to work"), the "Build speed" index into mp_rules::kBuildSpeeds and, with the idle
+        // harvester rule, its wait list. Only when one of them is not Original: those games save and hash as before.
+        std::uint8_t r007Bits = (w.noMpOnlyUnits_ ? 1 : 0) | (w.idleHarvesters_ ? 2 : 0);
+        auto speedIndex = static_cast<std::uint8_t>((mp_rules::withBuildSpeed(0, w.buildSpeedPercent_) & mp_rules::kBuildSpeedMask) >>
+                                                    mp_rules::kBuildSpeedShift);
+        if (ar.version >= kRules007Version && ar.markedTail(kRules007Magic, r007Bits != 0 || speedIndex != 0)) {
+            ar(r007Bits, speedIndex);
+            if (r007Bits & 2) ar(w.idleHarvesterSince_);
+            else w.idleHarvesterSince_.clear();
+        } else {
+            r007Bits = 0;
+            speedIndex = 0;
+            w.idleHarvesterSince_.clear();
+        }
+        w.noMpOnlyUnits_ = (r007Bits & 1) != 0;
+        w.idleHarvesters_ = (r007Bits & 2) != 0;
+        w.buildSpeedPercent_ = mp_rules::kBuildSpeeds[speedIndex & 3];
+        // "6 per starport" is a value of the v21 starport limit byte that only this version knows.
+        if (ar.version < kRules007Version && w.starportOrderLimit_ == World::kStarportPerStarport) w.starportOrderLimit_ = 6;
+        // Large maps (docs/large-maps.md): the high bytes of the tile coordinates kept in 16 bits (routes, crates) and
+        // of the CAI block's coordinates, only on maps above 255, so every save of a map up to 255 stays as it was.
+        const bool large = w.coords().large();
+        if (ar.version >= kLargeMapVersion && ar.markedTail(kLargeMapMagic, large)) {
+            for (auto& side : w.sides_)
+                for (auto& u : side.units)
+                    if (u.alive) {
+                        std::array<std::uint8_t, kRouteLength> hx{}, hy{};
+                        for (std::size_t i = 0; i < kRouteLength; ++i) {
+                            hx[i] = static_cast<std::uint8_t>(u.routeX[i] >> 8);
+                            hy[i] = static_cast<std::uint8_t>(u.routeY[i] >> 8);
+                        }
+                        ar(hx, hy);
+                        if constexpr (std::is_same_v<Ar, InAr>)
+                            for (std::size_t i = 0; i < kRouteLength; ++i) {
+                                u.routeX[i] = static_cast<std::uint16_t>((u.routeX[i] & 0xff) | (hx[i] << 8));
+                                u.routeY[i] = static_cast<std::uint16_t>((u.routeY[i] & 0xff) | (hy[i] << 8));
+                            }
+                    }
+            for (auto& c : w.crates_) {
+                std::uint8_t hx = static_cast<std::uint8_t>(c.x >> 8), hy = static_cast<std::uint8_t>(c.y >> 8);
+                ar(hx, hy);
+                if constexpr (std::is_same_v<Ar, InAr>) {
+                    c.x = static_cast<std::uint16_t>((c.x & 0xff) | (hx << 8));
+                    c.y = static_cast<std::uint16_t>((c.y & 0xff) | (hy << 8));
+                }
+            }
+            for (auto& a : w.ai_) ar(a.hi);
+            // v33: the high bytes of the Modern movement corners (ModernMotion::wpX / wpY), in Modern games.
+            if (ar.version >= kLargeModernVersion && w.modernMovement_)
+                for (auto& side : w.sides_)
+                    for (auto& u : side.units)
+                        if (u.alive) {
+                            std::array<std::uint8_t, kModernWaypoints> hx{}, hy{};
+                            for (std::size_t i = 0; i < kModernWaypoints; ++i) {
+                                hx[i] = static_cast<std::uint8_t>(u.mm.wpX[i] >> 8);
+                                hy[i] = static_cast<std::uint8_t>(u.mm.wpY[i] >> 8);
+                            }
+                            ar(hx, hy);
+                            if constexpr (std::is_same_v<Ar, InAr>)
+                                for (std::size_t i = 0; i < kModernWaypoints; ++i) {
+                                    u.mm.wpX[i] = static_cast<std::uint16_t>((u.mm.wpX[i] & 0xff) | (hx[i] << 8));
+                                    u.mm.wpY[i] = static_cast<std::uint16_t>((u.mm.wpY[i] & 0xff) | (hy[i] << 8));
+                                }
+                        }
+        } else if constexpr (std::is_same_v<Ar, InAr>) {
+            for (auto& a : w.ai_) a.hi.fill(0);
+        }
+        // "Building placement: Push infantry" (not original; GitHub #90): a marker, then each side's pending placement,
+        // only when the rule is on (kPushInfantrySaveVersion), so a game with it off saves and hashes as before. (The
+        // rule is only assigned when reading: a build below that version must not switch it off by saving.)
+        const bool push = ar.version >= kPushInfantrySaveVersion && ar.markedTail(kPushInfantryMagic, w.pushInfantry_);
+        if (push) ar(w.pendingPlacement_);
+        if constexpr (std::is_same_v<Ar, InAr>) {
+            w.pushInfantry_ = push;
+            if (!push) w.pendingPlacement_ = {};
+        }
     }
+    template <class Ar> static constexpr void io(Ar& ar, World::PendingPlacement& p) { ar(p.type, p.x, p.y, p.since); }
     template <class Ar> static constexpr void io(Ar& ar, ModernAiArmy& a) {
         ar(a.phase, a.group, a.targetSide, a.targetX, a.targetY, a.stageX, a.stageY, a.rallyX, a.rallyY, a.leg, a.legs, a.legsToStage, a.phaseTick,
            a.legTick, a.peak, a.peakTick, a.launched, a.arrived, a.waves, a.ignoreHarvesters);
         if (ar.version >= 16) ar(a.wpX, a.wpY, a.stageTick);  // v16: two-step march + threat avoidance
+        // 0.0.7: flank attacks, growing / committed waves, home defence, allied waves, raids, "AI: Scale to player".
+        if (ar.version >= kModernAi007Version)
+            ar(a.fallbacks, a.committed, a.flanks, a.flankDone, a.stageReady, a.scaleToPlayer, a.ready, a.launchTick,
+               a.resumePhase, a.defendTick, a.raidGroup, a.raidTick, a.flankWaves, a.defences, a.flank);
+    }
+    template <class Ar> static constexpr void io(Ar& ar, ModernAiArmy::Flank& f) {
+        ar(f.group, f.stageX, f.stageY, f.wpX, f.wpY, f.legTick);
     }
     template <class Ar> static constexpr void io(Ar& ar, World::MpState& m) {
         ar(m.active, m.humans, m.shroud, m.lowMoneyWarned, m.radarOnline, m.outcome, m.endHandled, m.rules, m.coopPartner);
@@ -486,6 +670,8 @@ struct SaveAccess {
                 const Unit& u = s.units[i];
                 if (u.alive) {
                     if (u.type < 0 || u.type >= formats::kMaxUnitTypes || !sideOk(u.side)) fail("unit");
+                    if (u.experience > std::uint64_t(UINT32_MAX) * veterancy::kCostsPerRank * veterancy::kRanks)
+                        fail("unit experience");
                     if (!refOk(u.enemyIndex, u.enemySide) || !refOk(u.attackerIndex, u.attackerSide) ||
                         !refOk(u.refineryIndex, u.side) || !refOk(u.repairPadIndex, u.side))
                         fail("unit reference");
@@ -497,6 +683,7 @@ struct SaveAccess {
                     if (!refOk(b.enemyIndex, b.enemySide) || !refOk(b.attackerIndex, b.attackerSide)) fail("building reference");
                 }
                 const Bullet& bu = s.bullets[i];
+                if (bu.alive && (bu.damageBonus > 100 || bu.rangeBonus > 100)) fail("projectile bonuses");
                 if (bu.alive && (bu.type < 0 || bu.type >= formats::kMaxWeapons || !sideOk(bu.side) || !refOk(bu.firerIndex, bu.side) ||
                                  (bu.homingSide != -1 && !refOk(bu.homingIndex, bu.homingSide))))
                     fail("bullet");
@@ -520,13 +707,68 @@ struct SaveAccess {
             for (int i : s.freeList)
                 if (i < 0 || std::size_t(i) >= n) throw SaveError("save game: bad free slot");
         }
+        if (w.mp_.active && w.veterancy_ != ((w.mp_.rules & mp_rules::kVeterancy) != 0))
+            throw SaveError("save game: inconsistent veterancy rule");
         validateObjects(w);
+        if (w.mp_.active && w.factoryQueues_ != ((w.mp_.rules & mp_rules::kFactoryQueues) != 0))
+            throw SaveError("save game: inconsistent factory queue rule");
+        for (std::size_t side = 0; side < w.construction_.size(); ++side) {
+            const auto& queue = w.construction_[side];
+            if (queue.empty()) continue;
+            const bool active = w.sides_[side].buildingQueue.type >= 0;
+            if (queue.size() + active > kAutoMaxCount || (w.mp_.active && !(w.mp_.rules & mp_rules::kExtendedQueue)))
+                throw SaveError("save game: invalid construction queue");
+            for (auto type : queue)
+                if (type >= w.rules_.templates->bin.buildingCount)
+                    throw SaveError("save game: invalid queued building");
+        }
+        auto validateRuns = [&](int side, int factory, const std::vector<AutoBuildEntry>& runs) {
+            std::array<int, formats::kMaxUnitTypes> count{};
+            std::array<bool, 256> serving{};
+            for (const auto& e : runs) {
+                if (e.type < 0 || e.type >= formats::kMaxUnitTypes ||
+                    (factory != kNoIndex && !w.canProduceAt(side, e.type, factory)) ||
+                    (!e.repeating() && (e.remaining <= 0 || e.remaining > kAutoMaxCount)))
+                    throw SaveError("save game: invalid factory order");
+                auto& n = count[e.type];
+                if (n == kAutoInfinite || (e.remaining == kAutoInfinite && n))
+                    throw SaveError("save game: incompatible factory orders");
+                n += e.remaining == kAutoInfinite ? kAutoInfinite : e.repeating() ? 1 : e.remaining;
+                if (n > kAutoMaxCount) throw SaveError("save game: invalid factory count");
+                if (e.remaining == kAutoServing) {
+                    // A shared queue may have one current turn in each group.
+                    // A unit can have left on the last tick before the save.
+                    const auto group = factory == kNoIndex
+                        ? static_cast<std::uint8_t>(w.rules_.templates->bin.units[e.type].prereq1BuildingGroup) : 0;
+                    if (serving[group]) throw SaveError("save game: duplicate factory turn");
+                    serving[group] = true;
+                }
+            }
+        };
+        for (int side = 0; side < kMaxSides; ++side)
+            validateRuns(side, kNoIndex, w.sides_[side].autoQueue);
+        if (w.factoryQueues_) {
+            for (int side = 0; side < kMaxSides; ++side) {
+                int last = -1;
+                for (const auto& line : w.factoryLines_[side]) {
+                    if (line.factory <= last || !w.productionBuilding(side, line.factory))
+                        throw SaveError("save game: invalid factory queue owner");
+                    last = line.factory;
+                    const auto& q = line.head;
+                    if (q.type < -1 || (q.type >= 0 && !w.canProduceAt(side, q.type, last)) ||
+                        q.progress > kBuildDone || q.paid < 0 || !std::isfinite(q.costAccum))
+                        throw SaveError("save game: invalid unit on factory floor");
+                    validateRuns(side, last, line.runs);
+                }
+            }
+        }
         for (Side& s : w.sides_)
             // Unlimited: the capacity a new game reserves, so growing never moves an object.
             if (w.unlimitedObjects_) s.reservePool(kMaxObjectsUnlimited);
         w.sounds_.clear();
         w.uiSounds_.clear();
         w.shots_.clear();
+        w.wormMeals_.clear();
         w.transfers_.clear();
     }
 };
@@ -704,6 +946,7 @@ D2K_SAVE_FIELDS(Bullet);
 D2K_SAVE_FIELDS(Explosion);
 D2K_SAVE_FIELDS(ProductionSlot);
 D2K_SAVE_FIELDS(AutoBuildEntry);
+D2K_SAVE_FIELDS(FactoryQueue);
 D2K_SAVE_FIELDS(PickupEntry);
 D2K_SAVE_FIELDS(Delivery);
 D2K_SAVE_FIELDS(ObjectLink);
@@ -722,7 +965,10 @@ D2K_SAVE_FIELDS(ScheduledReinforcement);
 D2K_SAVE_FIELDS(RallyPoint);
 D2K_SAVE_FIELDS(RallyPending);
 D2K_SAVE_FIELDS(AttackMove);
+D2K_SAVE_FIELDS(QueuedOrder);
 D2K_SAVE_FIELDS(ModernAiArmy);
+D2K_SAVE_FIELDS(ModernAiArmy::Flank);
+D2K_SAVE_FIELDS(World::PendingPlacement);
 D2K_SAVE_FIELDS(ExtVariable);
 D2K_SAVE_FIELDS(ExtMission);
 D2K_SAVE_FIELDS(SaveAccess::MpState);
@@ -734,13 +980,14 @@ D2K_SAVE_FIELDS(SaveAccess::MpState);
 #if defined(_LIBCPP_VERSION) && INTPTR_MAX == INT64_MAX
 #define D2K_SAVE_SIZE(T, n) \
     static_assert(sizeof(T) == (n), "savegame.cpp: " #T " changed - update its io() field list, then this size")
-D2K_SAVE_SIZE(Unit, 284);  // (+68: mm, Modern movement; saved in the modern tail; +4: bornTick, v12)
+D2K_SAVE_SIZE(Unit, 352);  // (+32: ModernMotion::wpX / wpY in 16 bits, large maps (low bytes in the modern tail, high bytes in the LRGE tail, v33); +24: routeX / routeY in 16 bits, large maps; +12: promotion cue and v27 experience, +68: mm, Modern movement; saved in the modern tail; +4: bornTick, v12)
 D2K_SAVE_SIZE(Building, 112);
 D2K_SAVE_SIZE(Bullet, 92);
 D2K_SAVE_SIZE(Explosion, 56);
 D2K_SAVE_SIZE(Side, 5120);  // (links: a vector since v8)
 D2K_SAVE_SIZE(PathFinder, 24068);
-D2K_SAVE_SIZE(World, 133088);  // (+24: ownTemplates_ + sardaukarDropType_ / sardaukarIconType_, not saved - rebuilt from the setup (the Sardaukar drop); +24: transfers_, the render-only transfer events of the last tick, not saved; +32: freeHarvester_ + freeHarvesterSince_, saved in the rules tail (v24) when on; +8: starportOrderLimit_, saved in the rules tail (v21) when not 6; +8: sideDifficulty_, saved in the v17 difficulty tail; +736: modernAi_ + modernArmies_, saved in the rules tail (v15); +8: netWorms_, not saved - from the setup; +248: MpState, saved in the multiplayer tail; viewSide_: presentation, not saved; Modern movement scratch: not saved; +8: Rules::ext and Rules::unlimitedObjects, not saved - set by the loader; orderUnitLimit_: a UI setting, not saved)
+// +24 for wormMeals_, a transient pose log cleared on load. Save and sync bytes stay unchanged.
+D2K_SAVE_SIZE(World, 195296);  // (+128: pendingPlacement_ ("Building placement: Push infantry"), pushInfantry_ in padding, the PUSH tail; +736: ModernAiArmy 0.0.7 fields (flanks, fallbacks, home defence, allies, raids, scaling), saved with the armies (v32); +60864: AiState::hi, the large-map tail (v31); +32: buildSpeedPercent_ + noMpOnlyUnits_ + idleHarvesters_ + idleHarvesterSince_, saved in the 0.0.7 rules tail (v30) when not Original; +24: orderQueue_ (Shift-queued orders, saved in the SHQU tail when a list exists) + dispatchingQueue_ (never set between ticks); +8: noBuildingDecay_ + fireOnTheMove_, saved in the Slon rules tail (v29) when on; +192: Construction Yard queues, +200: independent factory lines in v28, +24: ownTemplates_ + sardaukarDropType_ / sardaukarIconType_, not saved - rebuilt from the setup (the Sardaukar drop); +24: transfers_, the render-only transfer events of the last tick, not saved; +32: freeHarvester_ + freeHarvesterSince_, saved in the rules tail (v24) when on; +8: starportOrderLimit_, saved in the rules tail (v21) when not 6; +8: sideDifficulty_, saved in the v17 difficulty tail; +736: modernAi_ + modernArmies_, saved in the rules tail (v15); +8: netWorms_, not saved - from the setup; +248: MpState, saved in the multiplayer tail; viewSide_: presentation, not saved; Modern movement scratch: not saved; +8: Rules::ext and Rules::unlimitedObjects, not saved - set by the loader; orderUnitLimit_: a UI setting, not saved)
 #undef D2K_SAVE_SIZE
 #endif
 
@@ -782,8 +1029,16 @@ void writeMeta(SaveWriter& w, const SaveMeta& m) {
     w.i32(m.yourHouse);
     // Version 21: the starport order limit, only when bit 32 says it is not 6.
     if (m.starportOrderLimit != 6) w.u8(static_cast<std::uint8_t>(m.starportOrderLimit));
-    // Second rules byte (v24), also used by "Infantry turns" from v26.
-    w.u8((m.freeHarvester ? 1 : 0) | (m.infantryTurns ? 2 : 0));
+    // Second rules byte (v24), infantry turns (v26), veterancy (v27), factory queues (v28), Slon rules (v29).
+    // 0.0.7 rules (kRules007Version): bit 64 = a third rules byte follows (bits 0..1 the "Build speed" index, 4 / 8 / 16
+    // "Multiplayer-only units: Off" / "Idle harvesters" / "Start positions: Shared"), only when one is not Original.
+    const std::uint32_t speedIndex = (mp_rules::withBuildSpeed(0, m.buildSpeed) & mp_rules::kBuildSpeedMask) >> mp_rules::kBuildSpeedShift;
+    const auto bits3 = static_cast<std::uint8_t>(speedIndex | (m.noMpOnlyUnits ? 4 : 0) | (m.idleHarvesters ? 8 : 0) | (m.sharedStarts ? 16 : 0));
+    const bool third = kSaveVersion >= kRules007Version && bits3 != 0;
+    w.u8((m.freeHarvester ? 1 : 0) | (m.infantryTurns ? 2 : 0) | (m.veterancy ? 4 : 0) | (m.factoryQueues ? 8 : 0) |
+         (m.noBuildingDecay ? 16 : 0) | (m.fireOnTheMove ? 32 : 0) | (third ? 64 : 0));
+    if (third) w.u8(bits3);
+    if (m.skirmish) writeStartKit(w, m.readyBases);
 }
 
 SaveMeta readMeta(SaveReader& r, std::uint32_t version) {
@@ -841,7 +1096,20 @@ SaveMeta readMeta(SaveReader& r, std::uint32_t version) {
         const std::uint8_t bits2 = r.u8();
         m.freeHarvester = (bits2 & 1) != 0;
         m.infantryTurns = version >= 26 && (bits2 & 2) != 0;
+        m.veterancy = version >= 27 && (bits2 & 4) != 0;
+        m.factoryQueues = version >= 28 && (bits2 & 8) != 0;
+        m.noBuildingDecay = version >= kSlonRulesVersion && (bits2 & 16) != 0;
+        m.fireOnTheMove = version >= kSlonRulesVersion && (bits2 & 32) != 0;
+        if (version >= kRules007Version && (bits2 & 64)) {
+            const std::uint8_t bits3 = r.u8();
+            m.buildSpeed = mp_rules::kBuildSpeeds[bits3 & 3];
+            m.noMpOnlyUnits = (bits3 & 4) != 0;
+            m.idleHarvesters = (bits3 & 8) != 0;
+            m.sharedStarts = (bits3 & 16) != 0;
+        }
     }
+    if (m.skirmish) m.readyBases = readStartKit(r);
+    if (version < kRules007Version && m.starportOrderLimit == World::kStarportPerStarport) m.starportOrderLimit = 6;
     return m;
 }
 

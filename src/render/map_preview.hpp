@@ -25,7 +25,10 @@ public:
 
     // Builds the preview of `map` drawn with the tileset at `tilesetPath` (cached per tileset).
     void build(const formats::MapFile& map, const std::string& tilesetPath);
-    // Draws the preview fitted into `area`, start locations as numbered dots.
+    void clear();
+    // Return the fitted rectangle so the menu can align numbered, selectable flags with the terrain.
+    SDL_FRect drawTerrain(const SDL_FRect& area) const;
+    // Unlabelled dots for plain previews.
     void draw(const SDL_FRect& area) const;
     int width() const { return w_; }
     int height() const { return h_; }
@@ -35,6 +38,7 @@ private:
     SDL_Renderer* r_;
     SDL_Texture* tex_ = nullptr;
     int w_ = 0, h_ = 0;
+    int step_ = 1;
     std::vector<std::array<int, 2>> spawns_;
     std::map<std::string, std::vector<formats::Rgba>> tileColours_;
 };

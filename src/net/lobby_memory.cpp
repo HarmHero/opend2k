@@ -1,6 +1,7 @@
 // The host's remembered lobby (net/lobby_memory.hpp).
 
 #include "net/lobby_memory.hpp"
+#include "game/start_kit.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -78,12 +79,15 @@ std::string encodeLobbyMemory(const LobbySettings& t, const std::vector<LobbyPla
         num("credits", t.credits);
         num("tech", t.techLevel);
         num("units", t.unitCount);
+        num("kit", t.readyBases);
         num("worms", t.worms);
         num("crates", t.crates ? 1 : 0);
     }
     num("difficulty", t.difficulty);
     num("rules", game::mp_rules::knownRules(t.rules));
     num("transfers", game::mp_rules::transfersOf(t.rules));  // (its own key: a lobby remembered before the rule keeps the mode's default)
+    num("fog", (t.rules & game::mp_rules::kFogOfWar) ? 1 : 0);  // (the same for "Fog of war")
+    num("rules2", game::mp_rules2::knownRules2(t.rules2));  // (the second rules word: "Building placement")
     num("speed", t.gameSpeed);
     num("pauses", t.pauses);
     num("pausewho", t.pauseWho == game::PauseWho::Consent ? 1 : 0);
@@ -99,6 +103,7 @@ std::string encodeLobbyMemory(const LobbySettings& t, const std::vector<LobbyPla
             if (p.human) continue;
             if (!ai.empty()) ai += "|";
             ai += std::to_string(p.house) + "," + std::to_string(p.color) + "," + std::to_string(p.team) + "," + std::to_string(p.difficulty);
+            if (p.aiCredits >= 0) ai += "," + std::to_string(p.aiCredits);
         }
         out += ";ai=" + ai;  // (empty: no computer players; the separators are not escaped)
     }
@@ -124,6 +129,8 @@ LobbyMemory applyLobbyMemory(const std::string& text, LobbySettings& t) {
                 a.color = c >= 0 && c <= 7 ? static_cast<int>(c) : -1;
                 a.team = static_cast<int>(std::clamp<long long>(tm, 0, 4));
                 a.difficulty = d >= 0 && d <= 2 ? static_cast<int>(d) : -1;
+                long long budget = -1;
+                if (f.size() > 4 && toInt(f[4], budget) && budget >= 0 && budget <= 100000) a.credits = static_cast<int>(budget);
                 m.computers.push_back(a);
             }
             continue;
@@ -136,16 +143,19 @@ LobbyMemory applyLobbyMemory(const std::string& text, LobbySettings& t) {
         if (!toInt(v, n)) continue;  // (a number key with a bad value keeps the default)
         if (k == "credits") { if (n >= 0 && n <= 100000) t.credits = static_cast<std::uint32_t>(n); }
         else if (k == "tech") { if (n >= 1 && n <= 7) t.techLevel = static_cast<int>(n); }
-        else if (k == "units") { if (n == 0 || n == 3 || n == 5 || n == 10) t.unitCount = static_cast<int>(n); }
+        else if (k == "units") { if (n >= 0 && n <= 10) t.unitCount = static_cast<int>(n); }
+        else if (k == "kit") { if (n >= 0 && n < game::kStartKitLevels && t.mode != LobbyMode::CoopCampaign) t.readyBases = static_cast<int>(n); }
         else if (k == "worms") { if (n >= 0 && n <= 3) t.worms = static_cast<int>(n); }
         else if (k == "crates") t.crates = n != 0;
         else if (k == "difficulty") { if (n >= 0 && n <= 2) t.difficulty = static_cast<int>(n); }
         else if (k == "rules") {
             if (n >= 0 && n <= 0xFFFFFFFFll)
-                t.rules = (game::mp_rules::knownRules(static_cast<std::uint32_t>(n)) & ~game::mp_rules::kTransfersMask) |
-                          (t.rules & game::mp_rules::kTransfersMask);
+                t.rules = (game::mp_rules::knownRules(static_cast<std::uint32_t>(n)) & ~(game::mp_rules::kTransfersMask | game::mp_rules::kFogOfWar)) |
+                          (t.rules & (game::mp_rules::kTransfersMask | game::mp_rules::kFogOfWar));
         }
         else if (k == "transfers") { if (n >= 0 && n <= 2) t.rules = game::mp_rules::withTransfers(t.rules, static_cast<int>(n)); }
+        else if (k == "fog") t.rules = n != 0 ? (t.rules | game::mp_rules::kFogOfWar) : (t.rules & ~game::mp_rules::kFogOfWar);
+        else if (k == "rules2") { if (n >= 0 && n <= 0xFFFFFFFFll) t.rules2 = game::mp_rules2::knownRules2(static_cast<std::uint32_t>(n)); }
         else if (k == "speed") { if (n >= 0 && n <= 100) t.gameSpeed = static_cast<int>(n); }
         else if (k == "pauses") { if (n == game::kUnlimitedPauses || (n >= 0 && n <= 99)) t.pauses = static_cast<int>(n); }
         else if (k == "pausewho") t.pauseWho = n == 1 ? game::PauseWho::Consent : game::PauseWho::Anyone;

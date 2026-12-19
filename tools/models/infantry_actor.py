@@ -144,6 +144,16 @@ class FieldRig:
                 m["wrist" + suffix] = wrist @ K.rot_y(-side*(18 + side*6)) @ K.rot_x(-6 + side*3)
         return m
 
+    def effect_tip(self, parts):
+        """Centre of the forward rim for flat frames, just as InfantryRig measures it in 3D."""
+        if not self.paired or self.key == "THUMPER":
+            return None
+        points = np.concatenate([K.part_mesh(p)[0] for p in parts if p["bone"] == "rifle" and not p.get("fx")])
+        end = points[:, 1].max()
+        rim = points[points[:, 1] >= end - .16]
+        centre = .5 * (rim.min(axis=0) + rim.max(axis=0))
+        return np.array([centre[0], end, centre[2], 1.])
+
     def frame(self, spec, first=None):
         clip = spec["anim"].split(".")[0]
         if clip.startswith("death"):
@@ -152,8 +162,8 @@ class FieldRig:
         active = clip in ("fire", "pronefire")
         pose = K.merge({}, spec["pose"])
         if active and first:
-            # One planted stance over the whole cycle. Return to the entrance
-            # pose on the final key while keeping the cue on its authored frame.
+            # Keep the stance planted over the whole cycle and match the
+            # last body pose to the first. Light cues have their own timing.
             if n == 4:
                 pose = K.merge(first["pose"], {"flash": pose["flash"], "fx": pose["fx"]})
             for suffix, _ in SIDES:
@@ -163,12 +173,29 @@ class FieldRig:
             return self.free(pose, clip, n, low)
         scout = self.key == "THUMPER"
         heavy = self.key == "TROOPER"
-        # Vary the weight transfer across the five keys.
-        accent = (0., .74, -.14, .94, 0.)[n] if active else 0
+        # A small gather, sharp give and slower recovery over the five
+        # authored keys. Leave both hands on their prop and both feet planted.
+        accent = (0., -.08, 1., .29, 0.)[n] if active else 0
+        if heavy and active:
+            # One cue on entry, a quick give, then settle before the loop.
+            # The first key coincides with the game's effect event.
+            pose["flash"] = (.98, .36, 0., 0., 0.)[n]
+            accent = (0., 1., .42, .08, 0.)[n]
+        if scout and active:
+            accent = (0., .74, -.14, .94, 0.)[n]
         if clip == "fire" and not scout:
-            twist = 50 if heavy else 43
-            pose["chest"]["rot"] = [twist + 2.7 * accent, 4 - 2 * accent, -3]
-            pose["head"]["rot"] = [-twist + 2, -7 + 2 * accent, 5]
+            b = self.base.B
+            pose["pelvis"] = dict(pos=[0., -.12, b["hip_z"] - .69], rot=[0., 6., 0.])
+            for suffix, side in SIDES:
+                pose["foot" + suffix] = dict(pos=[side * b["stance"], -1.87 * side, b["ankle_z"]],
+                                              rot=[-9 if side < 0 else 21, 0., 0.])
+            twist = 21 if heavy else 43
+            kick = accent * (1 if heavy else .74)
+            pose["chest"]["rot"] = [twist + 2.4 * kick, 4 - 6.8 * kick, -4]
+            pose["head"]["rot"] = [-twist + 1, -8 + 4 * kick, -5 if heavy else 5]
+        elif clip == "pronefire" and not scout:
+            pose["chest"]["rot"] = [0., -25.5 - 4.7 * accent, 0.]
+            pose["head"]["rot"] = [0., -54 + 1.8 * accent, -5 if heavy else 0.]
         if clip == "fire" and scout:
             pose["pelvis"]["pos"][2] -= 1.61 + .31 * accent
         m = self.base.solve(pose)
@@ -180,24 +207,27 @@ class FieldRig:
             if scout:
                 offset, rot = (.27, 4.32, .03), (-81, 4, 53)
             elif heavy:
-                offset, rot = (1.16, 4.45, -.06), (-68, -1, 7)
+                offset, rot = (2.96, 1.48, 1.27), (-7, 1 - 4 * accent, -2)
             else:
                 offset, rot = (1.06, 4.12, .09), (-59, -1, 4)
             if self.key == "SARDAUKAR":
                 draw += .22
-            off = np.array(offset) + [0, draw - .11 * accent, .13 * accent]
+            off = np.array(offset) + [0, draw - (.11 if scout else .31) * accent, .13 * accent]
             at = K.translate(mid + off) @ K.euler(rot)
         elif clip == "fire" and scout:
             # The scout plants the beacon and follows it down on the pulse.
             at = K.translate((-.15, 5.63, 5.32 - .3 * accent)) @ K.euler((0, 90, -14))
         else:
-            if active:
-                pos = (1.22, (4.33 if heavy else 3.93) - .11*accent, 3.59 + .13*accent)
-                rot = (-54 if heavy else -51, -7 - accent, 6)
+            if heavy:
+                # The long silhouette rests above the shoulder pad. The actor
+                # straightens and the head tips clear through the strong key.
+                pos = (2.72 if active else 2.92, 1.96 - .46 * accent, 5.29 + .09 * accent)
+                rot = (-22 if active else -14, -10 + 3 * accent if active else -14, -3)
+            elif active:
+                pos = (1.22, 3.93 - .36 * accent, 3.59 + .14 * accent)
+                rot = (-51, -7 - 2 * accent, 6)
             elif scout:
                 pos, rot = (.58, 4.36, 1.87), (-75, 19, 51)
-            elif heavy:
-                pos, rot = (1.04, 3.79, 2.69), (-72, 5, 12)
             else:
                 pos, rot = (1.04, 3.47, 2.87), (-63, 12, 12)
             if self.key == "SARDAUKAR":

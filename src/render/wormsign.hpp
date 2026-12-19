@@ -16,6 +16,7 @@ struct Discharge {
     float age = 0, life = 0.48f;
     std::uint32_t seed = 0;
     bool detail = true;
+    bool sparks = false;  // short independent discharges skipping across the moving banks
 };
 
 struct Point {
@@ -98,27 +99,41 @@ void trace(const Discharge& a, Emit emit) {
     const float time = a.age / a.life;
     const float hx = std::cos(a.heading), hy = std::sin(a.heading);
     const float side = hashf(a.seed, 4) < 0.5f ? -1.0f : 1.0f;
-    // Both banks draw charge from the same moving point on top of the ridge.
+    // Only the long flash shares a common moving contact on both banks.
     const float advance = -3.0f + 7.0f * smooth01(0, 0.63f, time);
-    const Point start{a.x + hx * advance, a.y + hy * advance, 3.25f, 0, 0};
-    const int count = a.detail ? 3 : 2;
+    const int count = (a.detail ? 3 : 2) + int(a.sparks);
     for (int i = 0; i < count; ++i) {
         const auto seed = fx::hash32(a.seed + 719u * std::uint32_t(i + 1));
         auto r = [seed](unsigned n) { return hashf(seed, n); };
-        const float delay = i == 0 ? 0 : (i == 1 ? 0.045f : 0.25f) + 0.054f * r(41);
-        const float span = i == 0 ? 1.0f : 0.84f - 0.19f * float(i - 1);
+        float delay, span, bearing, length, rise, scale;
+        const float bank = (i & 1) ? -side : side;
+        Point start{a.x + hx * advance, a.y + hy * advance, 3.25f, 0, 0};
+        if (a.sparks) {
+            // Short independent contacts play across the two shoulders.
+            delay = i == 0 ? 0 : 0.19f * i + 0.05f * r(41);
+            span = 0.34f + 0.07f * r(53);
+            bearing = 0.86f + 1.61f * r(1);
+            length = 6 + 8.5f * r(2);
+            rise = 0.9f + 2.0f * r(3);
+            scale = 0.43f + 0.12f * r(7);
+            const float along = 9 * r(5) - 4 + 0.7f * i, across = bank * (1 + 3 * r(6));
+            start = {a.x + hx * along - hy * across, a.y + hy * along + hx * across, 0.95f, 0, 0};
+        } else {
+            // Legacy look. A long sideways flash, an answering one on the
+            // opposite bank and a short arc down the furrow.
+            delay = i == 0 ? 0 : (i == 1 ? 0.045f : 0.25f) + 0.054f * r(41);
+            span = i == 0 ? 1.0f : 0.84f - 0.19f * float(i - 1);
+            bearing = i == 0 ? 1.0f + 1.3f * r(1) : i == 1 ? 0.85f + 1.15f * r(1) : 2.85f + 0.56f * r(1);
+            length = i == 0 ? 33 + 16 * r(2) : i == 1 ? 24 + 14 * r(2) : 19 + 10 * r(2);
+            rise = i == 0 ? 4.9f + 5.2f * r(3) : 1.4f + 3.9f * r(3);
+            scale = i == 0 ? 1.0f : i == 1 ? 0.87f : 0.71f;
+        }
         const float t = (time - delay) / span;
         if (t <= 0 || t >= 1) continue;
 
-        // A long sideways flash, an answering one on the opposite bank, and a short arc
-        // down the furrow. The three pulses arrive at slightly different times.
-        const float bank = i == 1 ? -side : side;
-        const float bearing = i == 0 ? 1.0f + 1.3f * r(1) : i == 1 ? 0.85f + 1.15f * r(1) : 2.85f + 0.56f * r(1);
         const float angle = a.heading + bank * bearing;
-        const float length = i == 0 ? 33 + 16 * r(2) : i == 1 ? 24 + 14 * r(2) : 19 + 10 * r(2);
-        const float rise = i == 0 ? 4.9f + 5.2f * r(3) : 1.4f + 3.9f * r(3);
-        const Point end{a.x + length * std::cos(angle), a.y + length * std::sin(angle), 0.45f, 0, 0};
-        const float scale = i == 0 ? 1.0f : i == 1 ? 0.87f : 0.71f;
+        const float x = a.sparks ? start.x : a.x, y = a.sparks ? start.y : a.y;
+        const Point end{x + length * std::cos(angle), y + length * std::sin(angle), 0.45f, 0, 0};
         const float pulse = current(t);
         if (pulse < 0.003f) continue;
         auto grow = [&](Point from, Point to, int n, int fork, float height, float power, float lead) {
@@ -158,21 +173,24 @@ void trace(const Discharge& a, Emit emit) {
             }
             return c;
         };
-        const int n = i == 2 ? 16 : kSegments;
+        const int n = a.sparks ? (length < 9 ? 8 : 16) : i == 2 ? 16 : kSegments;
         const Channel main = grow(start, end, n, 0, rise, 1.0f, 0);
         emit(main);
         // Each fork starts at a real bend and dies away before its parent.
-        const int forks = a.detail ? (i == 0 ? 3 : 2) : 1;
+        const int forks = !a.detail ? 1 : (i == 0 && !a.sparks ? 3 : 2);
         for (int j = 0; j < forks; ++j) {
             const unsigned id = 16u + unsigned(j) * 4;
-            const int at = int((0.18f + 0.22f * j + 0.14f * r(id)) * n);
+            // The first short fork springs up and back from the hot contact.
+            const bool spit = a.sparks && j == 0;
+            const int at = spit ? 0 : int((0.18f + 0.22f * j + 0.14f * r(id)) * n);
             const float lead = 0.035f + 0.095f * float(at) / n;
             if (t <= lead) continue;
             const auto& base = main.p[at];
-            const float turn = (j % 2 ? -bank : bank) * (0.47f + r(id + 1) * 0.91f);
-            const float reach = length * (0.18f + 0.31f * r(id + 2));
-            const Point tip{base.x + reach * std::cos(angle + turn), base.y + reach * std::sin(angle + turn), 0.4f, 0, 0};
-            Channel branch = grow(base, tip, reach > 13 ? 16 : 8, j + 1, 1.3f, 0.64f, lead);
+            const float turn = (j % 2 ? -bank : bank) * ((spit ? 1.89f : 0.47f) + r(id + 1) * 0.91f);
+            const float reach = spit ? 2.8f + 3.1f * r(id + 2) : length * (0.18f + 0.31f * r(id + 2));
+            const Point tip{base.x + reach * std::cos(angle + turn), base.y + reach * std::sin(angle + turn),
+                            spit ? 1.6f + 2.3f * r(28) : 0.4f, 0, 0};
+            Channel branch = grow(base, tip, reach > 13 ? 16 : 8, j + 1, 1.3f, spit ? 0.85f : 0.64f, lead);
             const float fade = 1 - smooth01(0.42f, 0.63f + 0.31f * r(id + 3), t);
             if (fade < 0.01f) continue;
             for (int q = 0; q <= branch.n; ++q) branch.p[q].light *= fade;

@@ -12,6 +12,8 @@
 
 #include "formats/uib.hpp"
 #include "game/world.hpp"
+#include "render/compact_hud.hpp"
+#include "render/field_orders.hpp"
 #include "render/sprites.hpp"
 #include "render/ui_skin.hpp"
 
@@ -46,10 +48,23 @@ struct BuildRingItem {
     int iconFrame = -1, cost = 0, level = 0;
     int stock = 0, ordered = 0;  // starport
     bool available = true;       // starport: can be picked now
+    int factory = game::kNoIndex;  // explicit ring target, otherwise use normal selection
 };
 // The ring's pages: Units (the Infantry + Vehicles tabs), Buildings, Special (palace weapons and upgrades: the Special
 // tab without the starport) and Starport (the Special tab's starport section, while a starport is usable).
 enum class BuildRingPage { Units, Buildings, Special, Starport, Count };
+
+// Short-lived gamepad focus. Inventory still comes from the live building.
+// Remember its footprint so a recycled slot cannot steal a held order.
+struct BuildRingSite {
+    int id = -1, type = -1, x = -1, y = -1;
+    BuildRingPage page = BuildRingPage::Count;
+    std::string label;
+
+    bool matches(const game::Building& b) const {
+        return b.index == id && b.type == type && b.tileX == x && b.tileY == y;
+    }
+};
 
 class Sidebar {
 public:
@@ -59,27 +74,35 @@ public:
 
     // Lays out and draws into `area` (the panel below the radar block down to the window's
     // bottom); remembers the hit rectangles for click(). mouse = for the hover highlight.
-    void draw(const SDL_FRect& area, const game::World& w, int side, float mouseX, float mouseY);
+    void draw(const SDL_FRect& area, const game::World& w, int side, float mouseX, float mouseY, bool compact = false,
+              bool field = false, bool columns = false);
+    void drawFieldStrip(SDL_FRect credits, const game::World& w, int side, float mouseX, float mouseY, int target);
+    float fieldBottom() const { return strip_.bottom(); }
+    bool drawerOpen() const { return field_ && drawer_; }
+    void closeDrawer() { drawer_ = false; }
     // Mouse press at (x, y) with SDL button index; returns what to do. Leaving the Special tab
     // with starport picks cancels them (as the original's MAIN button does).
     SidebarAction click(float x, float y, int button, const game::World& w, int side);
     void mouseUp() { pressedArrow_ = -1; pressed_ = false; }
     void scroll(float x, float y, float wheel);
     bool contains(float x, float y) const;
+    float bottom() const { return area_.y + area_.h; }
     // Open the Special tab at the starport / upgrade section (STARPORT / UPGRADE buttons).
     void showStarport(bool on) { if (on) jump(Section::Starport); }
     void showUpgrades(bool on) { if (on) jump(Section::Upgrades); }
-    bool starportShown() const { return tab_ == Tab::Special && section_ == Section::Starport; }
-    bool upgradesShown() const { return tab_ == Tab::Special && section_ == Section::Upgrades; }
+    bool starportShown() const { return (!field_ || drawer_) && tab_ == Tab::Special && section_ == Section::Starport; }
+    bool upgradesShown() const { return (!field_ || drawer_) && tab_ == Tab::Special && section_ == Section::Upgrades; }
     // Text.UIB for the unit / building names (Templates group names, case-insensitive).
     void setStrings(const formats::StringTable* t) { strings_ = t; }
     // Hover tooltip for the mouse at (x, y) (call after draw(); nothing outside the panel).
-    void drawTooltip(float x, float y, const game::World& w, int side, float maxX, float maxY);
+    void drawTooltip(float x, float y, const game::World& w, int side, float maxX, float maxY, bool deviceMenu = false);
     std::string unitName(const game::World& w, int type) const;
     std::string buildingName(const game::World& w, int type) const;
-    // Not original: Extended production queue mode (Settings::productionQueue) - busy factories'
-    // unit icons are not greyed; queued types show their count / an infinity mark.
+    // Extended production keeps other valid orders available while a producer is busy.
     bool extendedQueue = false;
+    int buildTicksPerSecond = 20;
+    std::string buildCostLine(const game::World& w, int side, int type, bool building, int cost) const;
+    void productionHints(std::vector<UiSkin::TipLine>& lines, const game::World& w, int side, int type, bool building, bool deviceMenu) const;
     // Gamepad panel mode (platform/gamepad.hpp): this frame's tabs and visible items (icons, purchase / cancel rows),
     // kind 0 = item, 1 = tab; the open tab.
     struct NavRect {
@@ -100,7 +123,11 @@ public:
     SidebarAction ringPurchase(const game::World& w, int side) const;
     // One ring slot drawn like the panel's icon (bezel, clock wedge + progress line, READY / HOLD, queue count, price;
     // starport: stock and picks), into rc (output pixels).
-    void drawRingIcon(const SDL_FRect& rc, const BuildRingItem& it, const game::World& w, int side, bool hot);
+    void drawQueueCount(const SDL_FRect& slot, const game::AutoQueueState& st, bool right = false);
+    void drawProducerPortrait(SDL_FRect rc, const game::World& w, int side, int type, int icon, bool building, Uint8 opacity);
+    void drawUnitPortrait(const SDL_FRect& rc, const BuildRingItem& it, const game::World& w, int side);
+    void drawRingIcon(const SDL_FRect& rc, const BuildRingItem& it, const game::World& w, int side, bool hot,
+                      bool compact = false);
 
 private:
     enum class Section { None, Palace, Upgrades, Starport };
@@ -110,10 +137,17 @@ private:
         int iconFrame = -1, cost = 0, level = 0;
         int stock = 0, ordered = 0;  // starport
         bool available = true;       // starport: can be picked now
+        int factory = game::kNoIndex;
         Section section = Section::None;  // headers
         SDL_FRect rc{};
     };
-    void jump(Section s) { tab_ = Tab::Special; section_ = s; jumpPending_ = true; }
+    void jump(Section s) {
+        if (drawerOpen() && section_ == s) return closeDrawer();
+        tab_ = Tab::Special;
+        section_ = s;
+        jumpPending_ = true;
+        drawer_ = true;
+    }
     std::vector<Item> items(Tab t, const game::World& w, int side) const;
     // click()'s rule for one item (onCancel: the Cancel row's button was hit).
     SidebarAction itemAction(const Item& it, int button, const game::World& w, int side, bool onCancel) const;
@@ -122,17 +156,26 @@ private:
     void drawTabs(const game::World& w, int side, float mouseX, float mouseY);
     void drawItem(const Item& it, const game::World& w, int side, bool hover);
     void drawSlotIcon(const SDL_FRect& rc, int frame, bool greyed, const game::QueueState& q, int house, UiSkin::Bezel st);
-    void drawReadyText(const SDL_FRect& rc, const char* text);
-    void drawQueueCount(const SDL_FRect& rc, const game::AutoQueueState& st);
+    void drawReadyText(const SDL_FRect& rc, bool ready);
     void drawPower(const game::World& w, int side);
     void drawFooter(float mouseX, float mouseY);
     int arrowAt(float x, float y) const;
     SDL_FRect arrowRect(int i) const;
+    float maxScroll() const;
+    void drawCompactSlot(const SDL_FRect& rc, const Sprite* sprite, const game::QueueState& q, UiSkin::Bezel st);
+    bool compact_ = false, field_ = false, drawer_ = false;
+    bool columns_ = false, split_ = false;
+    bool paired() const { return split_; }
+    ProductionColumns lists_;
+    int columnJump_ = -1;
+    int lastReady_ = -1;
+    int infantryCount_ = 0;
     void scrollBy(float px);
 
     UiSkin& skin_;
     SpriteCache& sprites_;
     SDL_FRect area_{}, tray_{}, power_{}, footer_{};
+    FieldStrip strip_;
     SDL_FRect tabRc_[4]{};
     std::vector<Item> laid_;   // this frame's items with rectangles (current tab)
     Tab tab_ = Tab::Buildings;

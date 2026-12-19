@@ -3,8 +3,8 @@
 // (Graphics: Original; re/notes/campaign-flow.md §6 "Other front-end pages"):
 //   MAINMENU (MainMenu.uil) -> DIFFICULTY (skill.uil) -> [MVE_INTRO2] -> HOUSESELECTION (the
 //   campaign screens), LOADMISSION (loadmis.uil, "Select Mission"), LOAD (Load.uil),
-//   MULTIPLAYERTYPE (MPType.uil) -> SKIRMISH (Skirmish.uil), SETTINGS (setting.uil) -> OPTIONS
-//   (options.uil) -> SOUNDOPTIONS (sound.uil), CREDITS (credits.uil + CreateCredits 0x43d2a0),
+//   MULTIPLAYERTYPE (MPType.uil) -> SKIRMISH (Skirmish.uil), SETTINGS -> the shared Options screen,
+//   CREDITS (credits.uil + CreateCredits 0x43d2a0),
 //   and the skirmish result SCORE (score.uil + FUN_0043dcb0).
 // Our additions on the original pages (with the original widget art) are listed in the notes.
 
@@ -29,11 +29,12 @@ struct OriginalMenuAction {
         Start,           // skirmish StartGame
         Load,            // UILoadGame: save slot
         DataDir,         // our data-folder page (addition)
-        Enhanced,        // Graphics switched to Enhanced on the settings page
+        Options,         // the shared Options screen, independent of the menu and battlefield styles
         ArtPack,         // our Art Pack button on the settings page: Options -> Art pack (addition)
         CustomMission,   // our custom missions page: slot = Catalog::custom index
         CommunityMission,  // our community campaign page: slot = Catalog::custom, campaign index
         Multiplayer,     // MULTIPLAYERTYPE Network / Internet: our Multiplayer page (slot: 0 host tab, 1 join tab)
+        Editor,          // the community page's "Map editor" button (docs/map-editor.md; owner 2026-12-18: under Community)
     } kind = None;
     GameStart start;
     int slot = -1;
@@ -72,7 +73,7 @@ public:
     void openCommunityCampaign(int campaign, int row);
 
     OriginalMenuAction frame();
-    std::string musicOverride() const { return music_; }  // sound page: "" = page default, "-" = stopped
+    const std::vector<std::string>& musicTracks() const { return tracks_; }
     bool scorePage() const { return current() == "SCORE"; }
 
 protected:
@@ -89,42 +90,32 @@ protected:
 
 private:
     void enterSkirmish(UilState& s);
-    void enterSettings(UilState& s);
     void fillCustomBriefing(UilState& s);
-    void fillLanguageInfo(UilState& s);
     void startSkirmish();
     void drawCredits(const UiStage& st, bool top);
     void drawScore(const UiStage& st);
     const SkirmishMap* selectedMap() const;
-    std::string resolution() const;
-    void setResolution(const std::string& r);
 
     const Catalog* catalog_ = nullptr;
     std::string dataDir_;
     OriginalMenuAction action_;
     UiStage st_;
     std::vector<SaveSlot> slots_;      // LOAD page rows (used slots)
-    std::vector<std::string> tracks_;  // SOUNDOPTIONS rows (data/MUSIC/*.AUD stems)
-    std::string music_;
+    std::vector<std::string> tracks_;  // data/MUSIC/*.AUD stems
     // Credits (FUN_0043d2a0 / FUN_0043d520).
     std::vector<std::string> credits_;
     double creditsPos_ = 0;   // pixels scrolled
     Uint64 creditsLast_ = 0, creditsEndAt_ = 0;
     // Skirmish result.
     std::vector<SkirmishScoreRow> score_;
-    // setting.uil plus our rows (graphics mode, fullscreen, smooth motion, mouse controls, game
-    // settings, data folder) built from its own widgets; rebuilt when the data changes.
-    mutable formats::UilPage settingsPage_;
-    mutable bool settingsBuilt_ = false;
+    // A compact Start kit control below the army sliders where the page has room.
+    mutable formats::UilPage skirmishPage_;
+    mutable bool skirmishBuilt_ = false;
     // Not original: loadmis.uil with a "Custom Missions" button in the unused Survival slot, and
     // the custom (community) missions page D2K_CUSTOMMISSIONS built from loadmis.uil / Load.uil
     // widgets (mission list, briefing, Start / Cancel). re/notes/campaign-flow.md §6.4.
     mutable formats::UilPage loadMisPage_, customPage_;
     mutable bool loadMisBuilt_ = false, customBuilt_ = false;
-    // Not original: the language page D2K_LANGUAGE (SETTINGS' Language button; platform/language.hpp).
-    mutable formats::UilPage languagePage_;
-    mutable bool languageBuilt_ = false;
-    int languageInfoFor_ = -1;
     int customSel_ = 0;
     int briefFor_ = -1;  // mission whose briefing fills the briefing list
     // Community pages (original_community.cpp).

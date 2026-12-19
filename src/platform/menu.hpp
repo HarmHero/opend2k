@@ -6,6 +6,9 @@
 #include "platform/artpack_download.hpp"
 #include "platform/campaign_screens.hpp"
 #include "platform/catalog.hpp"
+#include "platform/map_library.hpp"
+#include "platform/start_positions.hpp"
+#include "platform/setup_guide.hpp"
 #include "platform/colour_picker.hpp"
 #include "platform/community_menu.hpp"
 #include "platform/game_data.hpp"
@@ -43,6 +46,7 @@ namespace d2k::platform {
 class NetConnect;
 struct NetGame;
 class Ui;
+struct ListRow;
 namespace wifi {
 class Server;
 struct Received;
@@ -51,8 +55,8 @@ class Movies;
 class GraphicsPreviews;
 struct Settings;
 
-// Original: the original front-end pages (platform/original_menus.hpp) — Graphics: Original
-// shows Main / Skirmish / Options / Load through them; Enhanced keeps the modern pages.
+// Original: the original front-end pages (platform/original_menus.hpp). Menu style
+// selects the pages used for Main / Skirmish / Options / Load, independently of the battlefield.
 // Community / CommunityCampaign: the community campaigns & maps pages (menu_community.cpp).
 // Graphics: Options -> Graphics, the preset tabs Original / Enhanced / 3D / Custom (any graphics
 // mode: the page stays modern while Original is picked; Back returns to the Options twin).
@@ -61,7 +65,7 @@ struct Settings;
 // Welcome: the first-run page (menu_artpack.cpp): what OpenD2K is, the look (Original / Enhanced /
 // 3D) and the art pack offer; shown once per install after the game data is set up.
 enum class MenuPage { Main, Campaign, Missions, Briefing, Custom, Skirmish, Options, DataDir, Load, Original, Community,
-                      CommunityCampaign, Movies, Graphics, ArtPack, Updates, Welcome, Multiplayer, Lobby, MpResult, Difficulty, Keys,
+                      CommunityCampaign, Movies, Graphics, ArtPack, Updates, Welcome, Setup, Multiplayer, Lobby, MpResult, Difficulty, Keys,
                       WifiReceive, WifiSend };
 // WifiReceive: "Receive files over Wi-Fi" (menu_wifi.cpp, platform/wifi_receive.hpp, docs/wifi-receive.md), reached from
 // the data page; works without game data like DataDir.
@@ -71,7 +75,8 @@ enum class MenuPage { Main, Campaign, Missions, Briefing, Custom, Skirmish, Opti
 struct MenuResult {
     // NetStart: a multiplayer lobby started its game; the App takes the connection (Menu::takeNet).
     // WatchReplay: the replay viewer for `path` (a .d2krep file, platform/mp_files.hpp).
-    enum Kind { None, Start, Quit, DataDirChosen, Load, NetStart, WatchReplay } kind = None;
+    // Editor: open the map editor (docs/map-editor.md).
+    enum Kind { None, Start, Quit, DataDirChosen, Load, NetStart, WatchReplay, Editor } kind = None;
     GameStart start;      // Start
     int slot = -1;        // Load: save slot (platform/saves.hpp)
     std::string dataDir;  // DataDirChosen
@@ -86,10 +91,14 @@ constexpr int kCustomMissionsHouse = 3;
 
 class Menu {
 public:
+    void fillCoopBriefing(GameStart& gs);  // a co-op game: the mission's briefing + CoopBriefing= note (0.0.7)
     Menu(SDL_Window* window, SDL_Renderer* r, Ui& ui, Settings& settings);
 
     // Loads the artwork and the mission/map lists from a valid data folder ("" = no data yet).
     void setData(const std::string& dataDir);
+    void userMapsFolder(const std::string& path) { userMapsDir_ = path; }
+    void refreshUserMaps();
+    void resolveUserMap(GameStart& start) const;
     // Cutscenes (platform/movies.hpp), shared with the campaign and original page stacks.
     void setMovies(Movies* m);
     bool hasData() const { return !dataDir_.empty(); }
@@ -167,6 +176,7 @@ private:
     MenuResult pageDifficulty();         // Enhanced: the original's DIFFICULTY step before the house selection
     // A "Difficulty" row (gDifficultyLevel = Settings::skirmishDifficulty), remembered in settings.ini.
     void difficultyRow(const SDL_FRect& r);
+    bool userMapList(const SDL_FRect& panel, const std::vector<ListRow>& rows, float h, float gap, bool phone);
     MenuResult pageSkirmish();
     MenuResult pageOptions();
     MenuResult pageGraphics();  // Options -> Graphics (preset tabs + Custom)
@@ -208,7 +218,8 @@ private:
     void mpHiddenMapBox(const SDL_FRect& area);  // co-op missions: the lobby hides the map
     // The multiplayer maps: the original ones, then the community's (docs/multiplayer.md "Community content").
     struct MpMap {
-        std::string file, stem, name, detail, group, stockName;
+        std::string file, stem, name, detail, group, stockName, overlay;
+        formats::MapInfo info;
         int maxPlayers = 8;
         bool community = false;
     };
@@ -232,6 +243,9 @@ private:
     int lobbyPicker_ = 0;  // the lobby's map (1) / mission (2) chooser overlay (host)
     float lobbyPickerScroll_ = 0;
     int lobbyPickerSel_ = 0;
+    int lobbyPickSeat_ = -1;
+    bool lobbyMapLarge_ = false;
+    float lobbyMapScroll_ = 0;
     void mpMapInto(net::LobbySettings& set, int mapIndex);      // a skirmish map into lobby settings
     bool mpMissionInto(net::LobbySettings& set, int index);     // a co-op mission (its sides from the data)
     bool mpHostSettings(net::LobbySettings& set, net::LobbyPlayer& me);  // a new hosted game from the Host tab's choices
@@ -247,7 +261,7 @@ private:
     MenuResult lobbyReturningPage();  // "Back to lobby": waiting for the host to return to the room
     void mpBackToLobby();             // the result page's "Back to lobby"
     bool enterPressed_ = false;  // Enter this frame while a text field is edited
-    void mpPreview(const std::string& file, bool mission);
+    void mpPreview(const std::string& file, bool mission, const std::string& overlay = {});
     bool openMultiplayerPreview(const std::string& name);  // --menu-page multiplayer[-join] / lobby[-client]
     std::unique_ptr<NetConnect> net_;
     std::unique_ptr<net::LanScanner> scanner_;
@@ -281,6 +295,7 @@ private:
     };
     std::map<int, LegacyFieldValue> legacyFieldValues_;  // keep input encoding across focus changes
     std::string mpPreviewFile_;
+    formats::MapInfo mpPreviewInfo_;
     bool mpPreviewOnly_ = false;  // --menu-page lobby-*: a drawn lobby without a network
     std::unique_ptr<NetConnect> previewNet_[2];  // screenshot lobbies (host + client over 127.0.0.1)
     // The Internet tab (menu_internet.cpp, docs/online-play.md): the public list, join by room code /
@@ -328,7 +343,20 @@ private:
     bool controlsPromptLater_ = false;  // answered this run
     bool controlsPromptPreview_ = false;
     int ruRepackPreview_ = 0;          // --menu-page ru-repack (1), ru-repack-downloading (2), ru-repack-installed (3)
-    // First-run welcome page (menu_artpack.cpp; Settings::firstRunArtPackAsked).
+    // First launch, one visit per update, or opened from Options. Sub-pages return here.
+    void startSetup(SetupEntry why);
+    bool openSetupPreview(const std::string& name);
+    void leaveSetup();
+    MenuResult pageSetup();
+    float setupRows(MenuResult& res, const SDL_FRect& body, float rowH, float gap, float unit);
+    void setupPreset(int index);
+    void acceptPs1Image();  // caller holds folderMutex_
+    SetupGuide guide_;
+    float guideStepScroll_ = 0, guideBodyScroll_ = 0, guideHeight_ = 0, guideHelpScroll_ = 0;
+    bool guideFollow_ = false;
+    std::string guideTip_, guideClip_;
+
+    // Legacy welcome previews and shared import controls (menu_artpack.cpp).
     MenuResult pageWelcome();
     bool welcomeDue() const;
     void finishWelcome();
@@ -430,6 +458,10 @@ private:
     Settings& settings_;
     std::string dataDir_;
     Catalog catalog_;
+    MapLibrary library_;
+    std::string userMapsDir_;
+    bool userMissions_ = false;
+    int userSel_ = 0;
     render::Texture title_, multi_, back_, acct_[3], logo_[3];
     render::MapPreview preview_;
     std::unique_ptr<CampaignScreens> campaign_;
@@ -437,8 +469,12 @@ private:
     Movies* movies_ = nullptr;
     int movieSel_ = 0;
     float movieScroll_ = 0;
+    int musicPreview_ = 0;   // menu theme, off, then local track index + 2. Only on the General tab.
     int optionsTab_ = 0;       // Options tab: 0 General, 1 Controls, 2 Game rules (3 Graphics is its own page)
     float optionsScroll_ = 0;  // Options page content (stage pixels * scale)
+    // The data page scrolls when it is taller than the screen (Tempgame, Discord 2026-12-16: on a 2400x1080 phone the
+    // last rows, Copy log and Back, were cut off); its content height is measured on the previous frame.
+    float dataDirScroll_ = 0, dataDirContentH_ = 0;
     // Graphics page: the tab shown (Settings::GraphicsPreset as int; Original..Custom), its scroll,
     // and the previews rendered from the data (GraphicsPreviews).
     int graphicsTab_ = 1;
@@ -468,9 +504,14 @@ private:
     bool lobbyMovieStarted_ = false, lobbyMovieMine_ = false;  // the shared intro movie phase: this machine's movie started / playing
     bool lobbyBriefing_ = false;  // co-op lobby: the local Briefing overlay (menu_multiplayer.cpp); never networked
     float lobbyBriefScroll_ = 0;
-    int unitsChoice_ = 3;
     float skirmishRulesScroll_ = 0;  // short phone screens
-    bool skirmishPlayersTab_ = false;  // phone layout: the Players table in place of the preview and choices
+    int skirmishTab_ = 0, skirmishSeat_ = 0;
+    float skirmishPlayersScroll_ = 0;
+    std::string skirmishPinMap_;
+    StartPicks skirmishPicks_;
+    void skirmishTable(const SDL_FRect& area, float rowHeight, float scale, bool phone);
+    void skirmishRules(const SDL_FRect& area, float rowHeight, float gap, bool phone);
+
     std::vector<SaveSlot> slots_;  // Load page (read when the page opens)
     bool loadFromGlobe_ = false;   // Load page opened from the territory map: Back returns there
     int slotSel_ = 0;

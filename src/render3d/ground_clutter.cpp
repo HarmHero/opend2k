@@ -361,6 +361,7 @@ void GroundClutter::place(const game::World& w, const Terrain& t) {
     auto excluded = [&](int x, int y) {
         if (!inMap(x, y)) return true;
         const game::Cell& c = w.cell(x, y);
+        if (propMask_ && propMask_->size() == nCells && (*propMask_)[std::size_t(y) * cw_ + x]) return true;  // a decoration prop
         return (c.flags & (cf::kBuilding | cf::kWall | cf::kConcrete)) != 0 || c.spice() > 0 ||
                t.foundationAt(x, y, -1e9f) > -1e8f;
     };

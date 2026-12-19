@@ -396,7 +396,9 @@ void Gamepad::updateGame(Session& s, Ui& ui, double dt) {
     if (airRing_) return;
     s.setGamepadInput(active());
     if (!active()) {
+        if (s.padPingOpen()) s.finishPingWheel(false);
         s.setGamepadSidebar(0);
+        s.gamepadRadarFocus(false);
         if (mode_ != Mode::Map) mode_ = Mode::Map;
         if (confirmDown_) {  // (the mouse took over mid-press: let the session's left button go)
             confirmDown_ = false;
@@ -442,7 +444,15 @@ void Gamepad::updateGame(Session& s, Ui& ui, double dt) {
             hlY_ = r.y + r.h / 2;
         }
     }
-    if (mode_ == Mode::Build) brItems_ = s.gamepadRingItems(render::BuildRingPage(brPage_));
+    if (brTriggerHeld_ && lt_ < .08f && rt_ < .08f) brTriggerHeld_ = false;
+    if (mode_ == Mode::Build) {
+        brItems_ = s.gamepadRingItems(render::BuildRingPage(brPage_), brSite_);
+        if (brItems_.empty() && brSite_.id >= 0) {
+            // A destroyed producer must not redirect a held A to a different bay.
+            brConfirm_ = false;
+            brSlice_ = -1;
+        }
+    }
     // Buttons, in order.
     std::vector<std::pair<int, bool>> events;
     events.swap(pending_);
@@ -453,11 +463,14 @@ void Gamepad::updateGame(Session& s, Ui& ui, double dt) {
     const float mag = std::min(1.0f, std::hypot(sx, sy));
     stickHeld_ = mag > 0 ? stickHeld_ + dt : 0;
 
-    if (mode_ == Mode::Ring) {
+    if (mode_ == Mode::Ring || s.padPingOpen()) {
         float rx = 0, ry = 0;
         pad::shapeStick(rx_, ry_, rx, ry);
         const float px = std::hypot(rx, ry) >= mag ? rx : sx, py = std::hypot(rx, ry) >= mag ? ry : sy;
-        if (const int sl = pad::ringSlice(px, py, kRingSlices); sl >= 0) ringSlice_ = sl;
+        if (s.padPingOpen()) {
+            if (std::hypot(px, py) <= 0.3f) pingStickReady_ = true;
+            if (pingStickReady_) s.movePingWheel(px, py);
+        } else if (const int sl = pad::ringSlice(px, py, kRingSlices); sl >= 0) ringSlice_ = sl;
     } else if (mode_ == Mode::Build) {
         buildRingUpdate(s, ui, sx, sy);
     } else if (mode_ == Mode::Panel) {
@@ -533,22 +546,36 @@ void Gamepad::updateGame(Session& s, Ui& ui, double dt) {
         }
     }
     // Right stick: scroll (L3 held: twice as fast); triggers: zoom.
-    if (mode_ != Mode::Ring && mode_ != Mode::Build) {  // (the right stick points in the rings)
+    if (mode_ != Mode::Ring && mode_ != Mode::Build && !s.padPingOpen()) {  // (the right stick points in the rings)
         float rx = 0, ry = 0;
         pad::shapeStick(rx_, ry_, rx, ry);
         if (rx != 0 || ry != 0) s.gamepadScroll(rx * (actionHeld(PadAction::FastScroll) ? 2.0f : 1.0f),
                                                 ry * (actionHeld(PadAction::FastScroll) ? 2.0f : 1.0f), dt);
-        const float z = analog(PadAction::ZoomIn) - analog(PadAction::ZoomOut);
+        const float z = brTriggerHeld_ ? 0.f : analog(PadAction::ZoomIn) - analog(PadAction::ZoomOut);
         if (std::abs(z) > 0.05f) s.gamepadZoom(std::exp(z * 1.6f * float(dt)));
     }
-    s.setGamepadSidebar(mode_ == Mode::Panel || solidSidebar_ ? 2 : 1);
+    s.setGamepadSidebar(mode_ == Mode::Panel || solidSidebar_ ? 2 : 1, mode_ == Mode::Panel);
+    s.gamepadRadarFocus(mode_ == Mode::Panel && hl_ >= 0 && hl_ < int(itemKinds_.size()) &&
+                         itemKinds_[std::size_t(hl_)] == int(Session::PadItem::Radar));
     (void)k;
 }
 
 void Gamepad::gameButton(Session& s, Ui& ui, int b, bool down) {
+    if (s.padPingOpen()) {
+        if (down && isDpad(b)) s.stepPingWheel(dpadDir(b) <= 1 ? 1 : -1);
+        else if (down && b == settings_.pad[PadAction::Cancel].button) s.finishPingWheel(false);
+        else if (down && b == settings_.pad[PadAction::Confirm].button) s.finishPingWheel(true);
+        return;
+    }
     if (mode_ == Mode::Ring) {
         if (down && isDpad(b)) ringSlice_ = dpadDir(b) * 2;
         const PadChord ring = settings_.pad[PadAction::Ring];
+        if (down && b == settings_.pad[PadAction::Confirm].button && s.mapPingsAvailable()) {
+            mode_ = Mode::Map;
+            pingStickReady_ = true;
+            s.openPingWheel(ringX_, ringY_, true);
+            return;
+        }
         if (!down && b == ring.button) ringPick(s, ui, ringSlice_);
         else if (down && b == settings_.pad[PadAction::Cancel].button) mode_ = Mode::Map;  // B: close without a pick
         return;
@@ -673,6 +700,15 @@ void Gamepad::ringPick(Session& s, Ui& ui, int slice) {
         if (s.armRally()) toast(render::tr("Rally point: press A on the ground"));
         return;
     }
+    if (!ringUnits_ && slice == kForceMove && s.mapPingsAvailable()) {
+        pingStickReady_ = false;
+        if (s.openPingWheel(ringX_, ringY_, true) && !active()) s.finishPingWheel(true);  // air mouse
+        return;
+    }
+    if (!ringUnits_ && !s.gamepadClassic() && (slice == kGuard || slice == kDeploy)) {
+        s.gamepadKeyAction(slice == kGuard ? KeyAction::RepairBuildings : KeyAction::RepairVehicles);
+        return;
+    }
     if (sliceNeedsUnits(slice) && !ringUnits_) return;
     switch (slice) {
     case kGuard: s.gamepadKeyAction(KeyAction::Guard); break;
@@ -691,11 +727,38 @@ void Gamepad::ringPick(Session& s, Ui& ui, int slice) {
 
 // --- build ring (RB held) ---
 
+// Only borrow unbound triggers and the ordinary zoom bindings. Custom
+// face-button or menu bindings on a trigger keep their normal behaviour.
+bool Gamepad::producerTrigger(int button) const {
+    if (button != kPadLT && button != kPadRT) return false;
+    const auto r = resolvePad(settings_.pad, button, std::span<const bool>());
+    return r.key == KeyAction::None && (r.pad == PadAction::None || r.pad == PadAction::ZoomIn || r.pad == PadAction::ZoomOut) &&
+           button != settings_.pad[PadAction::BuildRing].button && button != settings_.pad[PadAction::BuildRing].mod;
+}
+
+bool Gamepad::focusProducer(Session& s, int dir) {
+    const auto site = s.gamepadRingFocus(brSite_.id, dir);
+    if (site.id < 0) return false;
+    auto items = s.gamepadRingItems(site.page, site);
+    if (items.empty()) return false;
+    brSite_ = site;
+    brPage_ = int(site.page);
+    brSub_ = 0;
+    brSlice_ = -1;
+    brConfirm_ = false;
+    brItems_ = std::move(items);
+    static const bool log = std::getenv("D2K_PAD_LOG") != nullptr;
+    if (log) SDL_Log("Gamepad: producer #%d %s, %zu orders", site.id, site.label.c_str(), brItems_.size());
+    return true;
+}
+
 void Gamepad::openBuildRing(Session& s) {
     mode_ = Mode::Build;
     brSub_ = 0;
     brSlice_ = -1;
     brConfirm_ = false;
+    brSite_ = {};
+    if (s.gamepadFieldOrders() && focusProducer(s, 0)) return;
     brPage_ = int(render::BuildRingPage::Units);  // opens on Units (owner), else the next page with something in it
     brItems_ = s.gamepadRingItems(render::BuildRingPage(brPage_));
     if (brItems_.empty()) buildRingPage(s, brPage_, 1);
@@ -712,6 +775,12 @@ bool Gamepad::buildRingPage(Session& s, int page, int dir) {
         const int p = ((page + dir * k) % kBuildPages + kBuildPages) % kBuildPages;
         auto items = s.gamepadRingItems(render::BuildRingPage(p));
         if (items.empty()) continue;
+        if (brSite_.id >= 0) {
+            brSlice_ = -1;
+            brSub_ = 0;
+            brConfirm_ = false;
+            brSite_ = {};
+        }
         if (p != brPage_) brSlice_ = -1, brSub_ = 0;
         brPage_ = p;
         brItems_ = std::move(items);
@@ -737,7 +806,7 @@ void Gamepad::buildRingToMap(Session& s, Ui& ui) {
 
 void Gamepad::buildRingUpdate(Session& s, Ui& ui, float sx, float sy) {
     // The page may have emptied (the starport destroyed, the last item gone): the next page with items.
-    if (brItems_.empty() && !buildRingPage(s, brPage_, 1)) brSlice_ = -1;
+    if (brItems_.empty() && brSite_.id < 0 && !buildRingPage(s, brPage_, 1)) brSlice_ = -1;
     const int subs = std::max(1, (int(brItems_.size()) + kBuildSlots - 1) / kBuildSlots);
     brSub_ = std::clamp(brSub_, 0, subs - 1);
     const int n = std::min(kBuildSlots, int(brItems_.size()) - brSub_ * kBuildSlots);
@@ -768,6 +837,13 @@ void Gamepad::buildRingButton(Session& s, Ui& ui, int b, bool down) {
         if (const render::BuildRingItem* it = buildRingHot(); it && it->kind == render::BuildRingItem::Building &&
                                                                s.gamepadRingBeginPlacement(*it))
             buildRingToMap(s, ui);
+        return;
+    }
+    if (s.gamepadFieldOrders() && producerTrigger(b)) {
+        if (down) {
+            brTriggerHeld_ = true;
+            focusProducer(s, b == kPadLT ? -1 : 1);
+        }
         return;
     }
     if (isDpad(b)) {
@@ -816,6 +892,9 @@ void Gamepad::buildRingButton(Session& s, Ui& ui, int b, bool down) {
             s.gamepadRingClick(*it, SDL_BUTTON_RIGHT, SDL_KMOD_NONE);
         }
         break;
+    case PadAction::RepeatBuild:  // R3 in a specific bay, repeat the last order on the battlefield
+        if (down && brSite_.id >= 0 && !brItems_.empty()) s.gamepadSetPrimary(brSite_, it ? it->type : brItems_.front().type);
+        break;
     case PadAction::Cancel:  // B: closes without a pick (production goes on)
         if (down) mode_ = Mode::Map, brConfirm_ = false;
         break;
@@ -826,14 +905,30 @@ void Gamepad::buildRingButton(Session& s, Ui& ui, int b, bool down) {
 void Gamepad::drawBuildRing(Session& s, Ui& ui, float k, bool classic) {
     SDL_Renderer* r = ui.renderer();
     const SDL_FRect bf = s.touchBattlefield();
-    const SDL_FPoint icon = s.gamepadRingIconSize();
+    const bool field = s.gamepadFieldOrders();
+    SDL_FPoint icon = s.gamepadRingIconSize();
+    const float top = field ? s.gamepadRingTop() : 0.f;
+    if (field) {
+        const float fit = std::min({1.f, bf.w / (4.1f * icon.x), (bf.h - top - 40 * k) / (3.9f * icon.x)});
+        if (fit > 0 && fit < 1.f) {
+            k *= fit;
+            icon.x = std::round(icon.x * fit);
+            icon.y = std::round(icon.y * fit);
+        }
+    }
     const int n = std::max(0, std::min(kBuildSlots, int(brItems_.size()) - brSub_ * kBuildSlots));
     // Radius: 8 icons on the circle without touching (chord 2 r sin(pi / 8) >= the icon's width + a gap).
     float rad = std::round((icon.x + 10 * k) / 0.765f);
     const float hintH = std::round(18 * k);
-    const float maxRad = std::max(icon.y, (bf.h - hintH - 40 * k) / 2 - icon.y / 2 - 6 * k);
+    const float maxRad = std::max(icon.y, (bf.h - top - hintH - 40 * k) / 2 - icon.y / 2 - 6 * k);
+    if (field) {
+        // Leave room between the diagonal price rails and the centre
+        // text without enlarging the portraits on smaller displays.
+        rad = std::min(std::round(rad * 1.15f), (bf.w - icon.x) / 2 - 5 * k);
+    }
     rad = std::min(rad, maxRad);
-    const float cx = std::round(bf.x + bf.w / 2), cy = std::round(bf.y + (bf.h - hintH - 16 * k) / 2);
+    const float cx = std::round(bf.x + bf.w / 2), cy = std::round(bf.y + (bf.h + top - hintH - 16 * k) / 2);
+    if (!brItems_.empty() && brSite_.id >= 0) s.gamepadMarkProducer(brSite_);
     // Backdrop disc (as the command ring's).
     {
         const int segs = 48;
@@ -893,24 +988,58 @@ void Gamepad::drawBuildRing(Session& s, Ui& ui, float k, bool classic) {
     }
     // The centre: the page (and which 8 of how many), the pointed item's name and price.
     {
-        const float tsTitle = 14 * k / std::max(1.0f, ui.textHeight(1));
+        float tsTitle = 14 * k / std::max(1.0f, ui.textHeight(1));
         const int subs = std::max(1, (int(brItems_.size()) + kBuildSlots - 1) / kBuildSlots);
         std::string title = brItems_.empty() ? std::string(render::tr("NOTHING TO BUILD")) : std::string(render::tr(kBuildPageName[brPage_]));
+        std::string shared;
+        if (!brItems_.empty() && brSite_.id >= 0) {
+            const auto& item = buildRingHot() ? *buildRingHot() : brItems_.front();
+            title = s.gamepadProducerTitle(brSite_, item.type, shared);
+        }
         if (subs > 1) title += "  " + std::to_string(brSub_ + 1) + "/" + std::to_string(subs);
         std::string name, price;
         bool poor = false;
         if (const render::BuildRingItem* it = buildRingHot()) {
             name = s.gamepadRingName(*it);
-            if (it->cost > 0) price = "$" + std::to_string(it->cost);
+            price = s.gamepadRingCost(*it);
             poor = it->cost > credits && it->kind != render::BuildRingItem::Upgrade;
         }
-        const float lh = ui.textHeight(tsTitle), lh2 = ui.textHeight(ts);
+        if (field && brPage_ == int(render::BuildRingPage::Starport)) {
+            const auto cart = s.gamepadStarportStatus();
+            if (!cart.empty()) title = cart;
+        }
+        // A long producer name plus a page number can be wider than
+        // the centre. Fit the two lines independently between the icons.
+        float tsName = ts, tsMode = ts * .89f;
+        const float lh2 = ui.textHeight(ts);
+        float labelW = std::max(60 * k, rad * 2 - icon.x - 8 * k);
+        if (field) {
+            const float height = ui.textHeight(tsTitle) + 10 * k + (shared.empty() ? 0 : ui.textHeight(tsMode) + 2 * k)
+                                 + (name.empty() ? 0 : lh2 + 2 * k) + (price.empty() ? 0 : lh2 + 2 * k);
+            labelW = pad::ringLabelWidth(n, rad, icon.x, icon.y, height, 4 * k + 1);
+            const float available = std::max(40 * k, labelW - 16 * k);
+            auto fit = [&](const std::string& value, float scale) {
+                const auto w = ui.textWidth(value, scale);
+                return w > available ? scale * available / w : scale;
+            };
+            tsTitle = fit(title, tsTitle);
+            tsName = fit(name, ts);
+            if (!shared.empty()) tsMode = fit(shared, tsMode);
+        }
+        const float lh = ui.textHeight(tsTitle);
+        const float modeH = shared.empty() ? 0.f : ui.textHeight(tsMode) + 2 * k;
         float w = ui.textWidth(title, tsTitle);
-        if (!name.empty()) w = std::max(w, ui.textWidth(name, ts));
-        const float boxW = std::min(w + 16 * k, std::max(60 * k, rad * 2 - icon.x - 8 * k));
-        const float boxH = lh + (name.empty() ? 0 : lh2 + 2 * k) + (price.empty() ? 0 : lh2 + 2 * k) + 10 * k;
-        const SDL_FRect box{std::round(cx - boxW / 2), std::round(cy - boxH / 2), std::round(boxW), std::round(boxH)};
-        if (n != 1) {
+        if (!shared.empty()) w = std::max(w, ui.textWidth(shared, tsMode));
+        if (!name.empty()) w = std::max(w, ui.textWidth(name, tsName));
+        const float priceW = ui.textWidth(price, ts);
+        const float priceSpace = std::max(40 * k, labelW - 16 * k);
+        const float tsPrice = priceW > priceSpace ? ts * priceSpace / priceW : ts;
+        if (!price.empty()) w = std::max(w, std::min(priceSpace, priceW));
+        const float boxW = std::min(w + 16 * k, labelW);
+        const float boxH = lh + modeH + (name.empty() ? 0 : lh2 + 2 * k) + (price.empty() ? 0 : lh2 + 2 * k) + 10 * k;
+        const float boxY = n == 1 && field ? cy + icon.y / 2 + 8 * k : cy - boxH / 2;
+        const SDL_FRect box{std::round(cx - boxW / 2), std::round(boxY), std::round(boxW), std::round(boxH)};
+        if (n != 1 || field) {
             if (classic) {
                 ui.fill(box, Colour{20, 16, 10, 220});
                 ui.outline(box, Colour{150, 120, 60, 255}, std::max(1.0f, std::round(k)));
@@ -921,11 +1050,15 @@ void Gamepad::drawBuildRing(Session& s, Ui& ui, float k, bool classic) {
             float y = box.y + 5 * k;
             ui.text(title, cx, y, theme::kTitle, tsTitle, Align::Centre);
             y += lh + 2 * k;
+            if (!shared.empty()) {
+                ui.text(shared, cx, y, theme::kAccent, tsMode, Align::Centre);
+                y += modeH;
+            }
             if (!name.empty()) {
-                ui.text(name, cx, y, theme::kText, ts, Align::Centre);
+                ui.text(name, cx, y, theme::kText, tsName, Align::Centre);
                 y += lh2 + 2 * k;
             }
-            if (!price.empty()) ui.text(price, cx, y, poor ? theme::kBad : theme::kAccent, ts, Align::Centre);
+            if (!price.empty()) ui.text(price, cx, y, poor ? theme::kBad : theme::kAccent, tsPrice, Align::Centre);
         } else {  // one item: its icon sits in the centre, the text above it
             ui.text(title, cx, cy - icon.y / 2 - lh - 6 * k, theme::kTitle, tsTitle, Align::Centre);
         }
@@ -948,7 +1081,13 @@ void Gamepad::drawBuildRing(Session& s, Ui& ui, float k, bool classic) {
     if (brItems_.empty()) {
     } else if (port) add(m[PadAction::Panel].button, "Purchase");
     else if (ext && brPage_ == int(render::BuildRingPage::Units)) add(m[PadAction::Panel].button, "Build forever");
-    if (!brItems_.empty()) add(SDL_GAMEPAD_BUTTON_DPAD_DOWN, "Page");
+    if (!brItems_.empty() && s.gamepadCanSetPrimary(brSite_, buildRingHot() ? buildRingHot()->type : brItems_.front().type))
+        add(m[PadAction::RepeatBuild].button, "Make primary");
+    if (s.gamepadFieldOrders()) {
+        if (producerTrigger(kPadLT)) add(kPadLT, "Previous producer");
+        if (producerTrigger(kPadRT)) add(kPadRT, "Next producer");
+    }
+    if (!brItems_.empty() || brSite_.id >= 0) add(SDL_GAMEPAD_BUTTON_DPAD_DOWN, "Page");
     if (brItems_.size() > std::size_t(kBuildSlots)) add(SDL_GAMEPAD_BUTTON_DPAD_RIGHT, "More");
     add(m[PadAction::BuildRing].button, buildings ? "Release: close / place" : "Release: close");
     auto widthAt = [&](float h) {
@@ -996,6 +1135,8 @@ void Gamepad::panelActivate(Session& s, Ui& ui, int mb, SDL_Keymod mod) {
 }
 
 void Gamepad::panelButton(Session& s, Ui& ui, int b, bool down) {
+    const bool radar = hl_ >= 0 && hl_ < int(itemKinds_.size()) && itemKinds_[std::size_t(hl_)] == int(Session::PadItem::Radar)
+                       && s.zoomableRadar();
     if (isDpad(b)) {
         if (!down || hl_ < 0) return;
         std::vector<pad::Rect> rs;
@@ -1013,6 +1154,11 @@ void Gamepad::panelButton(Session& s, Ui& ui, int b, bool down) {
     }
     if (b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER || b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
         const bool next = b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+        if (radar) {
+            if (down) s.gamepadRadarZoom(next);
+            if (next) rbUsed_ = true;
+            return;
+        }
         if (next && down) {
             rbUsed_ = false;
             return;
@@ -1044,6 +1190,10 @@ void Gamepad::panelButton(Session& s, Ui& ui, int b, bool down) {
     case PadAction::Confirm:
         if (!down) {
             panelConfirm_ = false;
+            return;
+        }
+        if (radar) {
+            s.gamepadRadarConfirm();
             return;
         }
         panelConfirmButton_ = held(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
@@ -1226,11 +1376,17 @@ void Gamepad::drawGame(Session& s, Ui& ui) {
         };
         std::vector<H> hs;
         auto add = [&](int button, int mod, const char* text) { hs.push_back(H{button, mod, std::string(render::tr(text))}); };
-        add(m[PadAction::Confirm].button, kPadNone, ext ? "Build +1 (hold: more)" : "Build / resume");
-        add(m[PadAction::CursorMode].button, kPadNone, ext ? "One fewer" : "Hold / cancel");
-        if (ext) add(m[PadAction::Confirm].button, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "Build forever");
-        add(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kPadNone, classic ? "Buildings" : "Tab");
-        add(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadNone, classic ? "Units" : "Tab");
+        if (itemKinds_[std::size_t(hl_)] == int(Session::PadItem::Radar) && s.zoomableRadar()) {
+            add(m[PadAction::Confirm].button, kPadNone, "Centre camera");
+            add(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kPadNone, "Zoom out");
+            add(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadNone, "Zoom in");
+        } else {
+            add(m[PadAction::Confirm].button, kPadNone, ext ? "Build +1 (hold: more)" : "Build / resume");
+            add(m[PadAction::CursorMode].button, kPadNone, ext ? "One fewer" : "Hold / cancel");
+            if (ext) add(m[PadAction::Confirm].button, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "Build forever");
+            add(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kPadNone, classic ? "Buildings" : "Tab");
+            add(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadNone, classic ? "Units" : "Tab");
+        }
         add(m[PadAction::Cancel].button, kPadNone, "Close");
         auto widthAt = [&](float h) {
             float w = 0;
@@ -1274,11 +1430,14 @@ void Gamepad::drawGame(Session& s, Ui& ui) {
             const float a = float(i) * 6.2831853f / kRingSlices;
             const float px = cx + std::sin(a) * rad, py = cy - std::cos(a) * rad;
             const bool rallySlice = i == kAttackMove && ringRally_;
-            const std::string label = render::tr(rallySlice ? "Rally point" : kSliceLabel[i]);
+            const bool repair = !ringUnits_ && !classic && (i == kGuard || i == kDeploy);
+            const bool ping = i == kForceMove && !ringUnits_ && s.mapPingsAvailable();
+            const std::string label = render::tr(ping ? "Map ping" : repair ? (i == kGuard ? "Repair all buildings" : "Repair all vehicles")
+                                                       : rallySlice ? "Rally point" : kSliceLabel[i]);
             const float w = ui.textWidth(label, ts) + 16 * k, h = ui.textHeight(ts) + 10 * k;
             const SDL_FRect box{std::round(px - w / 2), std::round(py - h / 2), std::round(w), std::round(h)};
             const bool on = i == ringSlice_;
-            const bool usable = !sliceNeedsUnits(i) || ringUnits_ || rallySlice;
+            const bool usable = !sliceNeedsUnits(i) || ringUnits_ || rallySlice || repair || ping;
             const bool armedNow = (i == kForceFire && armed_ == Armed::ForceFire) || (i == kForceMove && armed_ == Armed::ForceMove);
             if (classic) {
                 ui.fill(box, on ? Colour{90, 70, 20, 235} : Colour{20, 16, 10, 220});
@@ -1297,8 +1456,10 @@ void Gamepad::drawGame(Session& s, Ui& ui) {
                 SDL_RenderLine(r, cx + d, cy, cx + std::sin(a) * rad * 0.6f + d, cy - std::cos(a) * rad * 0.6f);
         }
         ui.fill({cx - 3 * k, cy - 3 * k, 6 * k, 6 * k}, theme::kAccent);
-        if (!ringUnits_) {
-            const std::string note = render::tr("No units selected");
+        if (!ringUnits_ || s.mapPingsAvailable()) {
+            const std::string note = s.mapPingsAvailable() && active()
+                    ? padButtonName(settings_.pad[PadAction::Confirm].button) + "  " + render::tr("Map ping")
+                    : render::tr("No units selected");
             ui.text(note, cx, cy + rad * 1.35f + 4 * k, theme::kDim, ts, Align::Centre);
         }
     }
@@ -1315,7 +1476,8 @@ void Gamepad::drawGame(Session& s, Ui& ui) {
     if (!toast_.empty() && now_ < toastUntil_) {
         const float ts = 14 * k / std::max(1.0f, ui.textHeight(1));
         const float w = ui.textWidth(toast_, ts) + 24 * k, h = ui.textHeight(ts) + 12 * k;
-        const float y = bf.y + bf.h - h - (mode_ == Mode::Panel ? hintH + 22 * k : 16 * k);
+        const bool hints = mode_ == Mode::Panel || (mode_ == Mode::Build && s.gamepadFieldOrders());
+        const float y = bf.y + bf.h - h - (hints ? hintH + 22 * k : 16 * k);
         const SDL_FRect box{std::round(bf.x + bf.w / 2 - w / 2), std::round(y), std::round(w), std::round(h)};
         ui.fill(box, Colour{0, 0, 0, 175});
         ui.text(toast_, box.x + box.w / 2, box.y + 6 * k, theme::kTitle, ts, Align::Centre);

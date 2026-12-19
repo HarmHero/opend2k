@@ -9,6 +9,13 @@
 //               SHA-256 check -> unpack into a temp folder (path-traversal guarded,
 //               formats/zip_reader.hpp) -> rename it to <userDir>/<name> (the old copy is
 //               replaced only after the new one is complete) -> ArtPack::invalidate().
+// Incremental updates (0.0.7+; docs/art-pipeline.md "Incremental updates"): when the manifest names the zip's
+// per-file list ("file_list") and the pack is installed in <userDir>/<name>, an update compares the list with
+// the installed files (installed-files.txt from the last install, else hashed) and fetches only new / changed
+// files as Range requests into the published zip (platform/pack_update.*), staged and verified in
+// <userDir>/.download/<name>-delta-*, then put in place; files the list no longer has are removed. The whole
+// zip is used instead when there is no list, nothing is installed there, the changed files are more than 70 %
+// of the zip, or the server ignores Range.
 // Nothing is downloaded unless the player pressed Download. Requests carry only a generic
 // User-Agent (platform/http_client.hpp).
 // Several packs (0.0.3): the manifest's "extras" (the 3D Reimagined models, photo terrain, ground
@@ -24,6 +31,7 @@
 // After such an install the language sources are rebuilt (aiVoicesGeneration() changes languageKey).
 
 #include "formats/artpack_manifest.hpp"
+#include "formats/file_list.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -133,6 +141,12 @@ private:
     void start(bool download, const std::vector<std::string>& names = {});
     void work(const std::vector<std::string>& names);  // empty = only check
     bool installItem(const formats::ArtPackManifest& m);
+    // Incremental update of an installed copy (0.0.7+, the manifest's file_list): Done = installed,
+    // Fallback = use the whole zip (no list, not installed here, the delta is too big, the server
+    // ignores Range), Failed = stopped (the state says why).
+    enum class Delta { Done, Fallback, Failed };
+    Delta tryDelta(const formats::ArtPackManifest& m, const formats::FileList* list);
+    bool fetchFileList(const formats::ArtPackManifest& m, formats::FileList& out);
     bool fetchManifest();
     bool downloadZip(const formats::ArtPackManifest& m, const std::string& part);
     bool verify(const formats::ArtPackManifest& m, const std::string& part);

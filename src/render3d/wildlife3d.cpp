@@ -46,8 +46,9 @@ struct ModelFU {
     float walkMode[4];
     float gplane[4];
     float dust[4];
+    float ps1amb[4];
 };
-static_assert(sizeof(ModelVU) == 48 * 4 && sizeof(ModelFU) == 60 * 4, "model_vs / model_fs uniform blocks");
+static_assert(sizeof(ModelVU) == 48 * 4 && sizeof(ModelFU) == 64 * 4, "model_vs / model_fs uniform blocks");
 
 struct VertexLayout {
     SDL_GPUVertexBufferDescription vbd{0, kVertexFloats * 4, SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
@@ -88,6 +89,8 @@ void Wildlife3D::release() {
         if (*t) SDL_ReleaseGPUTransferBuffer(dev_, *t);
         *t = nullptr;
     }
+    if (hide_) SDL_ReleaseGPUTexture(dev_, hide_);
+    if (hideSampler_) SDL_ReleaseGPUSampler(dev_, hideSampler_);
     if (shadowTex_) SDL_ReleaseGPUTexture(dev_, shadowTex_);
     shadowTex_ = nullptr;
     lightFallback_.release();
@@ -194,7 +197,7 @@ bool Wildlife3D::ensureDepthPipelines(SDL_GPUTextureFormat format) {
     return true;
 }
 
-void Wildlife3D::collect(const game::World& w, const render::Wildlife& wl, const Terrain& terrain, const Camera3D& cam,
+void Wildlife3D::collect(const game::World& w, const render::Wildlife* wl, const sandworm::Mesh& worm, const Terrain& terrain, const Camera3D& cam,
                          const Vec3& sun, float ceiling, float albedo, bool groundShadows) {
     verts_.clear();
     idx_.clear();
@@ -219,7 +222,7 @@ void Wildlife3D::collect(const game::World& w, const render::Wildlife& wl, const
     sv.shadowMax = 4.0f;
     float shX = 0, shZ = 0;
     render::WildRaster::shadowSlope(sv, shX, shZ);
-    const double now = wl.clock();
+    const double now = wl ? wl->clock() : 0;
     // (Time of day: Cycle moves the sun all the time - only about a degree counts; this is for a paused battle)
     if (dot(sun, lastSun_) < 0.99985f) {
         shadowCache_.clear();
@@ -295,11 +298,30 @@ void Wildlife3D::collect(const game::World& w, const render::Wildlife& wl, const
         penX_ += sp.w + 1;
         rowH_ = std::max(rowH_, sp.h);
     };
+    // The worm is also a ground animal, even when decorative wildlife is off.
+    // Share the model layout and all three passes (colour, shadow, occlusion).
+    needHide_ = !worm.idx.empty();
+    if (needHide_) {
+        verts_.resize(worm.v.size() * kVertexFloats, 0.0f);
+        float* o = verts_.data();
+        for (const auto& vert : worm.v) {
+            o[0] = vert.p.x, o[1] = vert.p.y, o[2] = vert.p.z;
+            o[3] = vert.n.x, o[4] = vert.n.y, o[5] = vert.n.z;
+            o[6] = vert.u, o[7] = vert.v;
+            o[8] = vert.rgb.x * albedo, o[9] = vert.rgb.y * albedo, o[10] = vert.rgb.z * albedo;
+            o[11] = o[13] = 1;
+            o[14] = vert.textured ? 1 : 0;
+            o[16] = vert.gloss;
+            o += kVertexFloats;
+        }
+        idx_.assign(worm.idx.begin(), worm.idx.end());
+        groundCount_ = opaqueCount_ = std::uint32_t(idx_.size());
+    }
     // 0: opaque ground animals (the shadow map's casters), 1: opaque flyers, 2: the fading ones.
-    for (int pass = 0; pass < 3; ++pass) {
-        for (const auto& c : wl.critters()) {
+    for (int pass = 0; wl && pass < 3; ++pass) {
+        for (const auto& c : wl->critters()) {
             const bool fly = render::Wildlife::flyer(c.kind), faded = c.alpha < 0.99f;
-            if ((faded ? 2 : fly ? 1 : 0) != pass || !wl.visible(w, c)) continue;
+            if ((faded ? 2 : fly ? 1 : 0) != pass || !wl->visible(w, c)) continue;
             const float gh = terrain.height(c.x, c.y);
             const float baseY = fly ? std::min(gh + c.z, ceiling) : gh;
             const Vec3 at{c.x, baseY + (fly ? 0.0f : 1.5f), c.y};
@@ -393,6 +415,52 @@ void Wildlife3D::collect(const game::World& w, const render::Wildlife& wl, const
         shadowTb_ = SDL_CreateGPUTransferBuffer(dev_, &ti);
         if (!shadowTex_ || !shadowTb_) decals_.clear();
     }
+}
+
+// A single repeating albedo detail tile, shared by every breach on this map.
+// If the allocation fails the mesh retains its underlying vertex colours.
+void Wildlife3D::prepareHide(SDL_GPUCommandBuffer* cmd) {
+    if (triedHide_) return;
+    triedHide_ = true;
+    SDL_GPUSamplerCreateInfo si{};
+    si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
+    si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    si.max_lod = 9;
+    si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    hideSampler_ = SDL_CreateGPUSampler(dev_, &si);
+    if (!hideSampler_) return;
+    SDL_GPUTextureCreateInfo ci{};
+    ci.type = SDL_GPU_TEXTURETYPE_2D;
+    ci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    ci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    ci.width = ci.height = sandworm::kSkin;
+    ci.layer_count_or_depth = 1;
+    ci.num_levels = 10;
+    auto* tex = SDL_CreateGPUTexture(dev_, &ci);
+    if (!tex) return;
+    SDL_GPUTransferBufferCreateInfo ti{};
+    ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    ti.size = ci.width * ci.height * 4;
+    auto* tb = SDL_CreateGPUTransferBuffer(dev_, &ti);
+    if (void* data = tb ? SDL_MapGPUTransferBuffer(dev_, tb, false) : nullptr) {
+        const auto hide = sandworm::makeHide();
+        std::memcpy(data, hide.data(), ti.size);
+        SDL_UnmapGPUTransferBuffer(dev_, tb);
+        if (auto* cp = SDL_BeginGPUCopyPass(cmd)) {
+            SDL_GPUTextureTransferInfo src{tb, 0, ci.width, ci.height};
+            SDL_GPUTextureRegion dst{};
+            dst.texture = tex;
+            dst.w = ci.width;
+            dst.h = ci.height;
+            dst.d = 1;
+            SDL_UploadToGPUTexture(cp, &src, &dst, false);
+            SDL_EndGPUCopyPass(cp);
+            SDL_GenerateMipmapsForGPUTexture(cmd, tex);
+            hide_ = tex;
+        }
+    }
+    if (tb) SDL_ReleaseGPUTransferBuffer(dev_, tb);
+    if (!hide_) SDL_ReleaseGPUTexture(dev_, tex);
 }
 
 void Wildlife3D::prepare(SDL_GPUCommandBuffer* cmd) {
@@ -499,7 +567,8 @@ int Wildlife3D::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, const M
     fu.gplane[1] = 1.0f;  // (no sand dust on them: dust stays 0)
     const SDL_GPUBufferBinding vb{vb_, 0}, ib{ib_, 0};
     const bool ao = f.ssao && f.ssaoSampler;
-    const SDL_GPUTextureSamplerBinding sb[4] = {{white, f.linearClamp},
+    const bool skin = needHide_ && hide_;
+    const SDL_GPUTextureSamplerBinding sb[4] = {{skin ? hide_ : white, skin ? hideSampler_ : f.linearClamp},
                                                 {f.shroud ? f.shroud : white, f.linearClamp},
                                                 {f.shadowMap, f.shadowSampler},
                                                 {ao ? f.ssao : white, ao ? f.ssaoSampler : f.linearClamp}};
@@ -551,7 +620,7 @@ int Wildlife3D::drawDepth(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, co
 // ground (the sprite pipeline: lit by the time of day's tint, in the sun shadow map's shade, under the shroud):
 // burrows and prints, the flyers' shadows, a faint contact blot under the ground animals, the thrown sand.
 // shadowMap: the sun shadow map is on - the ground animals cast real shadows; without it they get silhouettes too.
-void Renderer3D::addWildlife(const game::World& w, const render::Wildlife& wl, bool shadowMap) {
+void Renderer3D::addWildlife(const game::World& w, const render::Wildlife* wl, bool shadowMap) {
     if (!wild3d_) wild3d_ = std::make_unique<Wildlife3D>(dev_);
     // The flyers stay under 45 % of the camera's height over the ground: in a close view a hawk passes well below
     // the eye instead of filling the screen.
@@ -559,11 +628,11 @@ void Renderer3D::addWildlife(const game::World& w, const render::Wildlife& wl, b
     const float ceiling = lookY + std::max(30.0f, 0.45f * (cam_.eye().y - lookY));
     // (Realistic grade: the models' albedo is scaled down in the shader - worn machines on paler ground; the
     // animals keep their own colours.)
-    wild3d_->collect(w, wl, terrain_, cam_, sun_, ceiling, gradeOn_ && lightsU_.grade[0] > 0 ? 1.0f / lightsU_.grade[0] : 1.0f, !shadowMap);
-    if (!blob_) return;
+    wild3d_->collect(w, wl, wormMesh_, terrain_, cam_, sun_, ceiling, gradeOn_ && lightsU_.grade[0] > 0 ? 1.0f / lightsU_.grade[0] : 1.0f, !shadowMap);
+    if (!wl || !blob_) return;
     // Burrows (a dark mouth, the fan of sand thrown out behind it) and hop prints.
-    for (const auto& m : wl.marks()) {
-        if (pointHidden(m.x, m.y) || !wl.groundVisible(w, m.x, m.y, true)) continue;
+    for (const auto& m : wl->marks()) {
+        if (pointHidden(m.x, m.y) || !wl->groundVisible(w, m.x, m.y, true)) continue;
         const float t = m.age / m.life, fade = (1.0f - t * t * t) * std::min(1.0f, m.age * (m.kind == 0 ? 1.1f : 4.0f));
         const float ch = std::cos(m.heading), sh = std::sin(m.heading);
         if (m.kind == 0) {
@@ -579,18 +648,18 @@ void Renderer3D::addWildlife(const game::World& w, const render::Wildlife& wl, b
     // The shadow silhouettes (flyers; ground animals too without the shadow map).
     if (SDL_GPUTexture* st = wild3d_->shadowTexture())
         for (const Wildlife3D::ShadowDecal& d : wild3d_->shadowDecals()) {
-            if (pointHidden(d.cx, d.cy) || !wl.groundVisible(w, d.cx, d.cy, false)) continue;
+            if (pointHidden(d.cx, d.cy) || !wl->groundVisible(w, d.cx, d.cy, false)) continue;
             groundQuad(st, d.cx, d.cy, d.hw, d.hh, 0, kAlpha, 0, 0, 0, d.alpha, d.u0, d.v0, d.u1, d.v1, false);
         }
     // A faint blot under the ground animals: a touch of contact (the shadow map and the ambient occlusion do the rest).
-    for (const auto& c : wl.critters()) {
-        if (render::Wildlife::flyer(c.kind) || !wl.visible(w, c)) continue;
+    for (const auto& c : wl->critters()) {
+        if (render::Wildlife::flyer(c.kind) || !wl->visible(w, c)) continue;
         const float br = render::Wildlife::blobRadius(c);
         if (br > 0.1f) groundQuad(blob_, c.x + 0.2f, c.y + 0.2f, br * 1.1f, br * 0.75f, c.heading, kAlpha, 0, 0, 0, 0.11f, 0, 0, 1, 1, false);
     }
     // Sand in the air: thrown grains, soft puffs of dust.
-    for (const auto& g : wl.grains()) {
-        if (pointHidden(g.x, g.y) || !wl.groundVisible(w, g.x, g.y, true)) continue;
+    for (const auto& g : wl->grains()) {
+        if (pointHidden(g.x, g.y) || !wl->groundVisible(w, g.x, g.y, true)) continue;
         const float t = g.age / g.life, gh = terrain_.height(g.x, g.y);
         float s, a, cr, cg, cb;
         if (g.puff) {

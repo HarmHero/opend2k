@@ -6,6 +6,7 @@
 #include "render3d/gpu.hpp"
 #include "render3d/shader_blobs.hpp"
 #include "render3d/terrain.hpp"
+#include "render3d/vehicle_flash.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -221,6 +222,9 @@ bool CinematicFx::init(SDL_GPUTextureFormat color, SDL_GPUTextureFormat depth, S
 }
 
 void CinematicFx::reset() {
+    welds_.clear();
+    previousTiles_.clear();
+    workLights_.clear();
     parts_.clear();
     burners_.clear();
     pending_.clear();
@@ -321,15 +325,16 @@ void CinematicFx::groundMark(Part& p, const Terrain& terr) {
     }
 }
 
-int CinematicFx::emitGroundMark(const float* vals, const Terrain& terr) {
+int CinematicFx::emitGroundMark(const float* vals, const Terrain& terr, int maxGrid) {
     constexpr int kMaxGrid = 8;
+    maxGrid = std::clamp(maxGrid, 1, kMaxGrid);
     const float x = vals[0], baseY = vals[1], z = vals[2], size = vals[3], rot = vals[7];
     const float h = 0.5f * size, cs = std::cos(rot), sn = std::sin(rot);
     // Grid cells about two terrain steps wide (the Reimagined mesh: 4 px), at most kMaxGrid a side.
     const float cell = std::max(8.0f, 2.0f * terr.step());
     // D2K_MARK_GRID=0: one quad per mark as before (a comparison switch for the slope fix).
     static const bool grid = !std::getenv("D2K_MARK_GRID") || std::string(std::getenv("D2K_MARK_GRID")) != "0";
-    int n = grid ? std::clamp(int(std::ceil(size / cell)), 1, kMaxGrid) : 1;
+    int n = grid ? std::clamp(int(std::ceil(size / cell)), 1, maxGrid) : 1;
     float g[kMaxGrid + 1][kMaxGrid + 1], fade[kMaxGrid + 1][kMaxGrid + 1];
     const float refY = terr.height(x, z);
     auto sample = [&](int nn) {
@@ -1124,7 +1129,8 @@ void CinematicFx::artillery(const Terrain& terr, float x, float y, float z, floa
     scorchMark(terr, x, y, rnd(2.0f, 2.4f) * R, k, sand, 0.35f);
 }
 
-void CinematicFx::muzzle(const Terrain& terr, float x, float y, float z, float dx, float dy, int weapon) {
+void CinematicFx::muzzle(const Terrain& terr, float x, float y, float z, float dx, float dy, int weapon, float scale,
+                         render::FlashSource source) {
     using W = render::Effects::WeaponClass;
     const W c = W(weapon);
     float size = 0, rays = 0, e = 0;
@@ -1136,6 +1142,13 @@ void CinematicFx::muzzle(const Terrain& terr, float x, float y, float z, float d
     case W::Rocket: size = 20, rays = 0, e = 1.1f, smoke = 2; break;
     default: return;
     }
+    // At infantry scale the full vehicle glow clips to a white disc.
+    // Keep a compact core and let the existing star shader break up its rim.
+    if (scale < 1) {
+        e *= .36f;
+        if (c == W::Rocket) rays = 3;
+    }
+    size *= scale;
     const float gy = terr.height(x, y);
     const Vec3 dir = normalize(Vec3{dx, 0, dy});
     Part f;
@@ -1150,16 +1163,31 @@ void CinematicFx::muzzle(const Terrain& terr, float x, float y, float z, float d
     f.fadeOut = 0.8f;
     f.rays = rays;
     f.seed = rnd();
+    if (source.unit >= 0) {
+        // Vehicle flash. The centre of the quad is its attachment, not the centre of a glow.
+        // Leave the smoke behind at the shot position. Give a low frame rate one frame at full strength.
+        f.source = source;
+        f.p = {x, gy + z, y};
+        f.rays = 1;  // fx_fs: tapered jet
+        f.age = -dt_;
+        f.life = 0.067f;
+        // A brief, compact pulse leaves the two low housings visible.
+        f.size0 = (0.90f + 0.17f * f.seed) * size * (c == W::Rocket ? 0.66f : 1.0f);
+        f.size1 = f.size0 * 1.07f;
+        f.er = 4.65f, f.eg = 2.12f, f.eb = 0.67f;
+        if (c == W::Rocket) f.er = 3.2f, f.eg = 1.52f, f.eb = 0.68f;
+        f.fadeOut = 0.94f;
+    }
     add(f);
     const float ld = load();
     for (int i = 0; i < int(float(smoke) * ld + 0.5f); ++i) {
         Part s = puff();
         const float back = c == W::Rocket ? -1.0f : 1.0f;
-        s.p = Vec3{x, gy + z, y} + dir * (4 * back);
+        s.p = Vec3{x, gy + z, y} + dir * (4 * back * scale);
         s.v = dir * (rnd(20, 45) * back) + Vec3{rnd(-8, 8), rnd(4, 12), rnd(-8, 8)};
         s.life = rnd(1.0f, 1.8f);
-        s.size0 = 4;
-        s.size1 = rnd(16, 26) * (c == W::Artillery ? 1.3f : 1.0f);
+        s.size0 = 4 * scale;
+        s.size1 = rnd(16, 26) * (c == W::Artillery ? 1.3f : 1.0f) * scale;
         s.drag = 2.2f;
         s.buoy = 4;
         s.wind = 0.6f;
@@ -1171,6 +1199,15 @@ void CinematicFx::muzzle(const Terrain& terr, float x, float y, float z, float d
         s.erode1 = 0.72f;
         s.scale = 1.2f;
         s.soft = 0.15f;
+        if (source.unit >= 0) {
+            // A small rolling wisp near the source outlasts the burst.
+            s.size0 = 5;
+            s.a = 0.54f;
+            s.fadeIn = 0.022f;
+            s.erode0 = 0.15f;
+            s.v = s.v * 0.74f;
+            s.size1 *= 0.84f;
+        }
         add(s);
     }
 }
@@ -1607,7 +1644,7 @@ void CinematicFx::placementRing(const game::World& w, const Terrain& terr, float
 }
 
 void CinematicFx::update(const render::Effects& fx, const game::World& w, const Terrain& terr, float frameDt,
-                         const Hidden& hidden) {
+                         const Hidden& hidden, const render::EffectAnchors& anchors) {
     ++frame_;
     if (w.gameTicks() < lastTick_) {  // a new world (restart, load): look at its buildings afresh
         seenBuildings_.clear();
@@ -1632,6 +1669,19 @@ void CinematicFx::update(const render::Effects& fx, const game::World& w, const 
     budget_ = fx.budget();  // effects intensity: the Modern effects' busy level (the same events)
     areaK_ = fx.areaK();
     lasting_ = false;
+    // The slot belongs to the event, even if the unit fires again on the next tick.
+    static thread_local std::vector<render::EffectAnchor> flashPoints;
+    auto attachment = [&](render::FlashSource src) -> const render::EffectAnchor* {
+        if (src.side >= w.sides().size()) return nullptr;
+        const auto& side = w.sides()[src.side];
+        if (std::size_t(src.unit) >= side.units.size() || side.links[src.unit].kind != game::SlotKind::Unit) return nullptr;
+        const auto& u = side.units[src.unit];
+        if (!u.alive || u.type != src.type || u.state == game::UnitState::Dead) return nullptr;
+        flashPoints.clear();
+        const auto* prefix = src.markers ? "fx_flash_" : "fx_muzzle";
+        if (!anchors.unitAnchors(w, src.side, src.unit, prefix, flashPoints)) return nullptr;
+        return vehicleFlashPoint(flashPoints, src);
+    };
     // Events of this frame (Effects::recordEvents; cleared by its update).
     using K = render::Effects::FxEvent;
     using WC = render::Effects::WeaponClass;
@@ -1665,6 +1715,52 @@ void CinematicFx::update(const render::Effects& fx, const game::World& w, const 
         if (taken[evIndex++]) continue;
         if (hidden(e.x, e.y)) continue;
         switch (e.kind) {
+        case K::SelfDestruct: {
+            // The body itself breaks apart in ModelRenderer. Leave some room for the
+            // silhouette of the flying steel and flare up again inside the torn shell.
+            const float k = std::clamp(e.scale, 1.0f, 4.0f);
+            hulkBlast_ = true;
+            explosion(terr, e.x, e.y, 0, k, e.sand, true, false);
+            hulkBlast_ = false;
+            scorchMark(terr, e.x, e.y, 52, k, e.sand, 1.35f);
+            // The crater keeps venting after the fireball clears. Use the
+            // common column cap when several tanks go up together.
+            addBurner(e.x, e.y, 4, rnd(0.78f, 1.01f), rnd(6.5f, 9.5f));
+            break;
+        }
+        case K::ScrapFire: {
+            if (e.scale < 0.08f) break;
+            const Vec3 at{e.x, terr.height(e.x, e.y) + e.z, e.y};
+            const bool flying = e.z > 7;
+            if (flying) trailPuff(at, e.scale * 1.72f, false);
+            else if (e.z < 6 && rnd() < 0.18f * budget_.columnRate())
+                smokePuff(terr, e.x, e.y, e.z + 4, e.scale * 0.52f, 0.84f, 0.65f * budget_.columnLife(), kWreckSmoke);
+            // Fast scraps leave short tongues in their wake. Heat persists longer on
+            // the ground so the individual fires emerge as the initial cloud lifts.
+            Part q = puff();
+            q.p = at + Vec3{rnd(-2, 2), 0, rnd(-2, 2)};
+            q.v = {rnd(-3, 5), rnd(8, 24), rnd(-4, 3)};
+            q.life = flying ? rnd(0.16f, 0.32f) : rnd(0.32f, 0.76f);
+            q.size0 = e.scale * rnd(3.1f, 5.2f);
+            q.size1 = e.scale * rnd(6, 9);
+            q.vrot = rnd(-2, 2);
+            q.drag = 1.4f;
+            q.buoy = 36;
+            q.wind = 0.52f;
+            sootColour(q, 1);
+            q.a = 0.86f;
+            q.fadeIn = 0.03f;
+            q.fadeOut = 0.57f;
+            q.er = q.eg = q.eb = rnd(0.84f, 1.22f);
+            q.heatLife = q.life * rnd(0.78f, 0.99f);
+            q.erode0 = 0.08f;
+            q.erode1 = 0.76f;
+            q.scale = 1.7f;
+            q.soft = 0.12f;
+            q.soot = 1;
+            add(q);
+            break;
+        }
         case K::Explosion:
             onVehicle_ = groundVehicleAt(w, e.x, e.y);
             explosion(terr, e.x, e.y, e.z, std::clamp(e.scale, 0.3f, 8.0f), e.sand, e.z < 8);
@@ -1699,7 +1795,13 @@ void CinematicFx::update(const render::Effects& fx, const game::World& w, const 
             glows_.push_back({e.x, e.y, 30, 130 + 90 * big, 1.6f, 0.76f, 0.28f, 0, 1.6f});
             break;
         }
-        case K::Muzzle: muzzle(terr, e.x, e.y, e.z, e.tx, e.ty, int(e.weapon)); break;
+        case K::Muzzle: {
+            auto source = e.source;
+            // Keep the generic effect for packs without a matching set of oriented markers.
+            if (source.markers && !attachment(source)) source = {};
+            muzzle(terr, e.x, e.y, e.z, e.tx, e.ty, int(e.weapon), e.scale, source);
+            break;
+        }
         case K::Tracer: tracer(terr, e.x, e.y, e.z, e.tx, e.ty, e.tz); break;
         case K::Projectile: {
             const Vec3 p{e.x, terr.height(e.x, e.y) + e.z, e.y};
@@ -1722,11 +1824,11 @@ void CinematicFx::update(const render::Effects& fx, const game::World& w, const 
                 g.mode = kFlash;
                 g.p = p;
                 g.life = 0.05f;
-                g.size0 = g.size1 = 12;
+                g.size0 = g.size1 = 12 * e.scale;
                 g.er = 12, g.eg = 6.5f, g.eb = 2.4f;
                 g.fadeIn = 0;
                 g.fadeOut = 1;
-                add(g);
+                if (e.scale > 0) add(g);
             } else if (e.weapon == WC::Cannon || e.weapon == WC::Artillery) {
                 Part g;  // a glowing shell streak
                 g.mode = kSpark;
@@ -1847,12 +1949,18 @@ void CinematicFx::update(const render::Effects& fx, const game::World& w, const 
     lasting_ = false;
     // Dust behind moving ground vehicles (Settings "Ground dust").
     vehicleDust(fx, w, terr, dt, hidden);
+    // Only the flash follows the animated attachment during a turn or recoil. Never follow a
+    // different unit in a reused slot, an invisible model or a model that has lost its attachment.
+    auto follow = [&](Part& p) {
+        const auto* a = attachment(p.source);
+        return a && !hidden(a->x, a->y) && followVehicleFlash(p.p, p.dir, *a, terr.height(a->x, a->y));
+    };
     // Step.
     const std::size_t n0 = parts_.size();
     for (std::size_t i = 0; i < parts_.size() && i < n0;) {
         Part& p = parts_[i];
         p.age += dt;
-        if (p.age >= p.life || (p.cut > 0 && p.age >= p.cut)) {
+        if (p.age >= p.life || (p.cut > 0 && p.age >= p.cut) || (p.source.unit >= 0 && !follow(p))) {
             parts_[i] = parts_.back();
             parts_.pop_back();
             continue;
@@ -1860,17 +1968,13 @@ void CinematicFx::update(const render::Effects& fx, const game::World& w, const 
         ++i;
         if (p.age < 0 || p.mode == kScorch || p.mode == kRing) continue;
         if (p.landed && p.mode == kSpark && p.ember) continue;  // an ember glowing on the ground
-        const float drag = std::exp(-p.drag * dt);
         // Smoke leans further downwind the higher it has risen (calm near the ground).
         float gh = 0;
         if (p.mode == kPuff) gh = terr.height(p.p.x, p.p.z);
         const float lean = p.mode == kPuff && p.soot > 0 ? std::clamp(0.35f + (p.p.y - gh) / 45.0f, 0.35f, 2.4f) : 1.0f;
         const Vec3 wv = wind_ * (p.wind * lean);
         const Vec3 prev = p.p;
-        p.v = wv + (p.v - wv) * drag;
-        p.v.y += (p.buoy - p.gravity) * dt;
-        p.p += p.v * dt;
-        p.rot += p.vrot * dt;
+        advanceFree(p, dt, wv);
         if (p.mode == kDebris || (p.mode == kSpark && !p.landed)) {
             const float gh = terr.height(p.p.x, p.p.z);
             if (p.p.y < gh + 1) {
@@ -2374,6 +2478,7 @@ void CinematicFx::lifeSignature(const Terrain& terr, const LifeSource& s, float 
 
 void CinematicFx::lights(std::vector<Light>& out) const {
     out.clear();
+    out.insert(out.end(), workLights_.begin(), workLights_.end());
     out.insert(out.end(), beaconLights_.begin(), beaconLights_.end());  // building life (buildingLife)
     for (const Glow& g : glows_) {
         const float t = g.age / g.life;
@@ -2679,10 +2784,215 @@ void CinematicFx::crashImpact(const Terrain& terr, const Wrecks::Hulk& h) {
     wreckDebris(Vec3{x, terr.height(x, y) + 6, y}, h.heavy ? 1 : 0, v0, h.heavy ? 7 : 5, h.rests ? (h.heavy ? 5 : 3) : 0);
 }
 
-void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const render::Effects& fx, const Terrain& terr,
+// Welding is driven by the fingers of the machines, after models have taken
+// their poses. The short-lived arc is rebuilt in place every frame. Only the
+// ejected sparks and smoke outlive the contact. No light between seams.
+void CinematicFx::advanceFree(Part& p, float dt, Vec3 wind) {
+    p.v = wind + (p.v - wind) * std::exp(-p.drag * dt);
+    p.v.y += (p.buoy - p.gravity) * dt;
+    p.p += p.v * dt;
+    p.rot += p.vrot * dt;
+}
+
+void CinematicFx::advanceWorkshops(float dt, const WorkshopTiles& tiles) {
+    dt_ = std::clamp(dt, 0.f, .1f);
+    std::size_t kept = 0;
+    for (auto& p : parts_) {
+        p.age += dt_;
+        if (p.age >= p.life || (p.cut > 0 && p.age >= p.cut)) continue;
+        const auto now = tiles.find(p.workshop);
+        const auto prev = previousTiles_.find(p.workshop);
+        if (now == tiles.end() || prev == previousTiles_.end()) continue;
+        p.p += now->second - prev->second;
+        advanceFree(p, dt_, {});
+        if (p.p.y < 0) continue;
+        parts_[kept++] = p;
+    }
+    parts_.resize(kept);
+    previousTiles_ = tiles;
+}
+
+std::size_t CinematicFx::welding(const Terrain& terrain) {
+    workLights_.clear();
+    for (const auto& w : welds_) {
+        if (w.intensity <= .001f) continue;
+        const Vec3 p = w.point;
+        const float h = w.scale;
+        const float height = p.y - terrain.height(p.x, p.z);
+        if (w.lamp) {
+            const float a = w.intensity * (h < 1 ? 1.65f : 1.f);
+            workLights_.push_back({p.x, p.z, height, 34 * h, 1.22f * a, .99f * a, .72f * a});
+            continue;
+        }
+        // World-space spill. A diffuse blue halo and a much smaller white
+        // contact. A steady beat under the irregular, faster fluctuations.
+        const float k = w.intensity * (.82f + .12f * std::sin(51 * w.time + float(w.key)) +
+                                      .06f * std::sin(89 * w.time - float(w.key)));
+        workLights_.push_back({w.tip.x, w.tip.z, height + 1.24f * h, 15.4f * h, 1.55f * k, 3.42f * k, 6.44f * k});
+        if (dt_ <= 0 || w.dt <= 0) continue;
+        // Sample in seconds, independent of the display rate. Local variation
+        // must never use the game's RNG or disturb distant particle effects.
+        const float rate = h < 1 ? 85.f : 148.f;
+        const int end = int(rate * w.time);
+        const int begin = std::max(0, int((w.time - w.dt) * rate));
+        for (int i = begin; i < end; ++i) {
+            int n = 0;
+            auto random = [&] { return float(ihash(int(w.key), i, ++n, 83) >> 8) * (1.f / 16777216.f); };
+            // A shower forms in bursts as the torch advances. Throw most
+            // droplets forward out of the bay and a few back along the seam.
+            const float burst = .62f + .29f * std::sin(i / rate * 49 + float(w.key));
+            if (random() > burst * w.intensity) continue;
+            const float theta = (random() - .28f) * 2.12f, v = (19.f + 57 * random()) * h;
+            const float lateral = std::sin(theta) * v * ((w.key & 1u) ? -1.f : 1.f);
+            Part s;
+            s.mode = kSpark;
+            s.p = (w.point + w.tip) * .5f;
+            s.workshop = w.key / 2;
+            s.v = w.outward * (std::cos(theta) * v) + Vec3{w.outward.z * lateral, (random() * 51 - 10) * h,
+                                                            -w.outward.x * lateral};
+            s.gravity = 259.f * h;
+            s.drag = 1.08f;
+            // Cool on the metal working deck, which can be above the terrain.
+            const float fall = std::sqrt(s.v.y * s.v.y + 2 * s.gravity * std::max(.04f, s.p.y - w.ground));
+            s.life = std::min(.15f + .26f * random(), (s.v.y + fall) / s.gravity);
+            s.size0 = (.59f + .53f * random()) * (.41f + .59f * h);
+            s.size1 = s.size0 * .47f;
+            s.stretch = .031f + random() * .042f;
+            s.er = 12.8f;
+            s.eg = 2.28f + 3.57f * random();
+            s.eb = .27f + 1.08f * random();
+            s.seed = random();
+            s.fadeIn = 0;
+            s.fadeOut = .56f;
+            add(s);
+            if (random() < .081f) {
+                Part mist;
+                mist.p = w.tip;
+                mist.workshop = w.key / 2;
+                mist.life = .39f + .36f * random();
+                mist.v = w.outward * (2 * h) + Vec3{0, 6.f * h, 0};
+                mist.buoy = 17.f * h;
+                mist.wind = .12f;
+                mist.size0 = 2.2f * h;
+                mist.size1 = 10.1f * h;
+                mist.fadeIn = .18f;
+                mist.fadeOut = .76f;
+                mist.a = .36f;
+                mist.r0 = .45f; mist.g0 = .56f; mist.b0 = .68f;
+                mist.r1 = .45f; mist.g1 = .46f; mist.b1 = .48f;
+                mist.seed = random();
+                add(mist);
+            }
+        }
+    }
+
+    // Frame-local flashes get the normal depth test, haze and shroud. Reuse
+    // the same index order and instance path, then discard them before update.
+    const std::size_t retained = parts_.size();
+    for (const auto& w : welds_) {
+        if (w.lamp || w.intensity <= .001f) continue;
+        Part p;
+        p.id = 0xF0000000u + w.key * 2;
+        p.mode = kFlash;
+        p.p = (w.tip + w.point) * .5f;
+        p.size0 = p.size1 = (3.2f + 8.6f * w.scale);
+        p.a = w.intensity;
+        p.fadeIn = 0;
+        p.er = .14f; p.eg = .42f; p.eb = 1.06f;
+        parts_.push_back(p);
+        ++p.id;
+        p.size0 = p.size1 = (2.4f + 1.9f * std::sin(w.time * 67) + 2.83f * w.scale);
+        p.er = 2.9f; p.eg = 4.77f; p.eb = 7.41f;
+        p.rays = 5.f;
+        p.seed = w.time * .81f;
+        parts_.push_back(p);
+    }
+    return retained;
+}
+
+// Dust shadows (stormedge 2026-12-19; owner recording 2026-12-19: "large black blotches" all over a battle). Each
+// ground-dust puff used to lay a shadow of up to 0.4 alpha as long as it lived; a column of tanks kicks up hundreds of
+// puffs, and their shadows stacked into black blots - each also a grid of up to 8 x 8 instances with 81 terrain look-ups
+// a frame. Now:
+// - faint and short: at most 0.1 alpha, gone by 60 % of the puff's life (the dust thins as it rises and spreads);
+// - bounded darkness: every shadow's alpha is splatted into a 32 px world grid (bilinear); where the sum passes
+//   kAreaCap, every shadow there is scaled by kAreaCap / sum - overlapping shadows read as one soft shade, never a blot
+//   (order independent, continuous as puffs move: no pop);
+// - bounded count: past kMaxShadows a stable hash of the puff's spawn number decides which keep a shadow, with a soft
+//   margin (a shadow fades out as the share kept falls, never switches off);
+// - at most a 3 x 3 grid per shadow on uneven ground (a soft blob needs no finer).
+void CinematicFx::dustShadows(const Frame& f, const Terrain& terr, const Hidden& hidden) {
+    constexpr float kMaxAlpha = 0.1f, kAreaCap = 0.16f, kCell = 32.0f;
+    constexpr int kMaxShadows = 320;
+    shadows_.clear();
+    shadowOf_.assign(parts_.size(), -1);
+    if (f.sun.y <= 0.05f) return;
+    float x0 = 1e9f, z0 = 1e9f, x1 = -1e9f, z1 = -1e9f;
+    for (int i = 0; i < int(parts_.size()); ++i) {
+        const Part& p = parts_[std::size_t(i)];
+        if (p.dust <= 0 || p.age < 0 || hidden(p.p.x, p.p.z)) continue;
+        const float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
+        if (t >= 0.6f) continue;
+        const float size = p.size0 + (p.size1 - p.size0) * (1 - (1 - t) * (1 - t));
+        float a = p.a;
+        if (p.fadeIn > 0) a *= smooth01(t / p.fadeIn);
+        a *= 1 - smooth01((t - 0.15f) / 0.45f);  // (its own, shorter fade: gone by 60 % of the life)
+        a *= render::FxBudget::capAlpha(p.age, p.cut) * (1 - p.clear);
+        // Where the sun ray through the puff's upper part meets the ground (cast away from the sun, so it peeks out on
+        // the side away from the sun), a little wider than the puff, fainter the higher the puff hangs.
+        const float gh0 = terr.height(p.p.x, p.p.z), above = std::max(0.0f, p.p.y - gh0);
+        const float sa = std::min(kMaxAlpha, a * p.dust * 0.25f / (1.0f + above / 40.0f));
+        if (sa < 0.004f) continue;
+        const float k = (above + 0.3f * size) / std::max(0.25f, f.sun.y);
+        const float sx = p.p.x - f.sun.x * k, sz = p.p.z - f.sun.z * k;
+        shadowOf_[std::size_t(i)] = int(shadows_.size());
+        shadows_.push_back({sx, 0, sz, size * (1.15f + above / 60.0f), sa, p.id, i});
+        x0 = std::min(x0, sx), z0 = std::min(z0, sz), x1 = std::max(x1, sx), z1 = std::max(z1, sz);
+    }
+    if (shadows_.empty()) return;
+    // The count cap: keep share `keep` by the spawn number's hash, fading over the last 15 % of it.
+    const float keep = std::min(1.0f, float(kMaxShadows) / float(shadows_.size()));
+    if (keep < 1.0f) {
+        for (DustShadow& sh : shadows_) {
+            const float h = render::FxBudget::hash01(sh.id * 2654435761u + 0x9E3779B9u);
+            sh.a *= 1.0f - smooth01((h - 0.85f * keep) / (0.15f * keep));
+        }
+    }
+    // The area cap: summed alpha in a world grid (bilinear splat), read back at each shadow the same way.
+    const int gw = std::min(256, int((x1 - x0) / kCell) + 3), gh = std::min(256, int((z1 - z0) / kCell) + 3);
+    shadowGrid_.assign(std::size_t(gw) * std::size_t(gh), 0.0f);
+    auto cellOf = [&](const DustShadow& sh, int& cx, int& cz, float& fx, float& fz) {
+        const float gx = std::clamp((sh.x - x0) / kCell + 0.5f, 0.0f, float(gw - 2) + 0.999f);
+        const float gz = std::clamp((sh.z - z0) / kCell + 0.5f, 0.0f, float(gh - 2) + 0.999f);
+        cx = int(gx), cz = int(gz), fx = gx - float(cx), fz = gz - float(cz);
+    };
+    for (const DustShadow& sh : shadows_) {
+        int cx, cz;
+        float fx, fz;
+        cellOf(sh, cx, cz, fx, fz);
+        float* g = &shadowGrid_[std::size_t(cz) * std::size_t(gw) + std::size_t(cx)];
+        g[0] += sh.a * (1 - fx) * (1 - fz), g[1] += sh.a * fx * (1 - fz);
+        g[gw] += sh.a * (1 - fx) * fz, g[gw + 1] += sh.a * fx * fz;
+    }
+    for (DustShadow& sh : shadows_) {
+        int cx, cz;
+        float fx, fz;
+        cellOf(sh, cx, cz, fx, fz);
+        const float* g = &shadowGrid_[std::size_t(cz) * std::size_t(gw) + std::size_t(cx)];
+        const float sum = (g[0] * (1 - fx) + g[1] * fx) * (1 - fz) + (g[gw] * (1 - fx) + g[gw + 1] * fx) * fz;
+        if (sum > kAreaCap) sh.a *= kAreaCap / sum;
+        if (sh.a < 0.002f) shadowOf_[std::size_t(sh.part)] = -1;  // (too faint to matter: not drawn)
+        else sh.y = terr.height(sh.x, sh.z);
+    }
+}
+
+void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const render::Effects* fx, const Terrain& terr,
                           const Hidden& hidden) {
+    const Uint64 prepStart = SDL_GetPerformanceCounter();
     const bool texReady = texUploaded_ || texBuilt_.load(std::memory_order_acquire);
     seeThrough(f);
+    const auto retained = welding(terr);
+    dustShadows(f, terr, hidden);
     // Visible particles: the scene-pass set first (ground marks first, the rest back to front), then the
     // half-resolution set (puffs and big glows, back to front).
     order_.clear();
@@ -2694,7 +3004,7 @@ void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const rende
         if (p.age < 0 || hidden(p.p.x, p.p.z)) continue;
         const float depth = dot(p.p - f.eye, f.forward);
         const bool half = p.mode == kPuff || (p.mode == kFlash && p.rays == 0 && p.size1 >= 20);
-        if (p.dust > 0 && f.sun.y > 0.05f) {
+        if (shadowOf_[std::size_t(i)] >= 0) {
             // Ground dust: its soft shadow on the ground (an instance of its own, drawn with the ground marks).
             order_.push_back({0, depth, p.id, -1 - i});
             ++mainCount_;
@@ -2728,7 +3038,7 @@ void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const rende
     static thread_local std::vector<L> lights;
     static thread_local std::vector<Light> glow;
     lights.clear();
-    for (const auto& l : fx.lights()) {
+    if (fx) for (const auto& l : fx->lights()) {
         const float a = float(l.c >> 24) / 255.0f;
         if (a < 0.05f || l.size < 24 || l.blast) continue;  // blasts: our own glows below
         const float gy = l.y + l.z;
@@ -2754,25 +3064,17 @@ void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const rende
         a *= 1 - smooth01((t - (1 - p.fadeOut)) / std::max(1e-3f, p.fadeOut));
         a *= render::FxBudget::capAlpha(p.age, p.cut) * (1 - p.clear);  // effects intensity
         if (shadow) {
-            // The puff's shadow: where the sun ray through it meets the ground (cast away from the sun), a soft dark
-            // blob a little wider than the puff, fainter the higher the puff hangs (softer, more spread light).
-            // (From the puff's upper part, so the shadow peeks out on the side away from the sun instead of lying
-            // hidden right under it.)
-            const float gh0 = terr.height(p.p.x, p.p.z), above = std::max(0.0f, p.p.y - gh0);
-            const float k = (above + 0.3f * size) / std::max(0.25f, f.sun.y);
-            const float sx = p.p.x - f.sun.x * k, sz = p.p.z - f.sun.z * k;
-            const float gy = terr.height(sx, sz);
-            const float ss = size * (1.15f + above / 60.0f);
-            const float sa = std::min(0.4f, a * p.dust * 0.6f / (1.0f + above / 60.0f));
-            const float vals[kFloats] = {sx, gy, sz, ss,
+            // The puff's shadow (dustShadows: where, how big, how dark).
+            const DustShadow& sh = shadows_[std::size_t(shadowOf_[std::size_t(-1 - ord.idx)])];
+            const float vals[kFloats] = {sh.x, sh.y, sh.z, sh.size,
                                          0, 0, 0, p.rot,
-                                         0, 0, 0, sa,
+                                         0, 0, 0, sh.a,
                                          0, 0, 0, float(kShadow),
-                                         gy, 0, 0, 0,
+                                         sh.y, 0, 0, 0,
                                          0, 0, 0, t,
                                          p.seed, 1, 0, 0,
                                          0, 0, 0, 0};
-            mainCount_ += std::uint32_t(emitGroundMark(vals, terr) - 1);
+            mainCount_ += std::uint32_t(emitGroundMark(vals, terr, 3) - 1);
             continue;
         }
         float heat = p.heatLife > 0 ? std::max(0.0f, 1 - p.age / p.heatLife) : (p.mode == kPuff ? 0.0f : 1.0f);
@@ -2807,6 +3109,8 @@ void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const rende
         const float tc = p.mode == kPuff && p.soot > 0 ? 1 - (1 - t) * (1 - t) : t;
         float cr = p.r0 + (p.r1 - p.r0) * tc, cg = p.g0 + (p.g1 - p.g0) * tc, cb = p.b0 + (p.b1 - p.b0) * tc, soot = p.soot;
         float grain = p.scale;
+        if (p.source.unit >= 0)  // projected length, so a flash viewed head-on stays compact
+            grain = std::hypot(dot(p.dir, f.up), dot(p.dir, f.right));
         if (p.mode == kPuff) {
             if (p.gmix > 0) {  // the ground's dust in the foot of the smoke
                 const float m = p.gmix * std::clamp(1.0f - (p.p.y - gh) / 60.0f, 0.0f, 1.0f);
@@ -2832,10 +3136,13 @@ void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const rende
     // D2K_FX_STATS=1: particles drawn and the screen pixels they cover (mean over 120 frames).
     static const bool stats = std::getenv("D2K_FX_STATS") != nullptr;
     if (stats) {
-        static double px = 0, n = 0, pxHalf = 0, nHalf = 0;
+        static double px = 0, n = 0, pxHalf = 0, nHalf = 0, prepMs = 0;
+        prepMs += double(SDL_GetPerformanceCounter() - prepStart) * 1000.0 / double(SDL_GetPerformanceFrequency());
         static int frames = 0;
         for (std::size_t k = 0; k < order_.size(); ++k) {
-            const Part& p = parts_[std::size_t(order_[k].idx)];
+            const int index = order_[k].idx;
+            // Dust shadows reuse their parent through the negative indices above.
+            const Part& p = parts_[std::size_t(index < 0 ? -1 - index : index)];
             const float t = std::clamp(p.age / p.life, 0.0f, 1.0f);
             const float size = p.size0 + (p.size1 - p.size0) * (1 - (1 - t) * (1 - t));
             const float s = size * f.projScale / std::max(1.0f, dot(p.p - f.eye, f.forward));
@@ -2844,12 +3151,14 @@ void CinematicFx::prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const rende
         n += double(mainCount_);
         nHalf += double(halfCount_);
         if (++frames == 120) {
-            SDL_Log("fx stats: %.0f + %.0f particles (scene pass + half), %.2f + %.2f Mpx quads (full-resolution pixels)", n / 120,
-                    nHalf / 120, px / 120 / 1e6, pxHalf / 120 / 1e6);
-            px = n = pxHalf = nHalf = 0;
+            SDL_Log("fx stats: %.0f + %.0f particles (scene pass + half), %.2f + %.2f Mpx quads (full-resolution pixels), "
+                    "%zu dust shadows, prepare %.2f ms (CPU)", n / 120, nHalf / 120, px / 120 / 1e6, pxHalf / 120 / 1e6,
+                    shadows_.size(), prepMs / 120);
+            px = n = pxHalf = nHalf = prepMs = 0;
             frames = 0;
         }
     }
+    parts_.resize(retained);
     const bool needTex = !texUploaded_ && texReady;
     if (drawn_ == 0 && !needTex) return;
     if (drawn_ > cap_) {

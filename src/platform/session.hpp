@@ -5,10 +5,13 @@
 
 #include "game/replay.hpp"
 #include "game/campaign.hpp"
+#include "game/fog.hpp"
 #include "game/world.hpp"
 #include "game/savegame.hpp"
 #include "game/sound_system.hpp"
 #include "platform/game_data.hpp"
+#include "platform/production_input.hpp"
+#include "platform/ping_gesture.hpp"
 #include "platform/resolution3d.hpp"
 #include "platform/saves.hpp"
 #include "platform/key_bindings_page.hpp"
@@ -18,12 +21,18 @@
 #include "render/control_groups.hpp"
 #include "render/cursor.hpp"
 #include "render/lighting.hpp"
+#include "render/decor_props.hpp"
+#include "render/decor_sprites.hpp"
 #include "render/map_renderer.hpp"
 #include "render/camera_smooth.hpp"
 #include "render/pan_slide.hpp"
 #include "render/scroll_input.hpp"
+#include "render/flyer_fade.hpp"
+#include "render/fog_fade.hpp"
 #include "render/motion.hpp"
 #include "render/order_feedback.hpp"
+#include "render/production_menu.hpp"
+#include "render/producer_shortcuts.hpp"
 #include "render/vehicle_motion.hpp"
 #include "render/weld_fx.hpp"
 #include "render/wildlife.hpp"
@@ -50,8 +59,10 @@ class SpriteCache;
 class Minimap;
 class TextRenderer;
 class Sidebar;
+struct PanelCorner;
 class UiSkin;
 class CommandPanel;
+struct CommandAction;
 class ClassicSidebar;
 class PhoneHud;
 class SceneLights;
@@ -69,6 +80,7 @@ class Renderer3D;
 class ModelRenderer;
 class TerrainBaker;
 class InfantryAtlas;
+class MachineryAtlas;
 }
 
 namespace d2k::platform {
@@ -228,6 +240,10 @@ public:
     // menu, a horizontal swipe on the drawer tab or the drawer opens / closes the drawer).
     enum class TouchZone { Battlefield, Radar, Panel, Hud };
     TouchZone touchZone(float x, float y) const;
+    bool zoomableRadar() const;
+    void touchRadarPan(float x, float y, float dx, float dy);
+    void touchRadarPinch(float factor, float x, float y, float dx, float dy);
+    void cancelRadarDrag();
     // The battlefield's rectangle in window coordinates (the touch buttons sit inside it).
     SDL_FRect touchBattlefield() const;
     bool touchPlacing() const;            // a building / cheat spawn follows the pointer
@@ -272,9 +288,14 @@ public:
     bool gamepadInput() const { return gamepadInput_; }
     // The sidebar while a gamepad is the active device: 0 = as for the mouse, 1 = translucent (the PS1's map focus;
     // Enhanced panel and the classic sidebar alike), 2 = solid (panel focus). Presentation only.
-    void setGamepadSidebar(int mode) { padSidebar_ = mode; }
-    // TV mode (Settings::tvMode, docs/gamepad.md): the Enhanced panel and its text one step (1.25x) larger.
-    void setTvMode(bool on) { tvMode_ = on; }
+    void setGamepadSidebar(int mode, bool panel = false) { padSidebar_ = mode; padPanel_ = panel; }
+    // The ally call wheel. Touch supplies output pixels, a pad supplies a stick direction.
+    bool mapPingsAvailable() const;
+    bool openPingWheel(float x, float y, bool pad);
+    bool padPingOpen() const { return ping_.source == PingSource::Pad; }
+    void movePingWheel(float x, float y);
+    void stepPingWheel(int delta);
+    void finishPingWheel(bool confirm);
     void gamepadCancel();            // B: placement / attack-move / click mode first, else deselect
     void gamepadCycleCursorMode();   // X: normal -> repair -> sell -> normal (PS1 Square)
     void gamepadKeyAction(KeyAction a);  // a KeyAction bound to a button (as its key; AttackMove arms it)
@@ -286,6 +307,9 @@ public:
     // The radar highlighted in the gamepad's panel: the left stick moves the view at the map's scale (full tilt crosses
     // the whole map in about 2 s; at least 3x the normal scroll speed) - owner 2026-12-06: normal speed was too slow.
     void gamepadRadarScroll(float vx, float vy, double dt);
+    void gamepadRadarFocus(bool on);
+    void gamepadRadarZoom(bool in);
+    void gamepadRadarConfirm();
     void gamepadZoom(float factor);  // triggers: around the battlefield's centre (Enhanced / 3D)
     bool gamepadOverObject(float x, float y);  // a unit or building drawn under the point (the cursor slows)
     void gamepadCentreSelection() { centreOnSelection(); }
@@ -307,14 +331,23 @@ public:
     // ringItems), a click on one of them / the starport's PURCHASE through the same dispatch as the panel's mouse click
     // (`mod` = the keyboard modifiers that click would carry: Ctrl = one fewer in the Extended queue), and one slot's
     // icon drawn like the panel's (Graphics: Original: the original strip's icon at the classic scale).
-    std::vector<render::BuildRingItem> gamepadRingItems(render::BuildRingPage p);
+    bool gamepadFieldOrders() const { return fieldOrders(); }
+    float gamepadRingTop() const;
+    render::BuildRingSite gamepadRingFocus(int from, int dir) const;
+    void gamepadMarkProducer(const render::BuildRingSite& site);
+    std::string gamepadProducerTitle(const render::BuildRingSite& site, int unit, std::string& shared) const;
+    bool gamepadCanSetPrimary(const render::BuildRingSite& site, int unit) const;
+    void gamepadSetPrimary(const render::BuildRingSite& site, int unit);
+    std::vector<render::BuildRingItem> gamepadRingItems(render::BuildRingPage p, const render::BuildRingSite& site = {});
     void gamepadRingClick(const render::BuildRingItem& it, int button, SDL_Keymod mod);
     bool gamepadRingPurchase();
+    std::string gamepadStarportStatus() const;
     // RB released over a ready building: its placement starts (the panel's left click on it); false otherwise.
     bool gamepadRingBeginPlacement(const render::BuildRingItem& it);
     SDL_FPoint gamepadRingIconSize() const;  // output pixels
     void gamepadDrawRingIcon(const SDL_FRect& rc, const render::BuildRingItem& it, bool hot);
     std::string gamepadRingName(const render::BuildRingItem& it) const;  // UTF-8
+    std::string gamepadRingCost(const render::BuildRingItem& it) const;
     int gamepadCredits() const;
 
     // Phone layout (Settings::touchLayout; render/phone_hud.hpp, docs/ios.md "Phone layout"):
@@ -360,15 +393,20 @@ private:
     bool touchInput_ = false;
     bool gamepadInput_ = false;
     int padSidebar_ = 0;  // setGamepadSidebar
-    bool tvMode_ = false;
+    bool padPanel_ = false;  // Y opens the full list even in Field orders
     SDL_Texture* padSideTex_ = nullptr;  // Original: the map under the sidebar column (translucent sidebar)
     int lastBuildType_ = -1;
+    render::BuildRingSite lastFactory_;
     bool lastBuildBuilding_ = false;
     // Phone layout state (render/phone_hud.hpp).
     bool phoneWanted(int ptW, int ptH) const;
     void layoutPhone(int ptW, int ptH);
     void renderPhoneUi(game::World& world);
-    bool phoneMouseDown(float x, float y, int button);  // true when the HUD took the press
+    void veteranInfo(const game::Unit* hover, float messageBottom);
+    int veteranFocus_ = -1;
+    std::uint32_t veteranBorn_ = 0;
+    Uint64 veteranSince_ = 0;
+    bool phoneMouseDown(float x, float y, int button, BuildInput input);  // true when the HUD took the press
     void phoneSidebarAction(int kind);                   // auto-close the drawer while placing / targeting
     bool sidebarLive(float x, float y) const;            // the sidebar is drawn (phone: drawer open) and under (x, y)
     void saveQuickBuild();
@@ -425,11 +463,15 @@ private:
     bool unitInScreenBox(const game::Unit& u, float x0, float y0, float x1, float y1) const;
     bool classicUi() const { return appliedGraphics_ == Settings::Graphics::Original && classic_ != nullptr; }
     bool handleClassicEvent(SDL_Event& e);  // Original UI input; translates map events to map coords
-    void classicAction(const render::ClassicAction& a);
+    void classicAction(const render::ClassicAction& a, BuildInput input);
+    bool buildingIconClick(int type, bool cancel, BuildInput input = {});
     // A unit icon click from either sidebar: the original pick / cancel orders, or with
     // Settings::productionQueue Extended the counted queue (re/notes/economy.md §10).
-    void unitIconClick(int type, bool cancel);
-    void sidebarAction(const render::SidebarAction& act);  // the Enhanced panel's click result (mouse, build ring)
+    void unitIconClick(int type, bool cancel, int target, BuildInput input = {});
+    void sidebarAction(const render::SidebarAction& act, int target = game::kNoIndex, BuildInput input = {});
+    void commandAction(const render::CommandAction& action);
+    void repairGroup(game::RepairGroup group, const SDL_FRect* box = nullptr);
+    bool repairBoxEnabled() const { return cursorMode_ == 2 && (!originalControls() || touchInput_ || gamepadInput_); }
     void classicMapClick(float mx, float my);  // repair / sell / weapon-target cursor modes
     void drawPlacement(const game::World& world);
     void unitResponse(bool order);
@@ -459,8 +501,13 @@ private:
 
     std::pair<int, int> placementTile(float sx, float sy) const;
     bool centreFromMinimap(float sx, float sy);
+    SDL_FRect radarToolRect(int button) const;
+    int radarToolAt(float x, float y) const;
+    void drawRadarTools();
+    bool handleRadarEvent(const SDL_Event& e);
     bool minimapPoint(float sx, float sy, float& wx, float& wy) const;  // minimapLive + inside the minimap
     // The radar works (World::radarActive): the radar shows objects and takes orders.
+    void updateMinimap(const game::World& world, int side, bool blank);
     bool radarOn() const;
     // The radar box moves the camera: a working radar, or Settings::minimapNav ("Minimap without
     // radar: Navigate", not original) - then the terrain alone is shown and orders stay radar-only.
@@ -474,8 +521,14 @@ private:
     // Places the 3D view so the ground point under the visible battlefield's centre is (wx, wy),
     // keeping zoom / yaw / tilt (2D: cam_ centred on it, as before).
     void centreViewOn(float wx, float wy);
-    // Enhanced: (x, y) is over a UI panel (right-hand panel, top plates, selection panel).
-    bool overUi(float x, float y) const;
+    // The compact column always reserves camera clearance at the map edge.
+    // Below short build lists, pointer input can also use the extra rendered strip.
+    bool compactSidebar_ = false;
+    bool fieldOrders() const { return compactSidebar_ && settings_.fieldOrders() && !padPanel_; }
+    int mapInputWidth() const { return compactSidebar_ ? outW_ : viewW_; }
+    bool inMapColumn(float x, float y) const { return x < mapInputWidth() && !productionMenu_.contains(x, y) && (!compactSidebar_ || !overUi(x, y)); }
+    render::PanelCorner panelWorldCorner() const;  // 2D box selection
+    bool overUi(float x, float y) const;  // Enhanced panels and top plates
     // Control group 1..10: select its units, or (assign) make the selection the group.
     void controlGroup(int grp, bool assign, bool add = false);  // add: Shift (Modern) - keep the selection
     void syncUiArt();
@@ -526,6 +579,12 @@ private:
     std::unique_ptr<render::ArtPack> uiArtPack_;
     std::string appliedUiPack_ = "-";
     std::unique_ptr<render::TileAtlas> atlas_;
+    // Decoration props (docs/decoration-props.md): the map's props with art (syncTerrain), their 2D sprites.
+    render::decor::Layer decor_;
+    std::unique_ptr<render::decor::Sprites> decorSprites_;
+    int decorMode_ = -1;  // 0 none (Original / off), 1 Enhanced 2D sprites, 2 3D models
+    const game::World* decorWorld_ = nullptr;
+    void syncDecor(bool enhanced, bool flat);
     std::unique_ptr<render::SpriteCache> sprites_;
     std::unique_ptr<render::MapRenderer> mapRenderer_;
     std::unique_ptr<render::Minimap> minimap_;
@@ -536,6 +595,13 @@ private:
     std::unique_ptr<render::CommandPanel> command_;
     std::unique_ptr<render::SpriteCache> iconSprites_;
     std::unique_ptr<render::Sidebar> sidebar_;
+    render::ProductionMenu productionMenu_;
+    render::ProducerStrip producers_;
+    SDL_FRect productionFootprint(const game::Building& b);
+    void drawProductionMenu();
+    // The one-time Field orders hint (Settings::fieldOrdersHintShown): the first game a player starts with Field orders.
+    void drawFieldOrdersHint();
+    bool fieldHintHit(float x, float y) const;
     std::unique_ptr<render::SpriteCache> uiSprites_;
     std::unique_ptr<render::ClassicSidebar> classic_;
     Settings::Graphics appliedGraphics_ = Settings::Graphics::Original;
@@ -558,6 +624,10 @@ private:
     // The art-pack folders behind the 3D choices (file system scans: looked up when the choice changes, not
     // every frame - a pack installed during a game is picked up by the next game).
     std::string modelPackKey_, modelPackPath_, modelOverlayPath_;
+    std::string modelPrevKey_, modelPreviousPath_;  // Settings::modelVersion = Previous: the models-previous pack
+    bool modelPrevWanted_ = false;
+    std::string atlasPrevious_, prev2dPath_;
+    bool prev2dKnown_ = false;  // the previous pack the Enhanced 2D model atlases were made with ("" = none)
     std::string threeDPackFor_, threeDPackName_;
     bool threeDPackKnown_ = false;
     std::unique_ptr<render3d::Renderer3D> r3d_;
@@ -577,6 +647,8 @@ private:
     // Enhanced "Terrain: Designed" (render3d/terrain_bake.*): the baked terrain chunks.
     std::unique_ptr<render3d::TerrainBaker> baker_;
     std::unique_ptr<render3d::InfantryAtlas> infantryAtlas_;
+    std::unique_ptr<render3d::MachineryAtlas> machineryAtlas_;
+    int machineryAtlasSamples_ = 0;
     int infantryAtlasSamples_ = 0;  // 0 until we try the current pack and quality
     bool bakerFailed_ = false;
     // Time of day / Modern lighting (render/lighting.hpp; Enhanced / 3D only): this frame's light,
@@ -587,7 +659,8 @@ private:
     std::unique_ptr<render::Bloom> bloom_;
     std::unique_ptr<render::Hdr> hdr_;  // the HDR tone map (Settings::hdr; render/hdr.*)
     render::Hdr* hdrIfOn();             // hdr_ when HDR rendering is on and available, else nullptr
-    bool prepareLighting(const game::World& w, bool threeD, const float view[4]);
+    bool prepareLighting(const game::World& w, double& seconds);
+    void prepareLamps(const game::World& w, double seconds, bool threeD, const float view[4]);
     std::string appliedTerrainKey_;
     float camYaw_ = 0, camTilt_ = 0.7f;
     bool tiltAbsolute_ = false;  // a scripted / explicit tilt: Tilt with zoom does not apply
@@ -641,6 +714,15 @@ private:
     bool attackMoveHeld() const;
     bool attackMoveActive() const;
     bool attackMoveClick(float wx, float wy);
+    // Shift-queued orders (not original; game/order_queue.cpp): Modern controls (mouse) + Settings::shiftQueue + Shift
+    // held. queueOrdersFrom / queueOrdersEnd bracket an order click: the unit orders it queued become list steps.
+    bool shiftQueueHeld() const;
+    std::size_t queueOrdersFrom() const;
+    void queueOrdersEnd(std::size_t from, bool queue);
+    // Target lines (not original; render/target_lines.hpp; Settings::targetLines, Enhanced / 3D): drawn for the
+    // selected units; full strength while Shift is held or a unit has a list, else for a moment after an order.
+    Uint64 targetLinesOrderNs_ = 0;  // when the last order was given (the lines fade after it)
+    void drawTargetLines(const std::function<bool(float, float, float&, float&)>& toScreen, float zoom);
     int playerSide_ = 0;  // the local viewer's side (multiplayer: one of the human sides)
     // Lobby rules (docs/multiplayer.md): a multiplayer game takes every option that changes the
     // simulation from its start (GameStart::mp / World::mpRules), never from this machine's
@@ -684,8 +766,28 @@ private:
         float x = 0, y = 0;  // map pixels
         int player = 0;
         Uint64 since = 0;
+        net::PingMark mark{};
     };
     std::vector<NetPing> netPings_;
+    enum class PingSource { None, Key, Alt, Pad, Touch };
+    struct PingGesture {
+        PingSource source = PingSource::None;
+        SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
+        Uint64 since = 0;
+        float x = 0, y = 0;  // press in output pixels
+        bool radar = false, drawing = false, dragged = false;
+        net::PingPoint anchor{};
+        net::PingKind choice = net::PingKind::Point;
+        ping::Stroke stroke;
+    } ping_;
+    Uint64 lastPingSound_ = 0;
+    bool handlePingEvent(const SDL_Event& ev);
+    bool pingTarget(float x, float y, net::PingPoint& point, bool& radar) const;
+    bool startPing(PingSource source, float x, float y, SDL_Scancode key = SDL_SCANCODE_UNKNOWN);
+    void drawPingWheel(Ui& ui);
+    void showPing(NetPing p);
+    void drawPingMarks(Ui* ui, const std::function<bool(float, float, float&, float&)>& project, float scale);
+
     struct NetButton {
         SDL_FRect r{};
         int action = 0;  // 1 drop player, 2 resume, 3 pause
@@ -733,7 +835,7 @@ private:
     SDL_Color pingColour(int player) const;
     std::string pingName(int player) const;
     void updatePartners();
-    void coopPing(float wx, float wy);
+    void coopPing(float wx, float wy, const net::PingMark& mark = {});
     bool coopRadarPoint(float sx, float sy, float& wx, float& wy) const;  // the minimap / the original radar under a screen point
     void drawPartnerPlacements(Ui& ui, const game::World& world);
     void drawPartnerPings(Ui& ui, const std::function<bool(float, float, float&, float&)>& toScreen, float zoom);
@@ -765,6 +867,12 @@ private:
     bool touchAttackMoveRule() const { return mpGame() ? ruleAttackMove() : true; }
     // Attack-move usable now: the rule, or an armed touch Attack-move under touchAttackMoveRule.
     bool attackMoveAllowed() const { return ruleAttackMove() || (touchInput_ && touchAttackMoveRule()); }
+    // Modern mouse controls with "Attack-move confirm: Right click" (Settings::attackMoveConfirm; Slon, Discord 2026-12-18):
+    // the attack-move (A then a click, or A held) is given by a right click (Shift: queued) and a left click cancels the
+    // armed mode, like every other Modern order. Original controls, touch and gamepad (originalControls()) keep the left click.
+    bool attackMoveOnRight() const {
+        return !originalControls() && settings_.attackMoveConfirm == Settings::AttackMoveConfirm::RightClick;
+    }
     bool ruleCheats() const;
     bool ruleTacticalPause() const;
     int ruleTicksPerSecond() const;
@@ -786,6 +894,9 @@ private:
     double demoClickT_ = 0;
     // (mutable: the const picking helpers move the units to their drawn positions for a moment)
     mutable render::MotionInterpolator motion_;
+    double flyerFadeClock_ = 0;
+    render::FlyerFade flyerFade_;
+    render::FogFade fogFade_;  // fog of war: enemy units / buildings fading in and out of sight (render/fog_fade.hpp)  // large maps: flights fade in / out (render/flyer_fade.hpp), stepped per drawn frame
     render::SmoothDrive drive_;  // Smooth driving (Settings::smoothDriving): drawn vehicle paths / facings
     // Smooth camera (Settings::smoothCamera; render/camera_smooth.hpp): inertia, eased zoom, glides.
     render::CameraSmoother camSmooth_;
@@ -805,6 +916,14 @@ private:
     // what is on screen is what gets selected (Enhanced / 3D).
     struct DrawnScope;
     bool pickDrawn() const { return appliedGraphics_ != Settings::Graphics::Original && settings_.smoothMotion; }
+    // Fog of war (not original; game/fog.hpp, docs/fog-of-war.md): the viewer's sight of the last drawn frame, applied
+    // to the World for each frame's draw only. On: a multiplayer game's lobby rule, else Settings::fogOfWar.
+    game::FogOfWar fog_;
+    bool fogDemo_ = false;  // D2K_FOG_DEMO
+    bool fogOfWarOn() const;
+    // What the fog of war hides at map pixel (wx, wy): an enemy unit out of sight, or an enemy building never seen as
+    // it is. A click there acts as on the shroud (a move order; nothing selected, nothing targeted).
+    bool fogHidesAt(int wx, int wy) const;
     void applyCameraSmoothing(double dt, float wantX, float wantY);
     void applyDemoInput(double dt);  // D2K_DEMO_INPUT (recordings, debug)
     double demoInputT_ = 0;
@@ -843,17 +962,26 @@ private:
     SDL_FRect minimapArea_{};
     // Mouse interaction state: left = select (click or box), right = order (click) or pan (drag).
     bool dragging_ = false, rightMoved_ = false, leftDown_ = false, minimapDrag_ = false;
+    bool repairDrag_ = false;  // the wrench owned this left press, even if its mode is cancelled mid-drag
     float rightPressX_ = 0, rightPressY_ = 0;  // where the right button went down (click vs drag tolerance)
     float leftX_ = 0, leftY_ = 0, mouseX_ = -10000, mouseY_ = -10000;  // map coordinates (below mapTop_)
     float leftWX_ = 0, leftWY_ = 0;  // the selection box start on the ground (world px; refreshBoxAnchor)
     bool paused_ = false;
     bool testRestart_ = false;     // D2K_TEST_RESTART (renderFrame)
+    Settings rulesRef_;            // the rules the running game uses (createWorld; the pause options tag differing rows)
+    bool loadedFromSave_ = false;  // applySave ran: Restart keeps the save's rules
     bool restartPending_ = false;  // requestRestart()
     bool tacticalPaused_ = false;  // Settings::tacticalPause: the battle stopped, input live (tacticallyPaused)
     void drawTacticalPauseMark(float cx, float y, float scale);  // the "PAUSED" mark centred on cx
     // "Show last enemies" (not original; Settings::showLastEnemies, World::lastEnemyUnits; presentation only): the last
     // few units of computer sides without buildings, refreshed once per frame (empty when off / in a menu / game over).
     std::vector<game::World::LastEnemyUnit> lastEnemies_;
+    // The Field orders hint: Pending until the first frame decides; Shown until clicked, a building of the player's is
+    // selected or 40 s pass; D2K_FIELD_HINT=1 shows it in any run (check shots).
+    enum class FieldHint { Pending, Shown, Done };
+    FieldHint fieldHint_ = FieldHint::Pending;
+    Uint64 fieldHintSince_ = 0;
+    SDL_FRect fieldHintRect_{};
     bool lastEnemiesDemo_ = false;  // D2K_LAST_ENEMIES_DEMO (check shots): shown whatever the setting
     float lastEnemyPulse() const;   // 0..1 (D2K_LAST_ENEMIES_PHASE fixes it for shots)
     // Over the battlefield (map viewport coordinates, `area` = the visible part): a pulsing ring on each visible one and,

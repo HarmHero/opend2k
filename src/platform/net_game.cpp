@@ -9,6 +9,7 @@
 #include "formats/content_transfer.hpp"
 #include "formats/io.hpp"
 #include "formats/language.hpp"
+#include "formats/map.hpp"
 #include "formats/mission_ini.hpp"
 #include "game/coop.hpp"
 #include "platform/community_menu.hpp"
@@ -100,6 +101,8 @@ std::uint32_t parseMpRules(const std::string& list) {
         const std::string k = list.substr(p, q - p);
         if (k == "modern") v |= r::kModernMovement;
         else if (k == "infantry-turns") v |= r::kInfantryTurns;
+        else if (k == "factory-queues") v |= r::kFactoryQueues;
+        else if (k == "veterancy") v |= r::kVeterancy;
         else if (k == "unlimited-units") v |= r::kUnlimitedUnits;
         else if (k == "rally") v |= r::kRallyPoints;
         else if (k == "queue") v |= r::kExtendedQueue;
@@ -112,6 +115,14 @@ std::uint32_t parseMpRules(const std::string& list) {
         else if (k == "ignore-harvesters") v |= r::kIgnoreLastHarvesters;
         else if (k == "worms-eat-thumpers") v |= r::kWormsEatThumpers;
         else if (k == "free-harvester") v |= r::kFreeHarvester;
+        else if (k == "no-decay") v |= r::kNoBuildingDecay;
+        else if (k == "fire-on-move") v |= r::kFireOnTheMove;
+        else if (k == "no-mp-units") v |= r::kNoMpOnlyUnits;
+        else if (k == "idle-harvesters") v |= r::kIdleHarvesters;
+        else if (k == "shared-starts") v |= r::kSharedStarts;
+        else if (k == "fog") v |= r::kFogOfWar;
+        else if (k == "push-infantry") {}  // (the second rules word: parseMpRules2)
+        else if (k.rfind("build-speed=", 0) == 0) v = r::withBuildSpeed(v, std::atoi(k.c_str() + 12));  // 100 / 150 / 200 / 300
         else if (k.rfind("transfers=", 0) == 0) {  // transfers=off|units|all ("Transfers to allies")
             const std::string n = k.substr(10);
             v = r::withTransfers(v, n == "all" ? r::kTransfersAll : n == "units" ? r::kTransfersUnits : r::kTransfersOff);
@@ -132,6 +143,17 @@ std::uint32_t parseMpRules(const std::string& list) {
 }
 
 
+std::uint32_t parseMpRules2(const std::string& list) {
+    std::uint32_t v = 0;
+    std::size_t p = 0;
+    while (p <= list.size()) {
+        const std::size_t q = std::min(list.find(',', p), list.size());
+        if (list.compare(p, q - p, "push-infantry") == 0) v |= game::mp_rules2::kPushInfantry;
+        p = q + 1;
+    }
+    return v;
+}
+
 GameStart gameStartOf(const game::MpStart& m) {
     GameStart g;
     g.map = m.campaign() ? m.mission : m.map;
@@ -143,11 +165,14 @@ GameStart gameStartOf(const game::MpStart& m) {
     g.sk.techLevel = m.techLevel;
     g.sk.startingCredits = m.startingCredits;
     g.sk.unitCount = m.unitCount;
+    g.readyBasesRule = m.campaign() ? 0 : m.readyBases;
     g.sk.worms = m.worms;
     g.sk.difficulty = m.difficulty;
     g.sk.crates = m.crates;
     g.movement = (m.rules & game::mp_rules::kModernMovement) ? 1 : 0;
     g.infantryTurnsRule = (m.rules & game::mp_rules::kInfantryTurns) ? 1 : 0;
+    g.factoryQueuesRule = (m.rules & game::mp_rules::kFactoryQueues) ? 1 : 0;
+    g.veterancyRule = (m.rules & game::mp_rules::kVeterancy) ? 1 : 0;
     g.starportRetryRule = (m.rules & game::mp_rules::kStarportRetry) ? 1 : 0;
     g.buildTopRowRule = (m.rules & game::mp_rules::kBuildTopRow) ? 1 : 0;
     g.modernAiRule = (m.rules & game::mp_rules::kModernAi) ? 1 : 0;
@@ -156,6 +181,13 @@ GameStart gameStartOf(const game::MpStart& m) {
     g.lastEnemiesRule = (m.rules & game::mp_rules::kIgnoreLastHarvesters) ? 1 : 0;
     g.thumperRule = (m.rules & game::mp_rules::kWormsEatThumpers) ? 1 : 0;
     g.freeHarvesterRule = (m.rules & game::mp_rules::kFreeHarvester) ? 1 : 0;
+    g.decayRule = (m.rules & game::mp_rules::kNoBuildingDecay) ? 1 : 0;
+    g.fireMoveRule = (m.rules & game::mp_rules::kFireOnTheMove) ? 1 : 0;
+    g.buildSpeedRule = game::mp_rules::buildSpeedOf(m.rules);
+    g.mpUnitsRule = (m.rules & game::mp_rules::kNoMpOnlyUnits) ? 1 : 0;
+    g.idleHarvestersRule = (m.rules & game::mp_rules::kIdleHarvesters) ? 1 : 0;
+    g.sharedStartsRule = (m.rules & game::mp_rules::kSharedStarts) ? 1 : 0;
+    g.pushInfantryRule = (m.rules2 & game::mp_rules2::kPushInfantry) ? 1 : 0;
     // The 1998 CD's data: the rules the fingerprint was made of (formats::rulesFingerprint; equal on every peer).
     g.cdRules106Rule = formats::installedDataIsCd() && formats::cdRules106() ? 1 : 0;
     g.mp = m;
@@ -170,16 +202,18 @@ std::unique_ptr<game::World> makeMpWorld(const GameData& g, const game::MpStart&
         return std::make_unique<game::World>(g.map, g.mission, g.tileAtr, g.tileData, rules, game::skirmishSetupOf(m, techPos));
     }
     rules.unlimitedObjects = (m.rules & game::mp_rules::kUnlimitedUnits) != 0;
+    rules.concreteNotNeeded = (m.rules & game::mp_rules::kNoBuildingDecay) != 0;  // before the mission's buildings spawn
     auto w = std::make_unique<game::World>(g.map, g.mission, g.tileAtr, g.tileData, rules, m.missionSide, -1, std::clamp(m.difficulty, 0, 2));
     game::applyMpCampaign(*w, m, g.haveTechPos ? &g.techPos : nullptr);
     return w;
 }
 
-CoopMissionInfo coopMissionInfo(const std::string& dataDir, const std::string& map) {
+CoopMissionInfo coopMissionInfo(const std::string& dataDir, const std::string& map, const std::string& overlay) {
     CoopMissionInfo out;
     try {
         GameStart st;
         st.map = map;
+        st.contentOverlay = overlay;
         const GameData g = loadGameData(dataDir, st);
         const int own = g.playerSide & 7;
         const game::World w(g.map, g.mission, g.tileAtr, g.tileData, rulesOf(g), own, -1, 1);
@@ -346,13 +380,20 @@ net::LobbySettings lobbySettingsFrom(const Options& o, const Settings& s, const 
     t.map = o.map.empty() ? Options::kDefaultMap : o.map;
     t.mapTitle = t.map;
     t.maxPlayers = 8;
+    if (const auto path = formats::findDataMap(dataDir, t.map); !path.empty()) {
+        const auto info = formats::inspectMap(path);
+        t.startCount = info.starts;
+        t.mapSide = std::max(info.width, info.height);
+    }
     t.techLevel = s.skirmishTech;
     t.credits = static_cast<std::uint32_t>(s.skirmishCredits);
     t.unitCount = s.skirmishUnits;
+    t.readyBases = o.readyBases >= 0 ? o.readyBases : s.skirmishKit;
     t.worms = s.skirmishWorms;
     t.difficulty = s.skirmishDifficulty;
     t.crates = s.skirmishCrates;
     t.rules = o.mpRulesSet ? parseMpRules(o.mpRules) : lobbyRulesOf(s);
+    t.rules2 = o.mpRulesSet ? parseMpRules2(o.mpRules) : lobbyRules2Of(s);
     t.gameSpeed = s.gameSpeed;
     if (o.mpDelay >= 0) {  // a fixed input delay for the whole game
         t.inputDelay = std::max(1, o.mpDelay);
@@ -381,9 +422,11 @@ net::LobbySettings lobbySettingsFrom(const Options& o, const Settings& s, const 
             t.coopMode = game::CoopMode::Shared;
         }
     }
-    if (!o.mpRulesSet)  // "Transfers to allies": Units + credits in co-op, off in versus (--mp-rules transfers=... sets it)
+    if (!o.mpRulesSet) {  // "Transfers to allies": Units + credits in co-op, off in versus (--mp-rules transfers=... sets it)
         t.rules = game::mp_rules::withTransfers(t.rules, t.mode == net::LobbyMode::Versus ? game::mp_rules::kTransfersOff
                                                                                        : game::mp_rules::kTransfersAll);
+        if (t.mode == net::LobbyMode::Versus) t.rules |= game::mp_rules::kFogOfWar;  // "Fog of war": on in versus (--mp-rules fog)
+    }
     return t;
 }
 
@@ -533,10 +576,23 @@ const net::LobbyState& NetConnect::lobby() const { return host_ ? host_->state()
 int NetConnect::myRow() const { return host_ ? 0 : join_->you(); }
 bool NetConnect::inLobby() const { return host_ || (join_ && join_->state() == net::LobbyClient::State::InLobby); }
 
-void NetConnect::attachContent(const std::string& dataDir) {
+void NetConnect::attachContent(const std::string& dataDir, std::vector<HostMap> packages) {
     dataDir_ = dataDir;
     if (host_) {
-        host_->setContentResolver([this](const net::LobbySettings& set) { return mpContentHash(dataDir_, set); });
+        // The resolver is held by the lobby. Own a snapshot so closing the
+        // menu cannot leave references to its list or grant new folders.
+        host_->setContentResolver([this, allowed = std::move(packages)](const net::LobbySettings& set) {
+            lobbyContentOverlay_.clear();
+            const bool mission = set.mode == net::LobbyMode::CoopCampaign;
+            const auto& file = mission ? set.mission : set.map;
+            for (const auto& item : allowed) {
+                if (item.mission != mission || item.file != file) continue;
+                lobbyContentOverlay_ = item.folder;
+                const auto manifest = mpContent(dataDir_, mission, file, set.campaignId, item.folder);
+                return item.matches(manifest) ? manifest.lobbyHash() : std::uint64_t(0);
+            }
+            return mpContentHash(dataDir_, set);
+        });
         host_->setTransferHandler([this](int peer, net::MsgType type, std::span<const std::uint8_t> d) { onHostTransfer(peer, type, d); });
     }
     if (join_) {
@@ -757,7 +813,9 @@ void NetConnect::pollTransfers(std::uint64_t nowMs) {
                 if (avail == net::XferAvail::Refused) SDL_Log("mp: the saved game cannot be sent: %s", offer_.refusal.c_str());
             } else if (offerFp_ != 0 && !dataDir_.empty() && !set.loading()) {
                 const bool mission = set.mode == net::LobbyMode::CoopCampaign;
-                offer_ = formats::transferManifestOf(mpContent(dataDir_, mission, mission ? set.mission : set.map, set.campaignId), dataDir_, offerFp_);
+                auto content = mpContent(dataDir_, mission, mission ? set.mission : set.map, set.campaignId, lobbyContentOverlay_);
+                if (!lobbyContentOverlay_.empty() && content.lobbyHash() != offerFp_) content.complete = false;
+                offer_ = formats::transferManifestOf(content, dataDir_, offerFp_);
                 avail = offer_.refusal.empty() ? net::XferAvail::Offer : offer_.nothingToSend ? net::XferAvail::Nothing : net::XferAvail::Refused;
                 bytes = offer_.sendBytes();
                 if (avail == net::XferAvail::Refused) SDL_Log("mp: the files of this choice cannot be sent: %s", offer_.refusal.c_str());
@@ -832,6 +890,12 @@ bool NetConnect::hostStart(const std::string& dataDir, std::uint32_t seed) {
     if (!host_ || host_->started()) return false;
     const game::MpStart probe = net::startFromLobby(host_->state(), 1);
     if (!seed) seed = static_cast<std::uint32_t>(std::time(nullptr) ^ (steadyMs() << 8));
+    if (!lobbyContentOverlay_.empty() && !host_->state().set.loading()) {
+        const auto& file = probe.campaign() ? probe.mission : probe.map;
+        const auto hash = mpContent(dataDir, probe.campaign(), file, probe.campaignId, lobbyContentOverlay_).lobbyHash();
+        if (!hash || hash != host_->state().set.contentHash) return false;
+        return host_->start(seed, hash);
+    }
     return host_->start(seed, mpDataHash(dataDir, probe));
 }
 
@@ -871,10 +935,12 @@ bool NetConnect::hostLoad(const std::string& path, std::string& error) {
     t.techLevel = m.techLevel;
     t.credits = m.startingCredits;
     t.unitCount = m.unitCount;
+    t.readyBases = m.campaign() ? 0 : m.readyBases;
     t.worms = m.worms;
     t.difficulty = m.difficulty;
     t.crates = m.crates;
     t.rules = m.rules;
+    t.rules2 = m.rules2;
     t.gameSpeed = m.gameSpeed;
     t.inputDelay = static_cast<int>(m.inputDelay);
     t.adaptiveDelay = m.adaptiveDelay;
@@ -885,6 +951,7 @@ bool NetConnect::hostLoad(const std::string& path, std::string& error) {
     t.pauseOrders = m.pauseOrders;
     t.dayNight = m.dayNight;
     t.saveHash = e.contentHash;
+    lobbyContentOverlay_.clear();
     t.saveTitle = e.meta.name.empty() ? e.file : e.meta.name;
     t.saveTick = m.startTick;
     t.saveSeats = net::savedSeatsOf(m);
@@ -1269,7 +1336,14 @@ int runMpHeadless(const Options& o, const Settings& s, const std::string& dataDi
             bool compared = true;
             for (int p = 0; p < start.humanCount(); ++p)
                 if (p != ns.localPlayer() && !ns.leftGame(p) && ns.received(p) < endTick) compared = false;
-            if ((ns.peersHave(endTick) && compared && now - doneAt > 1000) || now - doneAt > 5000) {
+            // The headless simulation can finish while the transport is still
+            // testing a direct route. Keep polling for the final path summary
+            // within the existing five-second limit, without advancing the game.
+            bool probing = false;
+            if (const auto* online = game->online)
+                for (int p = 0; p < online->peerCount(); ++p)
+                    if (online->path(p) == net::InternetTransport::Path::Pending) probing = true;
+            if ((!probing && ns.peersHave(endTick) && compared && now - doneAt > 1000) || now - doneAt > 5000) {
                 // Co-op own base: how many buildings player 2's side has (its MCV deployed: >= 1).
                 const int partner = start.coopPartnerSide();
                 int partnerBuildings = -1;

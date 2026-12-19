@@ -11,6 +11,8 @@ std::uint32_t lobbyRulesOf(const Settings& s) {
     std::uint32_t v = 0;
     if (s.modernMovement) v |= r::kModernMovement;
     if (s.newGameInfantryTurns()) v |= r::kInfantryTurns;
+    if (s.factoryQueues) v |= r::kFactoryQueues;
+    if (s.newGameVeterancy()) v |= r::kVeterancy;
     if (s.starportRetry) v |= r::kStarportRetry;
     if (s.buildTopRow) v |= r::kBuildTopRow;
     if (s.modernAi) v |= r::kModernAi;
@@ -19,6 +21,12 @@ std::uint32_t lobbyRulesOf(const Settings& s) {
     if (s.ignoreLastHarvesters) v |= r::kIgnoreLastHarvesters;
     if (s.wormsEatThumpers) v |= r::kWormsEatThumpers;
     if (s.freeHarvester) v |= r::kFreeHarvester;
+    if (s.noBuildingDecay) v |= r::kNoBuildingDecay;
+    if (s.fireOnTheMove) v |= r::kFireOnTheMove;
+    if (s.noMpOnlyUnits) v |= r::kNoMpOnlyUnits;
+    if (s.idleHarvesters) v |= r::kIdleHarvesters;
+    if (s.sharedStarts) v |= r::kSharedStarts;
+    v = r::withBuildSpeed(v, s.buildSpeed);
     v = r::withEnemyStrength(v, s.coopEnemyStrength);  // (co-op lobbies only; versus ignores it)
     if (s.unlimitedUnits) v |= r::kUnlimitedUnits;
     if (s.rallyPoints) v |= r::kRallyPoints;
@@ -26,6 +34,12 @@ std::uint32_t lobbyRulesOf(const Settings& s) {
     if (s.attackMove) v |= r::kAttackMove;
     if (s.unlimitedOrders) v |= r::kUnlimitedOrders;
     if (s.tacticalPause) v |= r::kTacticalPause;
+    return v;
+}
+
+std::uint32_t lobbyRules2Of(const Settings& s) {
+    std::uint32_t v = 0;
+    if (s.pushInfantry) v |= game::mp_rules2::kPushInfantry;
     return v;
 }
 
@@ -40,8 +54,9 @@ game::MpStart hotSeatStart(const GameStart& base, const std::vector<int>& player
         p.name = "Player " + std::to_string(k + 1);
         p.side = std::clamp(players[k], 0, game::kMaxSides - 1);
         p.house = (base.sk.playerHouse + p.side) % 3;
-        static constexpr int kColours[6] = {0, 1, 2, 3, 5, 6};  // (4 and 7: colours the AI skips too)
-        p.color = (p.side == 0 ? base.sk.playerColor : kColours[p.side % 6]) & 7;
+        // (4 and 7, the colours the AI skips, last: the 7th and 8th side of an 8-player game)
+        static constexpr int kColours[8] = {0, 1, 2, 3, 5, 6, 4, 7};
+        p.color = (p.side == 0 ? base.sk.playerColor : kColours[p.side % 8]) & 7;
         p.peer = 0;  // all on this machine
         if (k < freeColours.size() && freeColours[k]) {  // a free colour (the picker's): the nearest preset stays in `color`
             p.customRgb = freeColours[k];
@@ -59,10 +74,12 @@ game::MpStart hotSeatStart(const GameStart& base, const std::vector<int>& player
     m.techLevel = base.sk.techLevel;
     m.startingCredits = base.sk.startingCredits;
     m.unitCount = base.sk.unitCount;
+    m.readyBases = base.readyBasesRule;
     m.worms = base.sk.worms;
     m.difficulty = base.sk.difficulty;
     m.crates = base.sk.crates;
     m.rules = game::mp_rules::withTransfers(lobbyRulesOf(host), game::mp_rules::kTransfersAll);  // (hot-seat: allied sides may give)
+    m.rules2 = lobbyRules2Of(host);
     m.gameSpeed = host.gameSpeed;
     return m;
 }

@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "tvOS")
     set(CMAKE_CONFIGURATION_TYPES "RelWithDebInfo;Release;Debug" CACHE STRING "Xcode configurations (first = default)" FORCE)
 endif()
-project(d2k VERSION 0.0.6 LANGUAGES C CXX)  # the release version (CHANGELOG.md, docs/release.md)
+project(d2k VERSION 0.0.7 LANGUAGES C CXX)  # the release version (CHANGELOG.md, docs/release.md)
 # Apple: Objective-C++ (platform/http_client_apple.mm) enabled here, before the fetched SDL3 subdirectory is added:
 # enabled only further down, the generate step fails with D2K_FETCH_SDL=ON ("CMAKE_OBJCXX_COMPILE_OBJECT" not set).
 if(APPLE)
@@ -73,6 +73,8 @@ add_library(d2k_core STATIC
     src/formats/ui_art_fixes.cpp
     src/formats/map.cpp
     src/formats/mis.cpp
+    src/formats/mis_image.cpp
+    src/formats/ini_doc.cpp
     src/formats/templates.cpp
     src/formats/bintables.cpp
     src/formats/colour_ramp.cpp
@@ -102,6 +104,8 @@ add_library(d2k_core STATIC
     src/formats/language.cpp
     src/formats/sha256.cpp
     src/formats/zip_reader.cpp
+    src/formats/file_list.cpp
+    src/formats/tar_reader.cpp
     src/formats/artpack_manifest.cpp
     src/formats/json.cpp
     src/formats/release_info.cpp
@@ -119,6 +123,7 @@ add_library(d2k_core STATIC
     src/render/cursor_pick.cpp  # pure (no SDL): the cursor decision (pickCursor), tested by game_test
     src/render/control_groups.cpp  # pure (no SDL): the local player's control groups, tested by game_test
     src/render/selection.cpp  # pure (no SDL): which units the player may select, tested by game_test
+    src/render/decor_props.cpp  # pure (no SDL): decoration props (docs/decoration-props.md), tested by game_test
     src/render/storm_clear.cpp  # pure (no SDL): the own units' clear discs at the Sandstorm shroud's edge
     src/render3d/model_texture.cpp  # pure (no SDL): model texture mips + BC encoding, tested by game_test
     src/game/spawn.cpp
@@ -130,12 +135,16 @@ add_library(d2k_core STATIC
     src/game/buildings.cpp
     src/game/economy.cpp
     src/game/production.cpp
+    src/game/factory_queues.cpp
     src/game/cheats.cpp
     src/game/rally.cpp
     src/game/last_enemies.cpp
     src/game/attack_move.cpp
+    src/game/order_queue.cpp
+    src/game/veterancy.cpp
     src/game/transfer.cpp
     src/game/shroud.cpp
+    src/game/fog.cpp
     src/game/mission.cpp
     src/game/mission_ext.cpp
     src/game/ai.cpp
@@ -143,12 +152,42 @@ add_library(d2k_core STATIC
     src/game/sound_system.cpp
     src/game/savegame.cpp
     src/game/save_check.cpp
+    src/game/map_sources.cpp
+    src/game/start_kit.cpp
+    src/mapgen/description.cpp  # the map generator (docs/map-generator.md): pure, no SDL
+    src/mapgen/compose.cpp
+    src/mapgen/cliffs.cpp
+    src/mapgen/generator.cpp
+    src/mapgen/recipe.cpp
     src/game/multiplayer.cpp
     src/game/coop.cpp
     src/game/lockstep.cpp
     src/game/replay.cpp
     src/game/campaign.cpp
     src/game/your_house.cpp
+    # The map editor's core (docs/map-editor.md): pure, no SDL.
+    src/editor/document.cpp
+    src/editor/history.cpp
+    src/editor/codec.cpp
+    src/editor/kit.cpp
+    src/editor/validate.cpp
+    src/editor/package.cpp
+    src/editor/share_rule.cpp
+    src/editor/mission_basic.cpp
+    src/editor/mission_script.cpp
+    src/editor/editor_mission.cpp
+    src/editor/mission_kit.cpp
+    src/editor/generator_host.cpp
+    src/editor/mapgen_backend.cpp
+    src/editor/clips.cpp
+    src/editor/editor_core.cpp
+    src/editor/decorations.cpp  # decoration props as editor objects (docs/decoration-props.md)
+    src/editor/fake_models.cpp
+    # The editor's MCP server for AI assistants (docs/editor-mcp.md): protocol, tools, headless host; pure.
+    src/editor/mcp/encode.cpp
+    src/editor/mcp/tools.cpp
+    src/editor/mcp/server.cpp
+    src/editor/mcp/headless_host.cpp
 )
 target_include_directories(d2k_core PUBLIC src)
 
@@ -173,6 +212,7 @@ add_library(d2k_net STATIC
     src/net/discovery.cpp
     src/net/file_transfer.cpp
     src/net/save_transfer.cpp
+    src/net/local_link.cpp
 )
 target_link_libraries(d2k_net PUBLIC d2k_core opend2k_rendezvous)
 if(WIN32)
@@ -223,6 +263,8 @@ set(D2K_APP_SOURCES
     src/platform/artpack_download.cpp
     src/platform/app_update.cpp
     src/platform/http_client.cpp
+    src/platform/pack_update.cpp
+    src/platform/pack_update_http.cpp
     src/platform/audio.cpp
     src/platform/campaign_screens.cpp
     src/platform/catalog.cpp
@@ -248,8 +290,21 @@ set(D2K_APP_SOURCES
     src/platform/log_file.cpp
     src/platform/language.cpp
     src/platform/game_data.cpp
+    src/platform/map_labels.cpp
     src/platform/game_options.cpp
     src/platform/menu.cpp
+    src/platform/menu_starts.cpp
+    src/platform/menu_setup.cpp
+    src/platform/editor_screen.cpp
+    src/platform/editor_view.cpp
+    src/platform/editor_plain_chrome.cpp
+    src/platform/editor_chrome.cpp
+    src/platform/editor_panels.cpp
+    src/platform/editor_dialogs.cpp
+    src/platform/editor_link.cpp
+    src/platform/editor_assistant.cpp
+    src/platform/mcp_main.cpp
+    src/platform/editor_symbols.cpp
     src/platform/music.cpp
     src/platform/movie_player.cpp
     src/platform/movies.cpp
@@ -272,10 +327,13 @@ set(D2K_APP_SOURCES
     src/platform/net_online.cpp
     src/platform/session_net.cpp
     src/platform/session_coop.cpp
+    src/platform/session_ping.cpp
+    src/platform/session_radar.cpp
     src/platform/session_replay.cpp
     src/platform/settings.cpp
     src/platform/stereo.cpp
     src/platform/sim_test.cpp
+    src/platform/mapgen_tool.cpp
     src/platform/sound_bank.cpp
     src/platform/touch_controls.cpp
     src/platform/touch_logic.cpp
@@ -288,11 +346,15 @@ set(D2K_APP_SOURCES
     src/render/tileset.cpp
     src/render/sprites.cpp
     src/render/art_pack.cpp
+    src/render/decor_assets.cpp
+    src/render/decor_sprites.cpp
     src/render/mod_art.cpp
     src/render/effects.cpp
     src/render/effects_weapons.cpp
     src/render/effects_events.cpp
+    src/render/worm_sand.cpp
     src/render/effects_hulks.cpp
+    src/render/effects_devastator.cpp
     src/render/effects_fire.cpp
     src/render/effects_budget.cpp
     src/render/effects_craters.cpp
@@ -315,12 +377,18 @@ set(D2K_APP_SOURCES
     src/render/bloom.cpp
     src/render/hdr.cpp
     src/render/minimap.cpp
+    src/render/map_overview.cpp  # render::MapOverview (docs/large-maps.md): minimap / Original radar / previews
+    src/render/large_radar.cpp
     src/render/order_feedback.cpp
+    src/render/target_lines.cpp
     src/render/text.cpp
     src/render/ttf_font.cpp
     src/render/ui_text.cpp
     src/render/sidebar.cpp
+    src/render/production_menu.cpp
+    src/render/producer_shortcuts.cpp
     src/render/ui_skin.cpp
+    src/render/veterancy_ui.cpp
     src/render/command_panel.cpp
     src/render/phone_hud.cpp
     src/render/classic_sidebar.cpp
@@ -338,6 +406,10 @@ set(D2K_APP_SOURCES
     src/render3d/terrain_v2.cpp
     src/render3d/ground_clutter.cpp
     src/render3d/wildlife3d.cpp
+    src/render3d/sandworm3d.cpp
+    src/render3d/sandworm.cpp
+    src/render3d/sandworm_mesh.cpp
+    src/render3d/sandworm_fx.cpp
     src/render3d/photo_terrain.cpp
     src/render3d/ssao.cpp
     src/render3d/shroud_haze3d.cpp
@@ -349,13 +421,18 @@ set(D2K_APP_SOURCES
     src/render3d/wrecks.cpp
     src/render3d/models.cpp
     src/render3d/models_life.cpp
+    src/render3d/models_factory.cpp
+    src/render3d/factory_floor.cpp
+    src/render3d/repair_service.cpp
     src/render3d/model_gltf.cpp
     src/render3d/model_assembly.cpp
     src/render3d/model_drive.cpp
     src/render3d/track_marks.cpp
     src/render3d/model_anim.cpp
     src/render3d/infantry_motion.cpp
+    src/render3d/model_atlas.cpp
     src/render3d/infantry_atlas.cpp
+    src/render3d/machinery_atlas.cpp
     src/render3d/shader_blobs.cpp
 )
 # The faithful terrain's layout guide reads every tile pixel of the map at mission start (a few
@@ -366,6 +443,9 @@ if(NOT MSVC)
     set_source_files_properties(src/render3d/surround.cpp PROPERTIES COMPILE_OPTIONS "-O2")
     # Model textures are block-compressed on the loader threads (render3d/model_texture.*): seconds in -O0.
     set_source_files_properties(src/render3d/model_texture.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    # Deform the sandworm, light its falling sand and build the skin texture in real time in Debug too.
+    set_source_files_properties(src/render/worm_sand.cpp src/render3d/sandworm.cpp src/render3d/sandworm_mesh.cpp src/render3d/sandworm_fx.cpp
+                                PROPERTIES COMPILE_OPTIONS "-O2")
     # Wildlife: a few thousand vertices are built and (Enhanced 2D) rasterised or (3D) written out every frame.
     set_source_files_properties(src/render/wildlife_models.cpp src/render/wildlife_raster.cpp src/render/wildlife_anim.cpp
                                 src/render/wildlife_2d.cpp src/render3d/wildlife3d.cpp PROPERTIES COMPILE_OPTIONS "-O2")
@@ -406,6 +486,8 @@ if(APPLE)
 elseif(ANDROID)
     # java.net.HttpURLConnection through JNI (android/app/src/main/java/org/opend2k/HttpBridge.java).
     target_sources(d2k_frontend PRIVATE src/platform/http_client_android.cpp)
+    # Meta Horizon OS stereo surface composition (android/app/src/main/java/org/opend2k/HorizonStereo.java).
+    target_sources(d2k_frontend PRIVATE src/platform/horizon_stereo_android.cpp)
     target_compile_definitions(d2k_frontend PRIVATE D2K_HTTP_HAVE_NATIVE=1)
 elseif(WIN32)
     target_sources(d2k_frontend PRIVATE src/platform/http_client_win.cpp)
@@ -557,6 +639,8 @@ endif()
 if(NOT APPLE)
     include(cmake/Desktop.cmake)
 endif()
+# The OpenD2K Launcher (Windows, macOS, Linux; docs/launcher.md).
+include(cmake/Launcher.cmake)
 
 foreach(t d2k_core d2k_net d2k_frontend d2k ${D2K_EXTRA_APP_TARGETS})
     d2k_project_options(${t})
@@ -587,15 +671,52 @@ endif()
 add_executable(game_test tests/game_test.cpp src/platform/keybindings.cpp src/platform/gamepad_bindings.cpp
                src/platform/gamepad_logic.cpp src/platform/wifi_receive.cpp src/platform/wifi_send.cpp
                src/platform/qr_scan.cpp src/render3d/camera3d.cpp
-               src/render3d/model_anim.cpp src/render3d/infantry_motion.cpp
-               src/platform/touch_logic.cpp src/platform/rally_ui.cpp)
+               src/render3d/model_anim.cpp src/render3d/infantry_motion.cpp src/render3d/sandworm.cpp src/render/worm_sand.cpp
+               src/render3d/sandworm_mesh.cpp src/render3d/sandworm_fx.cpp
+               src/platform/touch_logic.cpp src/platform/rally_ui.cpp src/platform/pack_update.cpp
+               src/launcher/launcher_core.cpp)
 target_link_libraries(game_test PRIVATE d2k_core d2k_net d2k_qrcodegen d2k_quirc SDL3::SDL3)
 if(TARGET opend2k_server_core)  # testOnlineMesh: internet games against an in-process online server
     target_link_libraries(game_test PRIVATE opend2k_server_core)
     target_compile_definitions(game_test PRIVATE D2K_HAVE_SERVER_CORE=1)
 endif()
 target_compile_definitions(game_test PRIVATE D2K_GAME_DATA_DIR="${D2K_TEST_DATA_DIR_FWD}")
+# MSVC gives the main thread 1 MB of stack (macOS / Linux: 8 MB). game_test's data-backed tests keep the player's map,
+# mission and tile attributes by value: testYourHouse (~405 KB of locals in Release) calls testYourHouseAllMissions
+# (~604 KB), which overflowed it (0xC00000FD after testPlayAs; every later test was skipped on Windows).
+if(MSVC)
+    target_link_options(game_test PRIVATE /STACK:8388608)
+endif()
 add_test(NAME game_test COMMAND game_test)
+
+# The map editor's core (docs/map-editor.md): round trip of the player's own map files (in memory), writers, history,
+# symmetry, validation, the write gate and the share rule.
+add_executable(editor_test tests/editor_test.cpp)
+target_link_libraries(editor_test PRIVATE d2k_core)
+d2k_project_options(editor_test)
+target_compile_definitions(editor_test PRIVATE D2K_GAME_DATA_DIR="${D2K_TEST_DATA_DIR_FWD}")
+add_test(NAME editor_test COMMAND editor_test)
+
+# The editor's MCP server for AI assistants (docs/editor-mcp.md): protocol, tools, IP rule, the live link over
+# 127.0.0.1 and (with game data) the owner's Harkonnen-against-the-Emperor scenario played headless.
+add_executable(mcp_test tests/mcp_test.cpp src/platform/editor_link.cpp)
+target_link_libraries(mcp_test PRIVATE d2k_core d2k_net)
+d2k_project_options(mcp_test)
+target_compile_definitions(mcp_test PRIVATE D2K_GAME_DATA_DIR="${D2K_TEST_DATA_DIR_FWD}")
+add_test(NAME mcp_test COMMAND mcp_test)
+add_test(NAME mcp_stdio COMMAND ${CMAKE_COMMAND} -DD2K=$<TARGET_FILE:d2k> "-DDATA=${D2K_TEST_DATA_DIR}"
+                                -DWORK=${CMAKE_BINARY_DIR}/mcp_stdio -P ${CMAKE_SOURCE_DIR}/tests/mcp/stdio_check.cmake)
+
+add_executable(editor_ui_test tests/editor_ui_test.cpp)
+target_link_libraries(editor_ui_test PRIVATE d2k_core)
+d2k_project_options(editor_ui_test)
+add_test(NAME editor_ui_test COMMAND editor_ui_test)
+
+add_executable(factory_floor_test tests/factory_floor_test.cpp src/render3d/factory_floor.cpp
+                                  src/render3d/repair_service.cpp)
+target_include_directories(factory_floor_test PRIVATE src)
+d2k_project_options(factory_floor_test)
+add_test(NAME factory_floor_test COMMAND factory_floor_test)
 foreach(t formats_test game_test)
     d2k_project_options(${t})
     # OpenD2K's own missions (campaigns/: text + compiled mission scripts, no maps; docs/emperor-campaign.md).
@@ -671,3 +792,29 @@ add_executable(wildlife_sheet tests/wildlife_sheet.cpp src/render/wildlife_model
 target_include_directories(wildlife_sheet PRIVATE src)
 target_compile_features(wildlife_sheet PRIVATE cxx_std_20)
 d2k_project_options(wildlife_sheet)
+
+# render::MapOverview (docs/large-maps.md): in d2k_frontend's list above (Android / iOS / tvOS return before here).
+add_executable(map_overview_test tests/map_overview_test.cpp src/render/map_overview.cpp)
+target_link_libraries(map_overview_test PRIVATE d2k_core SDL3::SDL3)
+d2k_project_options(map_overview_test)
+add_test(NAME map_overview_test COMMAND map_overview_test)
+
+add_executable(radar_view_test tests/radar_view_test.cpp)
+target_include_directories(radar_view_test PRIVATE src)
+d2k_project_options(radar_view_test)
+add_test(NAME radar_view_test COMMAND radar_view_test)
+
+add_executable(large_radar_test tests/large_radar_test.cpp src/render/map_overview.cpp src/render/large_radar.cpp)
+target_link_libraries(large_radar_test PRIVATE d2k_core SDL3::SDL3)
+d2k_project_options(large_radar_test)
+add_test(NAME large_radar_test COMMAND large_radar_test)
+
+# Large maps (docs/large-maps.md): groups of tests/large_maps_test.cpp, run by game_test.
+target_sources(game_test PRIVATE tests/large_maps_test.cpp)
+# Map generator (docs/map-generator.md): tests/mapgen_test.cpp, run by game_test.
+target_sources(game_test PRIVATE tests/mapgen_test.cpp)
+
+# Large maps: phones, tablets and TVs play maps up to 1024 x 1024 (game/map_policy.hpp kBuildMapCap).
+if(D2K_IOS OR D2K_TVOS OR ANDROID)
+    target_compile_definitions(d2k_core PUBLIC D2K_MAP_CAP=1024)
+endif()

@@ -226,6 +226,7 @@ GameStart gameStartOf(const game::SaveMeta& m) {
     g.sk.techLevel = m.techLevel;
     g.sk.startingCredits = m.startingCredits;
     g.sk.unitCount = m.unitCount;
+    g.readyBasesRule = m.skirmish ? m.readyBases : 0;
     g.sk.worms = m.worms;
     g.sk.difficulty = m.difficulty;
     g.title = m.name;
@@ -235,6 +236,8 @@ GameStart gameStartOf(const game::SaveMeta& m) {
     g.yourHouse = m.yourHouse;
     g.movement = m.modernMovement ? 1 : 0;
     g.infantryTurnsRule = m.infantryTurns ? 1 : 0;
+    g.factoryQueuesRule = m.factoryQueues ? 1 : 0;
+    g.veterancyRule = m.veterancy ? 1 : 0;
     g.starportRetryRule = m.starportRetry ? 1 : 0;
     g.buildTopRowRule = m.buildTopRow ? 1 : 0;
     g.modernAiRule = m.modernAi ? 1 : 0;
@@ -243,6 +246,12 @@ GameStart gameStartOf(const game::SaveMeta& m) {
     g.lastEnemiesRule = m.ignoreLastHarvesters ? 1 : 0;
     g.thumperRule = m.wormsEatThumpers ? 1 : 0;
     g.freeHarvesterRule = m.freeHarvester ? 1 : 0;
+    g.decayRule = m.noBuildingDecay ? 1 : 0;
+    g.fireMoveRule = m.fireOnTheMove ? 1 : 0;
+    g.buildSpeedRule = m.buildSpeed;
+    g.mpUnitsRule = m.noMpOnlyUnits ? 1 : 0;
+    g.idleHarvestersRule = m.idleHarvesters ? 1 : 0;
+    g.sharedStartsRule = m.sharedStarts ? 1 : 0;
     g.cdRules106Rule = m.cdRules106 ? 1 : 0;
     return g;
 }
@@ -258,6 +267,7 @@ game::SaveMeta saveMetaOf(const GameStart& start, int playerSide) {
     m.techLevel = start.sk.techLevel;
     m.startingCredits = start.sk.startingCredits;
     m.unitCount = start.sk.unitCount;
+    m.readyBases = start.skirmish ? start.readyBasesRule : 0;
     m.worms = start.sk.worms;
     m.difficulty = start.sk.difficulty;
     m.campaignHouse = start.campaignHouse;
@@ -267,6 +277,8 @@ game::SaveMeta saveMetaOf(const GameStart& start, int playerSide) {
     m.yourHouse = start.yourHouse;
     m.modernMovement = start.modernMovement();
     m.infantryTurns = start.infantryTurns();
+    m.factoryQueues = start.factoryQueues();
+    m.veterancy = start.veterancy();
     m.starportRetry = start.starportRetry();
     m.buildTopRow = start.buildTopRow();
     m.modernAi = start.modernAi();
@@ -275,6 +287,12 @@ game::SaveMeta saveMetaOf(const GameStart& start, int playerSide) {
     m.ignoreLastHarvesters = start.ignoreLastHarvesters();
     m.wormsEatThumpers = start.wormsEatThumpers();
     m.freeHarvester = start.freeHarvester();
+    m.noBuildingDecay = start.noBuildingDecay();
+    m.fireOnTheMove = start.fireOnTheMove();
+    m.buildSpeed = start.buildSpeed();
+    m.noMpOnlyUnits = start.noMpOnlyUnits();
+    m.idleHarvesters = start.idleHarvesters();
+    m.sharedStarts = start.sharedStarts();
     m.cdRules106 = start.cdRules106Rule == 1;
     return m;
 }

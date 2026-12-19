@@ -15,17 +15,24 @@
 // the Enhanced UI is drawn on top by the session as usual. Render-only: the World is read, never
 // changed (the session applies / restores the motion interpolation around render()).
 
+#include "formats/bintables.hpp"
 #include "formats/templates.hpp"
 #include "render/control_groups.hpp"
+#include "render/crater_decals.hpp"
+#include "render/flyer_fade.hpp"
 #include "render/effect_anchors.hpp"
+#include "render/scene_lights.hpp"
 #include "render/storm_gusts.hpp"
 #include "render/storm_lightning.hpp"
 #include "render/wildlife.hpp"
 #include "render3d/camera3d.hpp"
+#include "render3d/factory_floor.hpp"
 #include "render3d/flyer_ghosts.hpp"
 #include "render3d/cinematic_fx.hpp"
 #include "render3d/shroud_haze3d.hpp"
 #include "render3d/ssao.hpp"
+#include "render3d/sandworm_mesh.hpp"
+#include "render3d/sandworm_fx.hpp"
 #include "render3d/ground_clutter.hpp"
 #include "render3d/light_buffer.hpp"
 #include "render3d/lights.hpp"
@@ -55,16 +62,19 @@ class SpriteCache;
 class TileAtlas;
 class SoftShroud;
 class Effects;
-class SceneLights;
 class Bloom;
 class Hdr;
-class TtfFont;
+class UiSkin;
 class VehicleMotion;
 class SmoothDrive;
 class Wildlife;
 struct SceneLight;
 struct Sprite;
 }  // namespace d2k::render
+
+namespace d2k::render::decor {
+class Layer;
+}
 
 namespace d2k::render3d {
 
@@ -75,6 +85,10 @@ namespace d2k::render3d {
 // What the model pass gets each frame (render3d/models.*): the world, the terrain, the camera,
 // lighting / fog / shroud as the terrain uses them, and the render targets' formats.
 struct ModelFrame {
+    // The top-down model pass has a flat map rectangle instead of a
+    // perspective camera. Its display list is still ordered by MapRenderer.
+    struct MapView { float left = 0, top = 0, right = 0, bottom = 0, zoom = 0; };
+    MapView mapView;
     const game::World* world = nullptr;
     const Terrain* terrain = nullptr;
     const Camera3D* camera = nullptr;
@@ -95,7 +109,9 @@ struct ModelFrame {
     // darkness under its ground point (ModelRenderer::collect).
     const render::SoftShroud* shroudField = nullptr;
     bool stormBeyond = false;           // the Sandstorm covers the world beyond the map: flyers there fade into it (flyerFadeBeyond)
+    const sandworm::Sequence* breaches = nullptr;  // swallowed units at their animated poses
     const FlyerGhosts* ghosts = nullptr;  // render-only ghost flyers: the simulation removed them, they fly on
+    const render::FlyerFade* flyerFade = nullptr;  // large maps: flights fading in / out, and their ghosts (render/flyer_fade.hpp)
     float mapW = 0, mapH = 0;           // world pixels
     int playerSide = 0;
     SDL_GPUTextureFormat colorFormat = SDL_GPU_TEXTUREFORMAT_INVALID, depthFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -128,6 +144,8 @@ struct ModelFrame {
     // Building life (docs/3d-mode.md "Building life"; Reimagined + Modern effects): spinning parts by node name,
     // the idle turrets' scan. frameDt = real seconds since the last frame (frozen while the game is paused).
     bool buildingLife = false;
+    bool paused = false;
+    std::vector<factory::Weld>* welds = nullptr;
     float frameDt = 0;
 };
 
@@ -155,6 +173,16 @@ public:
     // Height of the model's top above its ground point (world px), < 0 = no model: overlays
     // (health bars) go above it.
     virtual float unitModelHeight(int /*unitType*/) const { return -1; }
+    // Same carried model and pose for the draw and its lamps. Never query a
+    // possibly recycled unit slot for a vehicle in a worm's mouth.
+    struct CarriedHull {
+        Mat4 body, turret;
+        Vec3 centre;
+        float ground = 0, crush = 0;
+    };
+    virtual bool carriedHull(const Terrain&, const sandworm::Strike&, CarriedHull&, std::vector<render::LampMount>*) const {
+        return false;
+    }
     virtual float buildingModelHeight(int /*buildingType*/) const { return -1; }
     // Extra ground height at world point (wx, wy) from the deck of a building model standing there
     // (a refinery's dock pad, a repair pad): units on it stand on top of it, not inside. 0 = none.
@@ -216,6 +244,8 @@ public:
     // Vehicle wrecks (render3d/wrecks.hpp; nullptr = off): the hulks of destroyed vehicles, drawn with their
     // own models; a dying unit a hulk was made of gives it its drawn pose and is not drawn itself.
     virtual void setWrecks(Wrecks* /*w*/) {}
+    // Decoration props (render/decor_props.hpp): the map's props with a model, drawn with the objects.
+    virtual void setDecor(const render::decor::Layer* /*layer*/) {}
     // Before the render pass (uploads, own copy pass on `cmd`), then inside it right after the
     // terrain (opaque, depth-writing meshes; the billboards follow). draw returns its draw calls.
     virtual void prepare(SDL_GPUDevice* /*dev*/, SDL_GPUCommandBuffer* /*cmd*/, const ModelFrame& /*f*/) {}
@@ -251,16 +281,30 @@ public:
     Renderer3D& operator=(const Renderer3D&) = delete;
 
     void setAtlas(render::TileAtlas& atlas);
+    // Decoration props (render/decor_props.hpp; docs/decoration-props.md): the map's props with a model (nullptr =
+    // none). A change rebuilds the terrain (no boulders / clutter under a prop); the models draw them.
+    void setDecor(const render::decor::Layer* layer);
+    // Terrain only, without camera-dependent lighting, objects or effects.
+    SDL_Texture* radarTerrain() const { return radarDirty_ ? nullptr : radarSdl_; }
+    std::uint64_t radarRevision() const { return radarRevision_; }
 
     struct Options {
         bool showShroud = true;
+        bool detailedRadar = false;
         bool shroudFade = false;  // Shroud = Soft: newly revealed cells fade in (render::SoftShroud::setFrame)
         int playerSide = 0;
         int healthBars = 3;  // Settings::healthBars: 0 selected, 1 damaged buildings, 2 + damaged units, 3 always, 4 + hover
         // Mode 4 ("Selected + hover"): the object under the pointer (side, pool index; -1 = none).
         int hoverUnitSide = -1, hoverUnit = -1, hoverBuildingSide = -1, hoverBuilding = -1;
         int groupNumbers = 0;  // Settings::groupNumbers: 0 off, 1 selected units, 2 always (own units)
-        render::TtfFont* groupFont = nullptr;  // the badges' font (UiSkin's Play bold)
+        // 0.0.7 map drawing (Settings::unitSilhouettes ... softMapEdge; docs/enhanced-graphics.md "Map readability"):
+        // own unit models seen through what hides them (ModelRenderer::setSilhouettes), bold selection marks (outlined
+        // bars, a wider ring), a ring under every visible soldier, a sandworm's health bar, a dark fade over the map's
+        // outermost cells (without the world beyond the map).
+        bool unitSilhouettes = false, boldSelection = false, infantryHalo = false, wormHealthBar = false, softMapEdge = false;
+        const formats::HouseColours* colours = nullptr;  // the house colour rows (the soldiers' rings)
+        const render::FlyerFade* flyerFade = nullptr;  // large maps: flights fading in / out (render/flyer_fade.hpp)
+        render::UiSkin* badgeSkin = nullptr;  // control-group digits and the primary factory pin
         const render::ControlGroups* groups = nullptr;  // the local player's control groups (nullptr = Unit::groupId)
         // Settings::infantryScale (ROADMAP 0.0.4 "Infantry size"; render only): infantry billboards, their shadows,
         // selection rings, health bars and the radius picking this much bigger, about the feet (the infantry
@@ -274,6 +318,9 @@ public:
         // Modern effects (Settings::effects = Modern; nullptr = Classic): particles, lights,
         // tread marks in world space; shake is added to the look-at point.
         const render::Effects* effects = nullptr;
+        // The modern craters (render/crater_decals.hpp) for the designed terrain, any effects setting (nullptr: the
+        // original crater sprites).
+        const render::CraterDecals* craters = nullptr;
         float shakeX = 0, shakeY = 0;
         // Settings "3D terrain": false = the original tiles on the heightfield, true = the designed
         // terrain (render3d/terrain_v2.*; falls back to the tiles when its assets are missing).
@@ -288,6 +335,9 @@ public:
         // cliffs, a lower sun, procedural terrain detail; with Modern effects the cinematic particles
         // (render3d/cinematic_fx.*).
         bool reimagined = false;
+        // Modern particles, pose-driven gun flashes and workshop rigs also
+        // work over Classic terrain with the updated OpenD2K model pack.
+        bool modelEffects = false;
         // Settings "Ground detail" (docs/3d-mode.md "Ground clutter"; Reimagined only): 0 off, 1 low (half the
         // pieces), 2 high - the Reimagined ground clutter (render3d/ground_clutter.*).
         int groundDetail = 2;
@@ -326,6 +376,8 @@ public:
         // Reimagined + Modern effects + 3D models (docs/3d-mode.md "Vehicle wrecks"; Settings::vehicleWrecks): a
         // destroyed ground vehicle's model stays for a few seconds as a burning hulk (render only).
         bool vehicleWrecks = true;
+        bool epicSandworm = true;
+        bool paused = false;
         // Building placement: Drop-in with models (the landing raises its own dust: no placement ring).
         bool dropInPlacement = false;
         // Wildlife (Settings::wildlife; render/wildlife.hpp; nullptr = none): the animals as lit, shadow-casting
@@ -400,13 +452,16 @@ public:
     // The World is replaced (Restart mission): drop every pointer to the old one (pick() read the last frame's
     // world for the shroud test - freed memory after a restart, a crash on Windows) and build the terrain anew
     // (the new World may even get the old one's address).
-    void forgetWorld() { world_ = nullptr; frameWorld_ = nullptr; }
+    void forgetWorld() { world_ = nullptr; frameWorld_ = nullptr; breaches_ = {}; }
     // World beyond the map: is it drawn (last render())? Does the view pixel show land outside the map - then
     // its point there (world px; for the red cross: picking and orders never use it).
     bool surroundActive() const { return surroundOn_; }
     bool outsidePoint(float sx, float sy, float& wx, float& wy) const;
     // World pixel (+ height above the terrain) -> view pixel.
     bool worldToScreen(float wx, float wy, float above, float& sx, float& sy) const;
+    // The health bar and any labels above it use one projection for models and billboards.
+    struct BuildingBar { float x = 0, top = 0, halfW = 0, height = 0, scale = 0; };
+    BuildingBar buildingBar(const game::Building& b) const;
     // A tinted cell-aligned rectangle lying on the terrain (placement footprint), SDL_Renderer.
     void fillGroundRect(float x0, float y0, float x1, float y1, SDL_FColor fill, SDL_FColor outline) const;
     const Camera3D& camera() const { return cam_; }
@@ -430,7 +485,11 @@ public:
     bool buildingSurface(const game::World& w, int side, int building, float& gx, float& gy, float& z) const override;
     // The model's models.ini glow = blink; a building drawn as a pack sprite card: the pack's.
     int buildingGlowBlink(int buildingType) const override;
-    void setModelHook(ModelHook* hook) { models_ = hook; }
+    bool wormSurfaced(int side, int unit) const override { return breaches_.surfaced(side, unit); }
+    void setModelHook(ModelHook* hook) {
+        models_ = hook;
+        if (hook) hook->setDecor(decor_);  // (decoration props: the layer outlives a model reload)
+    }
     // "Vehicle animation: Modern": hull poses for the unit models and sprite billboards this frame
     // (set before the effects' update, which asks for the models' muzzle anchors); nullptr = none.
     void setVehicleMotion(const render::VehicleMotion* vm) {
@@ -464,6 +523,7 @@ private:
     void buildTileArray();
     void collect(const game::World& w, const Options& o);
     void addUnit(const game::World& w, const game::Unit& u, const Options& o);
+    int buildingFirstFrame(const game::World& w, const game::Building& b) const;
     void addBuilding(const game::World& w, const game::Building& b);
     void addFlyers(const game::World& w);
     // Shots and blasts at an aircraft (presentation only; docs/3d-mode.md "Flyers"): the simulation puts them at the
@@ -503,6 +563,7 @@ private:
     // Shroud / map visibility of a cell (2D rule: fully shrouded cells hide what is on them,
     // nothing outside the map is drawn).
     bool cellHidden(int cx, int cy) const;
+    const render::FlyerFade* flyerFade_ = nullptr;  // Options::flyerFade of the frame being collected
     FlyerGhosts ghosts_;  // render-only flyers the simulation removed beyond the map, flown on until the storm hides them
     float frameDt_ = 0;
     bool stormBeyond3d_ = false;  // this frame: the Sandstorm covers the world beyond the map (flyers fade into it)
@@ -513,7 +574,21 @@ private:
     // (Wildlife3D: lit, receiving and - the ground animals - casting sun shadows, in the ambient occlusion's depth);
     // addWildlife: the frame's collect, and what lies on or drifts over the ground - burrows, prints, the flyers'
     // shadow silhouettes, a contact blot, the thrown sand - through the sprite pipeline.
-    void addWildlife(const game::World& w, const render::Wildlife& wl, bool shadowMap);
+    sandworm::Sequence breaches_;
+    sandworm::Mesh wormMesh_;
+    sandworm::Spray wormSpray_;
+    std::vector<render::wormsign::Channel> breachArcs_;
+    std::vector<CinematicFx::Light> breachLights_;
+    std::vector<render::Lamp> carriedLamps_;
+    TerrainPatch wormSand_;
+    std::vector<TerrainVertex> sandVerts_;
+    std::vector<Uint32> sandIds_;
+    SDL_GPUTransferBuffer* sandTB_ = nullptr;
+    Uint32 sandCapacity_ = 0;
+    void uploadWormSand(SDL_GPUCopyPass* cp, const render::Effects& fx);
+    void addCarriedLamps(const Options& o, const sandworm::Strike& strike, const sandworm::Pose& pose, Vec3 root);
+    void addSandworms(const game::World& w, const Options& o);
+    void addWildlife(const game::World& w, const render::Wildlife* wl, bool shadowMap);
     std::unique_ptr<Wildlife3D> wild3d_;
     // Track marks (render3d/track_marks.hpp): the vehicles' trails as relief strips (kRelief decals).
     void addTrackMarks(const render::Effects& fx);
@@ -617,6 +692,7 @@ private:
     double shadowMs_ = 0;
     const game::World* world_ = nullptr;
     bool terrainBuilt_ = false, terrainDirty_ = false;
+    const render::decor::Layer* decor_ = nullptr;
     int hazeGroundGen_ = 0;  // bumped with every terrain change: the volumetric storm's ground (ShroudHaze3D::View::groundGen)
     std::pair<int, int> terrainRows_{-1, -1};
     int terrainIndexGen_ = -1;  // Terrain::indexGen of the uploaded index buffer  // terrainDirty_ by the spice relief only: the vertex rows to upload
@@ -650,6 +726,7 @@ private:
     SDL_GPUTexture* white_ = nullptr;
     SDL_GPUTexture* clearMask_ = nullptr;  // shroud off: alpha 0
     SDL_GPUTexture* ring_ = nullptr;
+    SDL_GPUTexture* plume_ = nullptr;        // small billows and sand streaming off the worm
     SDL_GPUTexture* blob_ = nullptr;         // a soft round blot (Realistic grade: the contact shadow under ground units)
     // Realistic grade (docs/3d-mode.md "Realistic grade"): on this frame (the setting, a Reimagined terrain)?
     bool gradeOn_ = false;
@@ -699,6 +776,13 @@ private:
     SDL_GPUTexture* msaaTex_ = nullptr;
     SDL_GPUTexture* depthTex_ = nullptr;
     SDL_Texture* sceneSdl_ = nullptr;
+    void releaseRadar();
+    void drawRadarTerrain(SDL_GPUCommandBuffer* cmd, int cellsW, int cellsH, bool designed);
+    SDL_Texture* radarSdl_ = nullptr;
+    SDL_GPUTexture *radarTex_ = nullptr, *radarMsaa_ = nullptr, *radarDepth_ = nullptr;
+    std::vector<int> radarChanged_;
+    std::uint64_t radarRevision_ = 0;
+    bool radarDirty_ = true, radarPhoto_ = false, radarGrade_ = false;
     // drawView's slot 1 (a second view shown in the same frame): its own resolved colour, made on first use.
     SDL_GPUTexture* sceneTex2_ = nullptr;
     SDL_Texture* sceneSdl2_ = nullptr;

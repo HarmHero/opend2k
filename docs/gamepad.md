@@ -73,6 +73,28 @@ cancels. A palace weapon that needs a target (air strike, Death Hand) waits for 
 Every action is the sidebar's own click on that item (the same rules and orders as with the mouse), so the ring
 changes nothing in the simulation, save games or multiplayer.
 
+### Field orders
+
+On desktop with Enhanced 2D or 3D, set **Graphics → Sidebar** to **Field orders**.
+With the default bindings, hold RB to open the selected producer's orders. With no
+producer selected, the ring starts on Units as usual.
+
+- Tap LT or RT while holding RB to step between your buildings. The amber corners
+  and radar marker show which one. The camera and the selection stay put. Two
+  factories of the same type are numbered from north to south, then west to east.
+- With Independent queues, A sends the order to that factory. With Shared queues,
+  the ring shows which factory is primary. Press R3 in a different factory's ring to
+  make it primary. R3 on the battlefield still repeats the last order.
+- D-pad up or down returns to the general pages. Special includes the palace
+  powers and airstrike. Starport shows the basket count and value after a pick.
+- Release RB to return to the map. A ready building under the cursor follows
+  the usual placement rule. B closes the ring without placing.
+- Y on the battlefield opens the complete panel, including all four tabs. Close
+  it with B to get the space back.
+
+A custom trigger binding takes precedence over changing buildings. The command
+ring and map zoom keep their existing controls.
+
 ## Descriptions in menus
 
 With a gamepad the option descriptions follow the focused row and appear only while you hold the top face button (Y /

@@ -1,6 +1,8 @@
 // The multiplayer lobby (net/lobby.hpp, docs/multiplayer.md "Phase C").
 
 #include "net/lobby.hpp"
+#include "game/start_kit_io.hpp"
+#include "game/map_policy.hpp"
 
 #include "common/utf8.hpp"
 
@@ -59,6 +61,8 @@ void writeRow(SaveWriter& w, const LobbyPlayer& p) {
     w.u8(static_cast<std::uint8_t>(p.xfer));
     w.u8(p.xferPct);
     w.i32(p.difficulty);  // protocol 20 (computer rows; house / colour 0xFF above = random / automatic)
+    if (!p.human) w.i32(p.aiCredits);
+    w.i32(p.maxMapSide);  // large maps (docs/large-maps.md) (protocol 41)
 }
 
 LobbyPlayer readRow(SaveReader& r) {
@@ -84,6 +88,8 @@ LobbyPlayer readRow(SaveReader& r) {
     p.xfer = static_cast<XferState>(std::min<int>(r.u8(), 4));
     p.xferPct = std::min<std::uint8_t>(r.u8(), 100);
     p.difficulty = std::clamp(r.i32(), -1, 2);
+    if (!p.human) p.aiCredits = std::clamp(r.i32(), -1, 100000);
+    p.maxMapSide = std::clamp(r.i32(), 0, game::kHardMapMax);
     return p;
 }
 
@@ -110,6 +116,8 @@ std::vector<std::uint8_t> encodeLobbyState(const LobbyState& s, int yourRow, std
     w.str(t.map);
     w.str(t.mapTitle);
     w.u8(static_cast<std::uint8_t>(t.maxPlayers));
+    w.u8(static_cast<std::uint8_t>(t.startCount));
+    w.i32(t.mapSide);  // large maps (docs/large-maps.md)
     w.u64(t.contentHash);
     w.u8(static_cast<std::uint8_t>(t.transfer));
     w.u64(t.transferBytes);
@@ -139,6 +147,7 @@ std::vector<std::uint8_t> encodeLobbyState(const LobbyState& s, int yourRow, std
     w.u8(t.partnerHouseFree ? 1 : 0);
     w.u8(static_cast<std::uint8_t>(t.cutscenes));
     w.u32(t.rules);
+    w.u32(t.rules2);
     w.i32(t.gameSpeed);
     w.i32(t.inputDelay);
     w.i32(t.pauses);
@@ -167,6 +176,7 @@ std::vector<std::uint8_t> encodeLobbyState(const LobbyState& s, int yourRow, std
         w.str(clip(c.name, 32));
         w.str(clip(c.text, 160));
     }
+    if (t.mode != LobbyMode::CoopCampaign) game::writeStartKit(w, t.readyBases);
     return std::move(w.data());
 }
 
@@ -187,6 +197,8 @@ LobbyStateMsg decodeLobbyState(std::span<const std::uint8_t> d) {
     t.map = r.str();
     t.mapTitle = r.str();
     t.maxPlayers = std::clamp<int>(r.u8(), 1, kLobbyMaxRows);
+    t.startCount = std::min<int>(r.u8(), game::kMaxSides);
+    t.mapSide = std::clamp(r.i32(), 0, game::kHardMapMax);
     t.contentHash = r.u64();
     t.transfer = static_cast<XferAvail>(std::min<int>(r.u8(), 2));
     t.transferBytes = r.u64();
@@ -219,6 +231,7 @@ LobbyStateMsg decodeLobbyState(std::span<const std::uint8_t> d) {
     t.partnerHouseFree = r.u8() != 0;
     t.cutscenes = static_cast<game::CoopCutscenes>(std::min<int>(r.u8(), 2));
     t.rules = r.u32();
+    t.rules2 = game::mp_rules2::knownRules2(r.u32());
     t.gameSpeed = r.i32();
     t.inputDelay = r.i32();
     t.pauses = r.i32();
@@ -252,6 +265,7 @@ LobbyStateMsg decodeLobbyState(std::span<const std::uint8_t> d) {
         l.text = r.str();
         s.chat.push_back(std::move(l));
     }
+    if (t.mode != LobbyMode::CoopCampaign) t.readyBases = game::readStartKit(r);
     if (!r.atEnd()) throw SaveError("lobby: trailing data");
     if (m.you >= n) m.you = -1;
     return m;
@@ -341,7 +355,8 @@ formats::ColourVerdict colourVerdict(const LobbyState& s, int row, std::uint32_t
 }
 
 int firstFreeColour(const LobbyState& s, int row) {
-    static constexpr int kColours[6] = {0, 1, 2, 3, 5, 6};  // (as the Skirmish page: 4 and 7 the AI skips)
+    // (as the Skirmish page: 4 and 7, which the AI skips, only for the 7th and 8th player)
+    static constexpr int kColours[8] = {0, 1, 2, 3, 5, 6, 4, 7};
     for (int c : kColours)
         if (colourFree(s, row, c)) return c;
     return 0;
@@ -469,16 +484,23 @@ game::MpStart startFromLobby(const LobbyState& s, std::uint32_t seed) {
             q.team = p.team;
             q.aiHouse = game::skirmishHouseValid(p.house) ? p.house : -1;  // (-1: random, as the original: one of the three)
             q.aiColor = p.color >= 0 ? (p.color & 7) : -1;
+            q.aiCredits = std::clamp(p.aiCredits, -1, 100000);
+            q.spawn = p.spawn;
             q.difficulty = p.difficulty >= 0 ? std::min(p.difficulty, 2) : -1;
             m.players.push_back(std::move(q));
         }
     m.techLevel = t.techLevel;
     m.startingCredits = t.credits;
     m.unitCount = t.unitCount;
+    m.readyBases = campaign ? 0 : t.readyBases;
     m.worms = t.worms;
     m.difficulty = std::clamp(t.difficulty, 0, 2);
     m.crates = t.crates;
     m.rules = t.rules;
+    // The world always uses Modern AI above 255. Match the rules recap and
+    // save without overwriting the host's choice for their next small map.
+    if (t.experimentalMap()) m.rules |= game::mp_rules::kModernAi;
+    m.rules2 = t.rules2;
     m.cutscenes = campaign ? t.cutscenes : game::CoopCutscenes::Off;
     m.gameSpeed = t.gameSpeed;
     m.inputDelay = static_cast<std::uint32_t>(std::clamp(t.inputDelay, 1, 60));
@@ -548,6 +570,13 @@ bool lobbyHasEnemies(const LobbyState& s) {
     return loners + static_cast<int>(teams.size()) >= 2;
 }
 
+const LobbyPlayer* mapLimitProblem(const LobbyState& s) {
+    if (!s.set.loading() && s.set.mode != LobbyMode::CoopCampaign)
+        for (const auto& p : s.players)
+            if (p.human && p.mapLimit() < s.set.mapSide) return &p;
+    return nullptr;
+}
+
 std::string lobbyBlocker(const LobbyState& s) {
     const LobbySettings& t = s.set;
     const int h = humans(s), rows = static_cast<int>(s.players.size());
@@ -563,6 +592,10 @@ std::string lobbyBlocker(const LobbyState& s) {
             if (what == FilesState::Different) return n + " has other files than the host for this " + (t.mode == LobbyMode::CoopCampaign ? "mission" : "map");
             return "checking " + n + "'s files";
         }
+    }
+    if (const auto* p = mapLimitProblem(s)) {
+        const auto limit = std::to_string(p->mapLimit());
+        return p->name + " cannot play this map: that player's game plays maps up to " + limit + " x " + limit + ".";
     }
     for (std::size_t i = 1; i < s.players.size(); ++i)
         if (s.players[i].human && !s.players[i].ready) return "waiting for " + s.players[i].name + " to be ready";
@@ -586,11 +619,19 @@ std::string lobbyBlocker(const LobbyState& s) {
         if (t.mission.empty() || t.missionSide < 0) return "choose a mission";
         break;
     }
-    if (t.mode != LobbyMode::CoopSkirmish) {  // two rows on one start position cannot both spawn there
-        for (std::size_t i = 0; i < s.players.size(); ++i)
-            for (std::size_t j = i + 1; j < s.players.size(); ++j)
-                if (s.players[i].spawn >= 0 && s.players[i].spawn == s.players[j].spawn && t.mode == LobbyMode::Versus)
-                    return "two players have the same start position";
+    // In a co-op skirmish all human commanders play the host's seat.
+    // Computers still have individual locations, subject to Shared starts.
+    if (t.mode != LobbyMode::CoopCampaign && !t.loading()) {
+        std::array<bool, game::kMaxSides> taken{};
+        for (std::size_t i = 0; i < s.players.size(); ++i) {
+            const auto& p = s.players[i];
+            if (i && p.human && t.mode == LobbyMode::CoopSkirmish) continue;
+            if (p.spawn < 0) continue;
+            if (p.spawn >= t.startSlots() || p.spawn >= game::kMaxSides) return "invalid start position";
+            if (taken[std::size_t(p.spawn)] && !(t.rules & game::mp_rules::kSharedStarts))
+                return "two players have the same start position";
+            taken[std::size_t(p.spawn)] = true;
+        }
     }
     return {};
 }
@@ -689,6 +730,21 @@ void LobbyHost::refreshContent() {
 }
 
 void LobbyHost::changed(bool resetReady) {
+    // A smaller map or turning off Shared can invalidate picks. Retain the first
+    // valid claim to each location and let the others start at Random.
+    const auto& set = state_.set;
+    if (set.mode != LobbyMode::CoopCampaign && !set.loading()) {
+        std::array<bool, game::kMaxSides> taken{};
+        for (std::size_t i = 0; i < state_.players.size(); ++i) {
+            auto& p = state_.players[i];
+            if (i && p.human && set.mode == LobbyMode::CoopSkirmish) p.spawn = -1;
+            if (p.spawn < 0) continue;
+            if (p.spawn >= set.startSlots() || p.spawn >= game::kMaxSides ||
+                (taken[std::size_t(p.spawn)] && !(set.rules & game::mp_rules::kSharedStarts)))
+                p.spawn = -1;
+            else taken[std::size_t(p.spawn)] = true;
+        }
+    }
     refreshContent();
     if (resetReady)
         for (std::size_t i = 1; i < state_.players.size(); ++i) state_.players[i].ready = false;
@@ -818,9 +874,9 @@ void LobbyHost::poll(std::uint64_t now) {
                         } else if (!old.customRgb && colourFree(state_, at, old.color)) {
                             np.color = old.color;
                         }
-                        bool spawnFree = old.spawn < state_.set.maxPlayers;
+                        bool spawnFree = old.spawn < state_.set.startSlots();
                         for (std::size_t i = 0; i < state_.players.size(); ++i)
-                            if (static_cast<int>(i) != at && old.spawn >= 0 && state_.players[i].spawn == old.spawn) spawnFree = false;
+                            if (static_cast<int>(i) != at && old.spawn >= 0 && state_.players[i].spawn == old.spawn && !(state_.set.rules & game::mp_rules::kSharedStarts)) spawnFree = false;
                         if (spawnFree) np.spawn = old.spawn;
                         returning_.erase(it);
                         break;
@@ -852,6 +908,7 @@ void LobbyHost::poll(std::uint64_t now) {
                 LobbyPlayer before = p;
                 if (!m.row.name.empty()) p.name = m.row.name;
                 p.house = m.row.house;
+                p.maxMapSide = m.row.maxMapSide;
                 if (m.row.customRgb) {
                     if (colourVerdict(state_, row, m.row.customRgb).ok()) {
                         p.customRgb = m.row.customRgb;
@@ -864,8 +921,8 @@ void LobbyHost::poll(std::uint64_t now) {
                 p.team = m.row.team;
                 bool spawnFree = true;
                 for (std::size_t i = 0; i < state_.players.size(); ++i)
-                    if (static_cast<int>(i) != row && m.row.spawn >= 0 && state_.players[i].spawn == m.row.spawn) spawnFree = false;
-                if (spawnFree && m.row.spawn < state_.set.maxPlayers) p.spawn = m.row.spawn;
+                    if (static_cast<int>(i) != row && m.row.spawn >= 0 && state_.players[i].spawn == m.row.spawn && !(state_.set.rules & game::mp_rules::kSharedStarts)) spawnFree = false;
+                if (spawnFree && m.row.spawn < state_.set.startSlots()) p.spawn = m.row.spawn;
                 p.ready = m.row.ready && m.seenVersion >= readyResetAt_;
                 p.seat = m.row.seat;
                 p.haveSave = m.row.haveSave;
@@ -878,7 +935,7 @@ void LobbyHost::poll(std::uint64_t now) {
                 refreshContent();
                 // Coalesce xferPct-only progress updates into the periodic kStateEveryMs broadcast
                 // instead of flooding full LobbyState packets to every client on every 1% step.
-                bool any = p.xfer != before.xfer || p.files != before.files || p.content != before.content || p.contentFor != before.contentFor || p.name != before.name || p.house != before.house || p.color != before.color || p.customRgb != before.customRgb || p.team != before.team ||
+                bool any = p.maxMapSide != before.maxMapSide || p.xfer != before.xfer || p.files != before.files || p.content != before.content || p.contentFor != before.contentFor || p.name != before.name || p.house != before.house || p.color != before.color || p.customRgb != before.customRgb || p.team != before.team ||
                            p.spawn != before.spawn || p.ready != before.ready || p.seat != before.seat || p.haveSave != before.haveSave || p.briefDone != before.briefDone || p.movieDone != before.movieDone;
                 for (std::size_t i = 0; i < m.chat.size(); ++i) {
                     const std::uint32_t idx = m.chatBase + static_cast<std::uint32_t>(i);
@@ -1085,7 +1142,11 @@ void LobbyClient::poll(std::uint64_t now) {
                     const LobbyPlayer& row = lobby_.players[static_cast<std::size_t>(you_)];
                     if (!mineInit_) {
                         const std::string name = mine_.name;
+                        // Capabilities describe this client. The host created the
+                        // provisional row with its own graphics and device limits.
+                        const int limit = mine_.maxMapSide;
                         mine_ = row;
+                        mine_.maxMapSide = limit;
                         if (!name.empty()) mine_.name = name;
                         mineInit_ = true;
                         if (autoReady) mine_.ready = true;

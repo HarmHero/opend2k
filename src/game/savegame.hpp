@@ -33,7 +33,7 @@ namespace d2k::game {
 class World;
 
 inline constexpr char kSaveMagic[8] = {'D', '2', 'K', 'S', 'A', 'V', 'E', '\0'};
-inline constexpr std::uint32_t kSaveVersion = 26;  // 2: cheat state (World::cheats_); 3: Side::autoQueue;
+inline constexpr std::uint32_t kSaveVersion = 35;  // 35: Astra 0.0.7 combined (optional FUND / KIT1 metadata: per-AI credits, start kit); 34: the PUSH tail (Building placement: Push infantry, GitHub #90); 33: Modern movement corners on large maps (LRGE tail); 32: "AI: Modern" 0.0.7 (ModernAiArmy); 31: the large-map tail (LRGE); 30: Shift-queued orders (SHQU tail), 0.0.7 rules tail; 2: cheat state (World::cheats_); 3: Side::autoQueue;
                                                   // 4: community extended events (World::ext_, tags);
                                                   // 5: cheat reinforcements, rally points, Order payload
                                                   // 6: play as any side (World::scriptSide_, SaveMeta::playAsSide)
@@ -104,7 +104,25 @@ inline constexpr std::uint32_t kSaveVersion = 26;  // 2: cheat state (World::che
                                                   //    is built from the setup), which older builds cannot read
                                                   // 26: optional infantry turns marker and SaveMeta::infantryTurns
                                                   //    (mask 2 in the second rules byte)
+                                                  // 27: optional veterancy, live unit experience and SaveMeta bit 4
+                                                  // 28: independent factory production and SaveMeta bit 8,
+                                                  //     repeating unit turns and optional waiting buildings (YARD)
+                                                  // 29: the optional "SLON" rules tail ("Building decay: Off" /
+                                                  //     "Firing on the move: On") and SaveMeta bits 16 / 32 (sim-007)
+                                                  // 32: "AI: Modern" 0.0.7 (ai-007, kModernAi007Version):
+                                                  //     ModernAiArmy flank attacks, fallbacks, home defence,
+                                                  //     allied waves, raids, "AI: Scale to player" (only in the
+                                                  //     armies of a game with "AI: Modern" on)
 inline constexpr std::uint32_t kOldestSaveVersion = 6;
+// The 0.0.7 rules ("Build speed", "Multiplayer-only units: Off", "Idle harvesters", "Starport order limit: 6 per
+// starport", "Start positions: Shared"; savegame.cpp kRules007Version): their save data is written and read only once
+// kSaveVersion reaches this number, so until then every save stays byte-identical to dev's.
+// (Assigned at the merge, 2026-12-18: v30, shared with the Shift-queued orders tail.)
+inline constexpr std::uint32_t kRules007SaveVersion = 30;
+// "Building placement: Push infantry" (GitHub #90; savegame.cpp kPushInfantryMagic): the rule and the pending placements
+// in an optional "PUSH" world tail. Written and read only once kSaveVersion reaches this number, so until then every
+// save stays byte-identical to dev's (and a game with the rule on saves it off).
+inline constexpr std::uint32_t kPushInfantrySaveVersion = 34;  // (v34)
 
 struct SaveError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -201,6 +219,7 @@ struct SaveMeta {
     int playerHouse = 0, aiPlayers = 1, techLevel = 7;
     std::uint32_t startingCredits = 5000;
     int unitCount = 10, worms = 1, difficulty = 1;
+    int readyBases = 0;  // Skirmish start kit, independent of the army size (game/start_kit.hpp).
     int campaignHouse = -1, missionIndex = -1;  // where the menu returns after the game
     int playerSide = 0;
     int playAsSide = -1;  // GameStart::playAsSide ("Play as any side"; -1 = the mission's own side)
@@ -216,6 +235,15 @@ struct SaveMeta {
     int starportOrderLimit = 6;   // GameStart::starportLimitRule ("Starport order limit" 6/10/15/20, 0 Unlimited; v21)
     bool cdRules106 = false;      // GameStart::cdRules106Rule (the CD's data with the 1.06 rules; v18, bit 8)
     bool infantryTurns = false;   // GameStart::infantryTurnsRule (v26)
+    bool veterancy = false;       // GameStart::veterancyRule (v27)
+    bool factoryQueues = false;   // GameStart::factoryQueuesRule (v28)
+    bool noBuildingDecay = false; // GameStart::decayRule ("Building decay: Off"; bit 16 of the second rules byte)
+    bool fireOnTheMove = false;   // GameStart::fireMoveRule ("Firing on the move: On"; bit 32 of the second rules byte)
+    // 0.0.7 rules (savegame.cpp kRules007Version: bit 64 of the second rules byte, then a third rules byte):
+    int buildSpeed = 100;         // GameStart::buildSpeedRule ("Build speed" 100 / 150 / 200 / 300 percent)
+    bool noMpOnlyUnits = false;   // GameStart::mpUnitsRule ("Multiplayer-only units: Off")
+    bool idleHarvesters = false;  // GameStart::idleHarvestersRule ("Idle harvesters: Back to work")
+    bool sharedStarts = false;    // GameStart::sharedStartsRule ("Start positions: Shared"; only the setup)
     bool modernMovement = false;  // GameStart::modernMovement ("Unit movement: Modern"; v10)
     float cameraX = 0, cameraY = 0, cameraZoom = 1;
     std::uint32_t gameTicks = 0;  // informational (also in the world section)

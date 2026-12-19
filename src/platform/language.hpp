@@ -15,6 +15,9 @@ namespace d2k::platform {
 
 struct Settings;
 
+// The language in effect: Settings::language, or the data folder's stock language (a French / German / Spanish CD,
+// formats::lang::Sources::stockLanguage) while the player has not chosen one (Settings::languageChosen).
+std::string languageCode(const Settings& s);
 // The language parts chosen in the settings (Advanced overrides "" = follow the language).
 formats::lang::Selection languageSelection(const Settings& s);
 // Changes whenever anything that applyLanguage() depends on changes (incl. aiVoicesGeneration()).

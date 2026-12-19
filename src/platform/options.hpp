@@ -35,6 +35,15 @@ struct Options {
     bool updateCheck = false;
     std::string httpGetUrl, httpGetOut;
     std::string map;      // --map NAME: go straight into that mission (empty = main menu)
+    // Large maps (docs/large-maps.md): --map-file PATH plays a map by path as a skirmish map (tileset and _SPAWN.MIS
+    // as for 8PLAY1.MAP); --tile-map SRC.MAP --size WxH --out FILE writes SRC repeated to that size (a development tool).
+    std::string mapFile, tileMapSrc, tileMapOut;
+    int tileMapW = 0, tileMapH = 0;
+    // Map generator (docs/map-generator.md): --generate-map "<recipe or OD2K- code>" --out FILE writes FILE (.MAP) and
+    // FILE.ini; --mapgen-check FILE.MAP prints the checks; --mapgen-bench [--size WxH] times the sizes.
+    std::string generateMap, mapgenCheck;
+    bool mapgenBench = false;
+    int readyBases = -1;  // --ready-bases N: the skirmish start-kit rule (SkirmishSetup::readyBases); -1 = none
     int playAs = -1;      // --play-as SIDE: play the --map mission as that side (GameStart::playAsSide)
     int yourHouse = -1;   // --your-house atreides|harkonnen|ordos (or 0..2): GameStart::yourHouse ("Your house")
     std::string tileset;  // --tileset NAME.R16 (empty = take it from the map's mission file)
@@ -67,6 +76,9 @@ struct Options {
     int ticks = 0;         // --ticks N: simulate N ticks before showing/screenshotting
     int cdRules = -1;      // --cd-rules 1.00|1.06: the 1998 CD's data with its own / the 1.06 rules (docs/cd-vs-106.md)
     int infantryTurns = -1;  // --infantry-turns original|moving (Enhanced / 3D)
+    int extendedQueue = -1;  // --production-queue original|extended
+    int factoryQueues = -1;  // --factory-queues shared|independent
+    int veterancy = -1;  // --veterancy on|off (new games in Enhanced / 3D)
     int movement = -1;     // --movement original|modern ("Unit movement" of the games started; -1 = Settings)
     bool battle = false;   // --battle: every armed ground unit attacks the nearest enemy (demo)
     bool vfxDemo = false;  // --vfx-demo: a weapon effects gallery around --at (render checks; changes the world)
@@ -85,6 +97,7 @@ struct Options {
     std::string dustHaze;      // --dust-haze on|off (Reimagined; docs/3d-mode.md "Dust haze")
     std::string groundDust;    // --ground-dust on|off (Reimagined; vehicle dust trails, placement dust ring)
     std::string naturalGrade;  // --natural-grade on|off (Reimagined; docs/3d-mode.md "Realistic grade")
+    std::string epicSandworm;  // --epic-sandworm on|off (both 3D looks with Modern effects)
     std::string vehicleWrecks;  // --vehicle-wrecks on|off (Reimagined; docs/3d-mode.md "Vehicle wrecks")
     std::string headlights;     // --headlights warm|natural (docs/3d-mode.md "Headlight beams")
     std::string photoTerrain;      // --photo-terrain on|off (Reimagined; docs/3d-mode.md "Photo terrain")
@@ -115,6 +128,7 @@ struct Options {
     // --graphics-preset original|enhanced|3d|3d-classic: that graphics preset (Settings::applyPreset) before
     // the other flags, which then override single values; empty = none (one-frame runs: the defaults).
     std::string graphicsPreset;
+    std::string menuStyle;
     std::string artPack;   // --art-pack NAME (original|upscaled|<pack folder>; empty = the saved setting)
     std::string effects;   // --effects classic|modern (empty = the saved setting)
     std::string effectsIntensity;  // --effects-intensity clean|balanced|cinematic (empty = the saved setting)
@@ -124,14 +138,26 @@ struct Options {
     std::string smoothCamera;      // --smooth-camera on|off (empty = the saved setting / the default)
     std::string buildingPlacement; // --building-placement rise|dropin|assemble (3D models; empty = the saved setting)
     std::string attackMove;        // --attack-move on|off (empty = the saved setting / the default)
+    std::string attackMoveConfirm; // --attack-move-confirm right|left (Modern controls; empty = the saved setting)
     std::string minimapNav;        // --minimap-without-radar auto|original|navigate (empty = the saved setting / the default)
     std::string wildlife;          // --wildlife on|off (Enhanced / 3D; render/wildlife.*; empty = the saved setting / the default)
     std::string vehicleAnimation;  // --vehicle-animation original|modern (empty = the saved setting)
     std::string infantryScale;  // --infantry-scale 0.5|0.8|1|1.25|1.5 (Enhanced / 3D infantry size; empty = saved)
+    std::string minimapLook;  // --minimap-look original|detailed
+    std::string productionMenu;  // --production-menu auto|on|off
+    std::string compactSidebar;  // --compact-sidebar on|off
+    std::string sidebarLayout;  // --sidebar-layout full|compact|field|columns
+    std::string producerShortcuts;  // --producer-shortcuts off|services|credits
     std::string panelTransparency;  // --panel-transparency off|light|medium (Enhanced panel; empty = saved)
     std::string shroud;    // --shroud classic|soft (Enhanced shroud edge; empty = the saved setting)
     std::string shroudLook;  // --shroud-look black|sandstorm (Enhanced / 3D; docs/enhanced-graphics.md "Sandstorm shroud")
     std::string stormLightning;  // --storm-lightning on|off (the Sandstorm shroud's lightning; docs/enhanced-graphics.md)
+    // 0.0.7 map drawing (Settings::unitSilhouettes ... softMapEdge; docs/enhanced-graphics.md "Map readability"), on|off:
+    // --silhouettes, --bold-selection, --infantry-halo, --worm-health-bar, --unit-names, --soft-map-edge.
+    std::string unitSilhouettes, boldSelection, infantryHalo, wormHealthBar, unitNames, softMapEdge;
+    // --model-version latest|previous (Settings::modelVersion; --low-poly-soldiers on|off is the same, on = previous).
+    std::string modelVersion;
+    std::string decorProps;  // --decor-props on|off (Settings::decorProps; docs/decoration-props.md)
     // Option clips / screenshots only (ignored in a normal run, never saved): --health-bars selected|damaged|damaged-all|always|hover,
     // --smooth-motion on|off, --group-numbers off|selected|always (tools/release/render_option_clips.py).
     std::string healthBars, smoothMotion, groupNumbers;
@@ -162,7 +188,7 @@ struct Options {
     // --mp-headless: no window - scripted orders for this side, --ticks N (default 3000), prints
     // the final sync hash ("MP-RESULT ..."). --mp-sabotage T: one extra local order at tick T (a
     // deliberate desync). --name NAME: the player name. --mp-timeout S: give up waiting after S s.
-    // --mp-delay N: input delay in ticks (host). --mp-rules: comma list of modern,infantry-turns,unlimited-units,
+    // --mp-delay N: input delay in ticks (host). --mp-rules: comma list of modern,infantry-turns,veterancy,factory-queues,unlimited-units,
     // rally,queue,attack-move,unlimited-orders (host; default: the host's settings).
     bool mpHost = false;
     std::string mpJoin;          // HOST[:PORT]
@@ -240,6 +266,15 @@ struct Options {
     // uses DIR instead of <pref path>/saves (tests and screenshots).
     int loadSlot = -1, saveSlot = -1;
     std::string savesDir;
+    // Map editor (docs/map-editor.md): --editor [MAP] opens the editor (with that map: a .MAP stem of the data folder
+    // or a user package); --user-maps-dir DIR keeps user maps in DIR (tests); --editor-selftest: a synthetic map, a
+    // Test game of 200 ticks and back, then exit (0 = the document came back unchanged).
+    bool editor = false, editorSelftest = false;
+    // --mcp: the map editor's MCP server for AI assistants on stdin / stdout (docs/editor-mcp.md); no window.
+    // --mcp-code CODE: connect to the running game's editor at once (the code it shows).
+    bool mcp = false;
+    std::string mcpCode;
+    std::string editorMap, userMapsDir;
     std::string userDir;  // --user-dir DIR: ALL user data (settings, saves, logs, art packs, GameData, downloads) in DIR
     std::string mpDownloads;  // --mp-downloads DIR: where lobby file transfers go (default <prefPath>/mp-downloads)
     // --window WxH: initial window size in points (default 1280x800); --resolution R: the

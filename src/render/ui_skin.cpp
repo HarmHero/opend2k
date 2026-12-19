@@ -213,9 +213,68 @@ float iconSd(Icon icon, float u, float v) {
         }
         return d;
     }
+    case Icon::Wheel: {
+        const float tyre = std::abs(sdCircle(u, v, .5f, .5f, .361f)) - .049f;
+        const float centre = sdCircle(u, v, .5f, .5f, .105f);
+        const float hub = sdCapsule(u, v, .5f, .16f, .5f, .5f, .043f);
+        const float spokes = sdCapsule(std::abs(u - .5f), v, 0.f, .5f, .287f, .673f, .043f);
+        return std::min({tyre, centre, hub, spokes});
+    }
+    case Icon::Wings: {
+        static const std::vector<P2> wing{{.5f,.055f},{.58f,.29f},{.935f,.53f},{.935f,.63f},
+                                           {.587f,.535f},{.57f,.714f},{.704f,.847f},{.704f,.927f},
+                                           {.5f,.875f},{.296f,.927f},{.296f,.847f},{.43f,.714f},
+                                           {.413f,.535f},{.065f,.63f},{.065f,.53f},{.42f,.29f}};
+        return sdPoly(wing, u, v) - .009f;
+    }
     case Icon::None: break;
     }
     return 1e9f;
+}
+
+// Line pictograms for the compact desktop panel. These are rasterized once
+// at the active UI scale, including fractional and high-DPI sizes.
+float compactIcon(Icon icon, float u, float v) {
+    auto line = [&](float x, float y, float a, float b, float w = 0.041f) { return sdCapsule(u, v, x, y, a, b, w); };
+    auto rim = [](float d, float w = 0.038f) { return std::abs(d) - w; };
+    switch (icon) {
+    case Icon::Buildings: { // a pair of towers above the arched gate
+        static const std::vector<P2> gate{{.11f,.86f},{.11f,.28f},{.27f,.20f},{.27f,.43f},{.49f,.31f},
+                                          {.71f,.43f},{.71f,.20f},{.89f,.28f},{.89f,.86f}};
+        const float door = sdRound(u, v, .5f, .8f, .098f, .22f, .094f);
+        return std::max(std::min(rim(sdPoly(gate, u, v)), rim(door)), v - .897f);
+    }
+    case Icon::Infantry: { // hood, face opening and pauldrons
+        static const std::vector<P2> hood{{.23f,.47f},{.29f,.22f},{.43f,.12f},{.57f,.12f},{.71f,.22f},
+                                          {.77f,.47f},{.64f,.65f},{.5f,.72f},{.36f,.65f}};
+        u = .5f + std::abs(u - .5f);
+        return std::min({rim(sdPoly(hood, u, v)), line(.5f,.39f,.63f,.39f,.049f),
+                         line(.76f,.64f,.88f,.76f), line(.88f,.76f,.88f,.86f), line(.88f,.86f,.5f,.86f),
+                         line(.5f,.58f,.59f,.54f,.03f)});
+    }
+    case Icon::Vehicles: {
+        static const std::vector<P2> top{{.18f,.49f},{.28f,.26f},{.58f,.26f},{.69f,.49f}};
+        return std::min({rim(sdPoly(top,u,v)), line(.65f,.34f,.93f,.25f,.048f),
+                         rim(sdRound(u,v,.48f,.65f,.392f,.135f,.128f)),
+                         sdCircle(u,v,.31f,.65f,.045f), sdCircle(u,v,.48f,.65f,.045f), sdCircle(u,v,.65f,.65f,.045f)});
+    }
+    case Icon::Special: {
+        const float d = std::abs(u - .5f) + .82f * std::abs(v - .5f);
+        return std::min(rim(d - .34f, .05f), d - .145f);
+    }
+    case Icon::Guard: {
+        static const std::vector<P2> shield{{.5f,.10f},{.84f,.22f},{.80f,.58f},{.5f,.90f},{.20f,.58f},{.16f,.22f}};
+        return std::min({rim(sdPoly(shield,u,v)), line(.5f,.32f,.5f,.61f), line(.36f,.46f,.64f,.46f)});
+    }
+    case Icon::Retreat:
+        return std::min({line(.12f,.5f,.43f,.20f), line(.12f,.5f,.43f,.80f),
+                         line(.13f,.5f,.82f,.5f), line(.86f,.28f,.86f,.72f)});
+    case Icon::Repair: return std::max(iconSd(icon,u,v), -sdCircle(u,v,.24f,.78f,.034f));
+    case Icon::Sell: return rim(sdCircle(u,v,.5f,.5f,.38f),.034f);
+    case Icon::Upgrade: return iconSd(icon,u,v) + .016f;
+    case Icon::Starport: return rim(iconSd(icon,u,v),.045f);
+    default: return iconSd(icon,u,v);
+    }
 }
 
 }  // namespace
@@ -551,14 +610,15 @@ const UiSkin::Tex& UiSkin::baked(int kind, int w, int h, int state, int extra) {
         const int W = w + 2 * pad, H = h + 2 * pad;
         out.assign(std::size_t(W) * H, 0);
         const float is = fw;
+        const auto shape = state ? compactIcon : iconSd;
         const float so = std::max(1.0f, is * 0.05f);
         for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x) {
                 const float px = x + 0.5f - pad, py = y + 0.5f - pad;
                 float r = 0, g = 0, b = 0, a = 0;
-                const float ds = iconSd(icon, px / is, (py - so) / is) * is;
+                const float ds = shape(icon, px / is, (py - so) / is) * is;
                 if (ds < 3 * so) over(r, g, b, a, 0, 0, 0, 0.6f * clamp01(1.0f - ds / (2.5f * so)));
-                const float d = iconSd(icon, px / is, py / is) * is;
+                const float d = shape(icon, px / is, py / is) * is;
                 const float c = clamp01(0.5f - d);
                 if (c > 0) over(r, g, b, a, 255, 255, 255, c);
                 out[std::size_t(y) * W + x] = packF(r, g, b, a);
@@ -633,9 +693,9 @@ void UiSkin::drawBaked(const Tex& t, const SDL_FRect& r) {
     SDL_SetTextureAlphaModFloat(t.t, m);
 }
 
-void UiSkin::glyph(const SDL_FRect& r, Icon icon, Colour c) {
+void UiSkin::glyph(const SDL_FRect& r, Icon icon, Colour c, bool fine) {
     const int sz = std::max(4, int(std::round(std::min(r.w, r.h))));
-    const Tex& t = baked(6, sz, sz, 0, int(icon));
+    const Tex& t = baked(6, sz, sz, fine, int(icon));
     if (!t.t) return;
     SDL_SetTextureColorMod(t.t, c.r, c.g, c.b);
     const float m = c.a / 255.0f;

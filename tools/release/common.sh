@@ -27,6 +27,14 @@ finish_artifact() {
     echo "artifact: $f ($(size_mb "$f"), sha256 $(cut -d' ' -f1 < "$f.sha256"))"
 }
 
+# Writes <archive>.files (the per-file list, tools/release/file_list.py) next to a game build archive: the OpenD2K
+# Launcher updates an installed build with only the changed files (docs/launcher.md). Upload it with the archive.
+write_file_list() {
+    local f="$1" py="$REPO/.venv/bin/python"
+    [ -x "$py" ] || py=python3
+    "$py" -I "$REPO/tools/release/file_list.py" "$f" --name OpenD2K --version "$VERSION" | cut -f1,2
+}
+
 # The CC0 terrain textures are not in git (assets/terrain/.gitignore): packages should carry them so
 # the designed 3D terrain looks as intended. Warn (or fail with REQUIRE_TERRAIN=1) when missing.
 check_terrain_assets() {

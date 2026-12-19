@@ -6,6 +6,9 @@
 
 #include "platform/wifi_receive.hpp"  // ~Menu: the Wi-Fi receiver
 #include "platform/menu.hpp"
+#include "platform/map_labels.hpp"
+#include "platform/menu_starts.hpp"
+#include "game/start_kit.hpp"
 #include "platform/text_input.hpp"
 
 #include "common/utf8.hpp"
@@ -50,17 +53,10 @@ using render::trf;
 // "2500 7000 500") = 2500..7000 in steps of 500; 1000 and 10000 / 15000 / 20000 are our extras (not original;
 // CTLN7, Discord 2026-12-02). A saved amount not in the list (0.0.4 offered 7500) picks the nearest entry.
 const std::vector<int> kMpCredits = {1000, 2500, 3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500, 7000, 10000, 15000, 20000};
-const std::vector<int> kMpUnits = {0, 3, 5, 10};
-const std::vector<int> kMpSpeeds = {40, 60, 80, 100};
 const std::vector<int> kMpPauses = {0, 1, 3, 5, game::kUnlimitedPauses};
 const std::vector<int> kMpPauseMax = {0, 30, 60};
-constexpr int kMpColours[6] = {0, 1, 2, 3, 5, 6};  // COLOURS.BIN rows offered (as the Skirmish page)
 
-Colour colourSwatch(int c) {
-    static const Colour k[8] = {{56, 96, 214, 255}, {206, 44, 40, 255},  {48, 160, 64, 255}, {150, 70, 182, 255},
-                                {150, 150, 150, 255}, {140, 96, 52, 255}, {226, 184, 46, 255}, {230, 230, 230, 255}};
-    return k[c & 7];
-}
+Colour colourSwatch(int c) { return setup_ui::swatch(c); }
 // The swatch of a lobby row: its free colour, else the preset's.
 Colour rowSwatch(const net::LobbyPlayer& p) {
     if (!p.customRgb) return colourSwatch(p.color);
@@ -143,27 +139,37 @@ std::vector<std::pair<std::string, std::string>> mpRulesRows(const game::MpStart
     } else {
         out.emplace_back(tr("Starting credits"), std::to_string(m.startingCredits));
         out.emplace_back(tr("Tech level"), std::to_string(m.techLevel));
-        out.emplace_back(tr("Starting units"), m.unitCount == 0 ? std::string(tr("MCV only")) : trf("MCV + %d", m.unitCount));
+        out.emplace_back(tr("Start kit"), tr(game::startKit(m.readyBases).name));
+        out.emplace_back(tr("Starting units"), std::to_string(m.unitCount));
         out.emplace_back(tr("Worms"), tr(m.worms == 0 ? "Off" : m.worms == 1 ? "Low" : m.worms == 2 ? "Medium" : "High"));
         out.emplace_back(tr("Crates"), tr(m.crates ? "On" : "Off"));
         out.emplace_back(tr("AI difficulty"), tr(m.difficulty == 0 ? "Easy" : m.difficulty == 2 ? "Hard" : "Normal"));
         onOff("AI", r::kModernAi, "Original", "Modern");  // (next to the difficulty: the computer players' behaviour)
     }
-    const int speed = indexOf(kMpSpeeds, m.gameSpeed, -1);
-    static const char* const kSpeedNames[] = {"Slow", "Normal", "Fast", "Fastest"};
-    out.emplace_back(tr("Game speed"), speed >= 0 ? std::string(tr(kSpeedNames[speed])) : std::to_string(m.gameSpeed));
+    out.emplace_back(tr("Game speed"), Settings::speedLabels()[Settings::speedStep(m.gameSpeed)]);
     onOff("Unit movement", r::kModernMovement, "Original", "Modern");
+    onOff("Fog of war", r::kFogOfWar, "Off", "On");
     onOff("Infantry turns", r::kInfantryTurns, "Original", "On the move");
+    onOff("Veterancy", r::kVeterancy, "Off", "On");
+    onOff("Factory queues", r::kFactoryQueues, "Shared", "Independent");
     onOff("Delivery retries", r::kStarportRetry, "Off", "On");
     onOff("Build on top row", r::kBuildTopRow, "Off", "On");
     onOff("Wall repair", r::kWallRepair, "Off", "On");
     {
-        const int limit = r::starportLimitOf(m.rules);
-        out.emplace_back(tr("Starport order limit"), limit == 0 ? std::string(tr("Unlimited")) : limit == 6 ? std::string(tr("Original")) + " (6)" : std::to_string(limit));
+        out.emplace_back(tr("Starport order limit"), starportLimitName(r::starportLimitOf(m.rules)));
     }
+    // 0.0.7 rules (not original): Build speed (DaveKing12345, #86), Multiplayer-only units (DaveKing12345, #88),
+    // Idle harvesters (MrChaser and strategyfun), Start positions (Pirate667; skirmish only).
+    out.emplace_back(tr("Build speed"), buildSpeedNames()[static_cast<std::size_t>(buildSpeedIndex(r::buildSpeedOf(m.rules)))]);
+    if (!m.campaign()) onOff("Multiplayer-only units", r::kNoMpOnlyUnits, "On", "Off");
+    onOff("Idle harvesters", r::kIdleHarvesters, "Original", "Back to work");
+    if (!m.campaign()) onOff("Start positions", r::kSharedStarts, "Original", "Shared");
     onOff("Last enemy units", r::kIgnoreLastHarvesters, "Original", "Ignore harvesters");
     onOff("Worms eat thumpers", r::kWormsEatThumpers, "Original", "On");
     onOff("Free harvester", r::kFreeHarvester, "Original", "On");
+    onOff("Concrete", r::kNoBuildingDecay, "Original", "Not needed");
+    onOff("Firing on the move", r::kFireOnTheMove, "Original", "On");
+    out.emplace_back(tr("Building placement"), tr((m.rules2 & game::mp_rules2::kPushInfantry) ? "Push infantry" : "Original"));
     if (m.campaign() || coop) {  // (co-op only: versus never scales the computer players)
         static const char* const kStrength[] = {"Normal", "Co-op (scaled)", "Hard co-op"};
         out.emplace_back(tr("Enemy strength"), tr(kStrength[r::enemyStrengthOf(m.rules)]));
@@ -278,14 +284,29 @@ MenuResult Menu::pageMpResult() {
         return w > room && w > 0 ? std::max(0.6f, room / w) : 1.0f;
     };
     const SDL_FRect lobbyR = st_.r(277, 367, 82, 22), continueR = st_.r(470, 367, 82, 22);
-    const std::string lobbyLabel = tr("Back to lobby"), continueLabel = tr("Continue");
-    if (canReturn && ui_.button(lobbyR, lobbyLabel, ButtonStyle::Primary, true, fit(lobbyLabel, lobbyR))) {
-        mpBackToLobby();
+    // A won co-op campaign mission: going back opens the lobby with the campaign's next mission chosen, so say so.
+    const bool nextMission = mpResult_.won && mpResult_.start.mp && mpResult_.start.mp->campaign() &&
+                             mpNextMission(mpResult_.start.mp->mission, mpResult_.start.mp->campaignId) >= 0;
+    // Continue goes back to the room's lobby (owner 2026-12-14, MrChaser and strategyfun's co-op stream: they pressed
+    // Continue / Enter and left the room, the host's leaving closed it for everybody): Continue (Next mission after a
+    // won co-op campaign mission), Enter, gamepad A and Esc all go back; leaving takes the separate "Leave the room".
+    // When going back is not possible (the host closed the room) Continue opens the multiplayer page as before.
+    const std::string goLabel = nextMission ? tr("Next mission") : tr("Continue"), leaveLabel = tr("Leave the room");
+    if (canReturn) {
+        if (ui_.button(lobbyR, goLabel, ButtonStyle::Primary, true, fit(goLabel, lobbyR)) || ui_.takeActivate() || ui_.takeBack()) {
+            mpBackToLobby();
+            return res;
+        }
+        if (ui_.button(continueR, leaveLabel, ButtonStyle::Normal, true, fit(leaveLabel, continueR))) {
+            mpResult_.net.reset();  // (leaves the room: a host tells the others it is closed)
+            mpResult_.fakeReturn = false;
+            open(MenuPage::Multiplayer);
+        }
         return res;
     }
-    if (ui_.button(continueR, continueLabel, canReturn ? ButtonStyle::Normal : ButtonStyle::Primary, true, fit(continueLabel, continueR)) ||
-        ui_.takeBack() || ui_.takeActivate()) {
-        mpResult_.net.reset();  // (leaves the room: a host tells the others it is closed)
+    if (ui_.button(continueR, tr("Continue"), ButtonStyle::Primary, true, fit(tr("Continue"), continueR)) || ui_.takeBack() ||
+        ui_.takeActivate()) {
+        mpResult_.net.reset();
         mpResult_.fakeReturn = false;
         open(MenuPage::Multiplayer);
     }
@@ -308,7 +329,7 @@ void Menu::mpBackToLobby() {
         showNotice(trNet(err));
         return;
     }
-    net_->attachContent(dataDir_);
+    net_->attachContent(dataDir_, library_.hosted());
     if (net::LobbyHost* lh = net_->lobbyHost()) {
         const net::LobbySettings& set = lh->state().set;
         if (set.mode == net::LobbyMode::CoopCampaign && mpResult_.won) {
@@ -327,6 +348,8 @@ void Menu::mpBackToLobby() {
     }
     lobbyRulesScroll_ = lobbyChatScroll_ = 0;
     lobbyPicker_ = 0;
+    lobbyMapLarge_ = false;
+    lobbyPickSeat_ = -1;
     lobbyBriefing_ = lobbyColourPick_ = false;
     open(MenuPage::Lobby);
 }
@@ -410,19 +433,12 @@ std::string Menu::localFieldText(int id, const std::string& value) const {
 // stops; returns true when Enter was pressed in it.
 bool Menu::textField(const SDL_FRect& r, const std::string& label, std::string& value, int id, std::size_t maxLen,
                      bool placeholder, TextFieldLimit limit, std::size_t utf8MaxLen) {
-    const float s = ui_.textScale;
-    const float mx = ui_.mouseX(), my = ui_.mouseY();
-    const bool hover = mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h;
     if (ui_.clicked()) {
-        if (hover && editField_ != id) {
-            if (editField_ >= 0 && window_) SDL_StopTextInput(window_);
-            editField_ = id;
-            if (window_) SDL_StartTextInput(window_);
-            ui_.takeTextInput();
-            ui_.takeBackspaces();
-        } else if (!hover && editField_ == id) {
+        if (ui_.overField(r) && editField_ != id) {
             stopTextInput();
-        }
+            editField_ = id;
+            ui_.startText(window_);
+        } else if (!ui_.overField(r) && editField_ == id) stopTextInput();
     }
     const bool editing = editField_ == id;
     const int cp = formats::lang::activeCodepage();
@@ -463,27 +479,7 @@ bool Menu::textField(const SDL_FRect& r, const std::string& label, std::string& 
         submit = enterPressed_ && t.find(' ') == std::string::npos;
         if (submit) enterPressed_ = false;
     }
-    ui_.fill(r, Colour{12, 8, 5, 210});
-    ui_.outline(r, editing ? theme::kAccent : hover ? Colour{190, 140, 80, 255} : theme::kEdge, 1);
-    float x = r.x + 6 * s;
-    const float ty = r.y + (r.h - ui_.textHeight(s)) / 2;
-    if (!label.empty() && placeholder) {  // no label column: the text starts at the field's edge; the label is a hint while empty
-        if (value.empty() && !editing) ui_.text(label, x, ty, theme::kDim, s);
-    } else if (!label.empty()) {
-        ui_.text(label, x, ty, theme::kDim, s);
-        x = r.x + std::max(r.w * 0.34f, ui_.textWidth(label, s) + 14 * s);
-    }
-    std::string shown = legacyCp != 0 ? formats::lang::toUtf8(value, legacyCp) : uiUtf8(value);
-    const bool caret = editing && (SDL_GetTicks() / 500) % 2 == 0;
-    const float room = r.x + r.w - 6 * s - x;
-    while (!shown.empty() && ui_.textWidth(shown + "_", s) > room) {
-        const char* next = shown.data();
-        std::size_t remaining = shown.size();
-        SDL_StepUTF8(&next, &remaining);
-        // SDL stops at an embedded NUL. Keep advancing through the display copy.
-        shown.erase(0, std::max<std::size_t>(1, shown.size() - remaining));
-    }
-    ui_.text(shown + (caret ? "_" : ""), x, ty, theme::kText, s);
+    ui_.textField(r, label, legacyCp != 0 ? formats::lang::toUtf8(value, legacyCp) : uiUtf8(value), editing, placeholder);
     return submit;
 }
 
@@ -501,6 +497,7 @@ const std::vector<Menu::MpMission>& Menu::mpMissions() const {
     const std::string key = std::string(tr("Atreides")) + "|" + tr("Emperor") + "|" + std::to_string(catalog_.custom.size());
     if (key == mpMissionsKey_ && !mpMissionsCache_.empty()) return mpMissionsCache_;
     mpMissionsKey_ = key;
+    missionCache().clear();  // refreshed packages may have the same file name but new sides
     std::vector<MpMission>& out = mpMissionsCache_;
     out.clear();
     std::set<std::string> seen;  // a mission in two campaigns is listed once
@@ -545,6 +542,8 @@ const std::vector<Menu::MpMission>& Menu::mpMissions() const {
         if (!m.builtin.empty() || inCampaign.count(static_cast<int>(i))) continue;
         add(m.map, m.name.empty() ? m.map : m.name, "", std::string(tr("Community")) + " - " + tr("Other missions"));
     }
+    for (const auto& m : library_.missions)
+        if (library_.package(m.map, true, true)) add(m.map, m.name, "", tr("User missions"));
     return out;
 }
 
@@ -570,10 +569,11 @@ const std::vector<Menu::MpMap>& Menu::mpMaps() {
     for (const SkirmishMap& m : catalog_.skirmish) {
         MpMap x;
         x.file = m.file;
+        x.info = m.info;
         x.stem = m.stem;
         auto [name, detail] = splitMapLabel(m);
         x.name = std::move(name);
-        x.detail = std::move(detail);
+        x.detail = mapClass(x.info) == game::MapClass::Original ? std::move(detail) : mapDimensions(x.info.width, x.info.height);
         x.stockName = m.stockName.substr(0, m.stockName.find(" ("));
         x.maxPlayers = std::clamp(m.maxPlayers, 2, 8);
         x.community = !originalMpMap(m.stem);
@@ -605,7 +605,9 @@ const std::vector<Menu::MpMap>& Menu::mpMaps() {
             x.name = x.stem;
             x.community = true;
             x.group = tr("Community maps");
-            x.maxPlayers = std::clamp(formats::mapStartPositions((std::filesystem::path(mapsDir) / f).string()), 2, 8);
+            x.info = formats::inspectMap((std::filesystem::path(mapsDir) / f).string());
+            if (mapClass(x.info) != game::MapClass::Original) x.detail = mapDimensions(x.info.width, x.info.height);
+            x.maxPlayers = std::clamp(x.info.starts, 2, 8);
             have.insert(lowerOf(f));
             comm.push_back(std::move(x));
         }
@@ -614,21 +616,37 @@ const std::vector<Menu::MpMap>& Menu::mpMaps() {
     for (const MissionInfo& m : catalog_.custom) {
         if (!m.builtin.empty() || !m.modsFolder.empty() || have.count(lowerOf(m.map))) continue;
         const std::string path = formats::findDataMap(dataDir_, m.map);
-        const int starts = path.empty() ? 0 : formats::mapStartPositions(path);
-        if (starts < 2) continue;
+        const auto info = formats::inspectMap(path);
+        if (info.starts < 2) continue;
         MpMap x;
+        x.info = info;
         x.file = m.map;
         x.stem = m.stem;
         x.name = m.name.empty() ? m.stem : m.name;
-        x.detail = m.author;
+        x.detail = mapClass(info) == game::MapClass::Original ? m.author : mapDimensions(info.width, info.height);
         x.community = true;
         x.group = tr("Community maps");
-        x.maxPlayers = std::clamp(starts, 2, 8);
+        x.maxPlayers = std::clamp(info.starts, 2, 8);
         have.insert(lowerOf(m.map));
         comm.push_back(std::move(x));
     }
     mpMapsCache_ = std::move(orig);
     mpMapsCache_.insert(mpMapsCache_.end(), std::make_move_iterator(comm.begin()), std::make_move_iterator(comm.end()));
+    for (std::size_t i = catalog_.skirmish.size(); i < library_.skirmish.size(); ++i) {
+        const auto& m = library_.skirmish[i];
+        const auto* user = library_.package(m.file, false, true);
+        if (!user || !have.insert(lowerOf(m.file)).second) continue;
+        MpMap choice;
+        choice.name = m.name;
+        choice.stem = m.stem;
+        choice.file = m.file;
+        choice.info = m.info;
+        choice.maxPlayers = m.maxPlayers;
+        choice.detail = mapDimensions(m.info.width, m.info.height);
+        choice.group = tr("User maps");
+        choice.overlay = user->dir;
+        mpMapsCache_.push_back(std::move(choice));
+    }
     return mpMapsCache_;
 }
 
@@ -675,6 +693,9 @@ void Menu::mpMapInto(net::LobbySettings& set, int mapIndex) {
     set.map = m.file;
     set.mapTitle = m.stockName.empty() ? m.name : m.stockName;
     set.maxPlayers = std::clamp(m.maxPlayers, 2, 8);
+    const auto info = m.overlay.empty() ? formats::inspectMap(formats::findDataMap(dataDir_, m.file)) : m.info;
+    set.startCount = info.starts;
+    set.mapSide = std::max(info.width, info.height);
     settings_.skirmishMap = m.stem;
 }
 
@@ -695,39 +716,55 @@ std::string Menu::mpMapTitle(const std::string& title, const std::string& file, 
 }
 
 bool Menu::mpMissionInto(net::LobbySettings& set, int index) {
-    const auto list = mpMissions();
+    const auto& list = mpMissions();
     if (list.empty()) return false;
     index = std::clamp(index, 0, static_cast<int>(list.size()) - 1);
     const MpMission& m = list[static_cast<std::size_t>(index)];
     auto& cache = missionCache();
     auto it = cache.find(dataDir_ + "|" + m.map);
-    if (it == cache.end()) it = cache.emplace(dataDir_ + "|" + m.map, coopMissionInfo(dataDir_, m.map)).first;
+    if (it == cache.end()) {
+        const auto* package = library_.package(m.map, true, true);
+        it = cache.emplace(dataDir_ + "|" + m.map, coopMissionInfo(dataDir_, m.map, package ? package->dir : std::string{})).first;
+    }
     const CoopMissionInfo& ci = it->second;
     set.mission = m.map;
     set.missionTitle = m.title;
     set.campaignId = m.campaignId;
     set.maxPlayers = 4;
+    set.startCount = 0;
+    set.mapSide = 0;
     coopInto(set, ci);  // availability, reasons, spawn; the default = the best mode offered
     return ci.ok;
 }
 
-void Menu::mpPreview(const std::string& file, bool mission) {
-    if (file.empty() || file == mpPreviewFile_) return;
-    mpPreviewFile_ = file;
+void Menu::mpPreview(const std::string& file, bool mission, const std::string& overlay) {
+    // A transfer can replace a local map of the same name while the lobby stays open.
+    const auto revision = net_ ? net_->downloadRevision() : 0;
+    const std::string key = overlay.empty() ? file : overlay + "/" + std::to_string(revision) + "/" + file;
+    if (!key.empty() && key == mpPreviewFile_) return;
+    mpPreviewFile_ = key;
+    mpPreviewInfo_ = {};
+    preview_.clear();
     previewFor_ = -1;  // (the Skirmish page builds its own again)
+    if (file.empty()) return;
     try {
-        const std::string mapsDir = formats::dataSubdir(dataDir_, "maps"), missionsDir = formats::missionsDir(dataDir_);
+        const auto& root = overlay.empty() ? dataDir_ : formats::overlayDataDir(overlay);
+        const std::string mapsDir = formats::dataSubdir(root, "maps"), missionsDir = formats::missionsDir(root);
         std::string path = formats::findFileNoCase(mapsDir, file);
         if (path.empty() && !missionsDir.empty()) path = formats::findFileNoCase(missionsDir, file);
         if (path.empty()) return;
+        mpPreviewInfo_ = formats::inspectMap(path, false);
+        if (!mpPreviewInfo_.complete || std::max(mpPreviewInfo_.width, mpPreviewInfo_.height) > game::kFlatMapMax) return;
         std::string tiles = formats::findFileNoCase(dataDir_, "BLOXBGBS.R16");
-        if (mission) {
+        if (mission || !overlay.empty()) {
             const std::string stem = std::filesystem::path(file).stem().string();
             std::string mis = formats::findFileNoCase(mapsDir, "_" + stem + ".MIS");
             if (mis.empty() && !missionsDir.empty()) mis = formats::findFileNoCase(missionsDir, stem + ".MIS");
+            if (mis.empty() && !missionsDir.empty()) mis = formats::findFileNoCase(missionsDir, "_" + stem + ".MIS");
             if (!mis.empty()) {
                 const auto m = formats::loadMis(mis);
-                const std::string t = formats::findFileNoCase(dataDir_, m.tileset + ".R16");
+                auto t = formats::findFileNoCase(dataDir_, m.tileset + ".R16");
+                if (t.empty()) t = formats::findFileNoCase(dataDir_, m.tileset + ".R8");
                 if (!t.empty()) tiles = t;
             }
         }
@@ -735,6 +772,21 @@ void Menu::mpPreview(const std::string& file, bool mission) {
     } catch (const std::exception& e) {
         SDL_Log("Map preview: %s", e.what());
     }
+}
+
+// Shared by the Host tab and the lobby chooser, including keyboard activation.
+static bool mapOverview(Ui& ui, const render::MapPreview& preview, const SDL_FRect& pv, const formats::MapInfo& meta,
+                        float scale, float unit, bool threeD, std::string& info) {
+    const auto area = setup_ui::overviewArea(ui, {pv.x + 4, pv.y + 4, pv.w - 8, pv.h - 8}, meta.width, meta.height, scale);
+    if (const auto issue = mapIssue(meta, threeD); !issue.empty()) {
+        preview.drawTerrain(area);
+        setup_ui::mapNotice(ui, area, issue, scale);
+        info = meta.complete ? mapLimitHint(threeD) : "";
+        return false;
+    }
+    setup_ui::numberedMap(ui, preview, area, 19 * unit);
+    if (mapClass(meta) == game::MapClass::Experimental) info = std::string(tr("Modern AI only")) + "   ·   " + info;
+    return true;
 }
 
 // Co-op missions keep their map hidden in the lobby (like the campaign, which never shows a mission's map before the
@@ -753,6 +805,13 @@ void Menu::pollNetDuringMovie() {
 void Menu::pollNet(MenuResult& res) {
     if (!net_) return;
     const std::uint64_t now = SDL_GetTicks();
+    if (auto* lc = net_->lobbyClient()) {
+        const int cap = supportedMapSide(settings_.threeD());
+        if (lc->mine().maxMapSide != cap) {
+            lc->mine().maxMapSide = cap;
+            lc->changed();
+        }
+    }
     net_->poll(now);
     for (auto& p : previewNet_)
         if (p) p->poll(now);
@@ -794,16 +853,27 @@ bool Menu::mpHostSettings(net::LobbySettings& set, net::LobbyPlayer& me) {
     set.mode = static_cast<net::LobbyMode>(mode);
     bool ok = true;
     if (mode == 2) ok = mpMissionInto(set, mpMissionSel_);
-    else mpMapInto(set, mpMapSel_);
+    else {
+        mpMapInto(set, mpMapSel_);
+        if (const auto issue = mapIssue(formats::inspectMap(formats::findDataMap(dataDir_, set.map), false), settings_.threeD());
+            !issue.empty()) {
+            showNotice(issue);
+            return false;
+        }
+    }
     set.techLevel = settings_.skirmishTech;
     set.credits = static_cast<std::uint32_t>(settings_.skirmishCredits);
     set.unitCount = settings_.skirmishUnits;
+    set.readyBases = mode == 2 ? 0 : settings_.skirmishKit;
     set.worms = settings_.skirmishWorms;
     set.difficulty = settings_.skirmishDifficulty;
     set.crates = settings_.skirmishCrates;
     set.rules = lobbyRulesOf(settings_);
+    set.rules2 = lobbyRules2Of(settings_);
     // "Transfers to allies" (strategyfun and MrChaser, YouTube co-op stream; the owner): Units + credits in co-op, off in versus.
     set.rules = game::mp_rules::withTransfers(set.rules, mode == 0 ? game::mp_rules::kTransfersOff : game::mp_rules::kTransfersAll);
+    // "Fog of war" (Mihail, Discord; game/fog.hpp): on in versus, off in co-op.
+    set.rules = mode == 0 ? (set.rules | game::mp_rules::kFogOfWar) : (set.rules & ~game::mp_rules::kFogOfWar);
     set.gameSpeed = settings_.gameSpeed;
     set.leaverAi = mode == 0;  // versus: the computer takes a leaver's side; co-op: the partner plays on
     if (!ok) {
@@ -820,8 +890,10 @@ bool Menu::mpHostSettings(net::LobbySettings& set, net::LobbyPlayer& me) {
         myTeam = m.team;
     }
     // A remembered room can predate the switch back to Original graphics.
-    if (settings_.graphics == Settings::Graphics::Original) set.rules &= ~game::mp_rules::kInfantryTurns;
+    if (settings_.graphics == Settings::Graphics::Original)
+        set.rules &= ~(game::mp_rules::kInfantryTurns | game::mp_rules::kVeterancy);
     me = net::LobbyPlayer{};
+    me.maxMapSide = supportedMapSide(settings_.threeD());
     me.team = mode == 0 ? myTeam : 0;
     me.name = localFieldText(1, settings_.playerName);
     me.house = settings_.skirmishHouse;
@@ -844,6 +916,7 @@ void Menu::mpOpenHostedLobby() {
             row.house = a.house;
             row.team = a.team;
             row.difficulty = a.difficulty;
+            row.aiCredits = a.credits;
             bool used = false;  // (a preset another row has now: automatic)
             for (std::size_t i = 0; i + 1 < lh.state().players.size(); ++i)
                 if (a.color >= 0 && lh.state().players[i].color == a.color && !lh.state().players[i].customRgb) used = true;
@@ -854,6 +927,8 @@ void Menu::mpOpenHostedLobby() {
         lh.addComputer();
     }
     lobbyRulesScroll_ = lobbyChatScroll_ = 0;
+    lobbyPickSeat_ = -1;
+    lobbyMapLarge_ = false;
     open(MenuPage::Lobby);
 }
 
@@ -869,13 +944,17 @@ void Menu::mpRestoreChoice(int mode) {
         int pick = -1;
         for (std::size_t i = 0; i < list.size(); ++i)
             if (SDL_strcasecmp(list[i].map.c_str(), m.mission.c_str()) == 0 && (pick < 0 || list[i].campaignId == m.campaignId)) pick = static_cast<int>(i);
-        if (pick >= 0) mpMissionSel_ = pick;
+        if (pick >= 0) {
+            mpMissionSel_ = pick;
+            mpListScroll_ = Ui::kShowSelected;
+        }
         return;
     }
     const auto& maps = mpMaps();
     for (std::size_t i = 0; i < maps.size(); ++i)
         if (m.map.empty() ? maps[i].stem == settings_.skirmishMap : SDL_strcasecmp(maps[i].file.c_str(), m.map.c_str()) == 0) {
             mpMapSel_ = static_cast<int>(i);
+            if (!maps[i].overlay.empty() || mapClass(maps[i].info) != game::MapClass::Original) mpListScroll_ = Ui::kShowSelected;
             return;
         }
 }
@@ -903,12 +982,16 @@ void Menu::mpLobbyDefaults(net::LobbySettings& set) {
     set.techLevel = def.techLevel;
     set.credits = def.credits;
     set.unitCount = def.unitCount;
+    set.readyBases = def.readyBases;
     set.worms = def.worms;
     set.difficulty = def.difficulty;
     set.crates = def.crates;
     set.rules = lobbyRulesOf(d);
+    set.rules2 = lobbyRules2Of(d);
     set.rules = game::mp_rules::withTransfers(set.rules, set.mode == net::LobbyMode::Versus ? game::mp_rules::kTransfersOff
                                                                                            : game::mp_rules::kTransfersAll);
+    if (set.mode == net::LobbyMode::Versus) set.rules |= game::mp_rules::kFogOfWar;  // ("Fog of war": on in versus)
+    else set.rules &= ~game::mp_rules::kFogOfWar;
     set.gameSpeed = def.gameSpeed;
     set.pauses = def.pauses;
     set.pauseWho = def.pauseWho;
@@ -944,7 +1027,7 @@ MenuResult Menu::pageMultiplayer() {
     const bool connecting = net_ && !net_->isHost();
     // Back to where the page was opened from (the original MULTIPLAYERTYPE page in Graphics: Original).
     auto leavePage = [&]() {
-        if (mpFromOriginal_ && !settings_.enhanced()) {
+        if (mpFromOriginal_ && !settings_.enhancedMenus()) {
             mpFromOriginal_ = false;
             openOriginal({"MAINMENU", "MULTIPLAYERTYPE"});
         } else {
@@ -1077,19 +1160,21 @@ MenuResult Menu::pageMultiplayer() {
             }
         } else if (!mission && mpMapSel_ >= 0 && mpMapSel_ < static_cast<int>(maps.size())) {
             const MpMap& sm = maps[static_cast<std::size_t>(mpMapSel_)];
-            mpPreview(sm.file, false);
+            mpPreview(sm.file, false, sm.overlay);
             info = trf("Up to %d players", sm.maxPlayers);
-            if (sm.community) info += "  -  " + std::string(tr("community map"));
+            if (!sm.overlay.empty()) info += "  -  " + std::string(tr("User maps"));
+            else if (sm.community) info += "  -  " + std::string(tr("community map"));
             if (mode == 1) info += "  -  " + std::string(tr("all players share one base against the computer"));
         }
         if (mission) mpHiddenMapBox(pv);
-        else preview_.draw({pv.x + 4, pv.y + 4, pv.w - 8, pv.h - 8});
+        const bool available = mission ? !missions.empty()
+                                       : !maps.empty() && mapOverview(ui_, preview_, pv, mpPreviewInfo_, ts_, st_.s, settings_.threeD(), info);
         ui_.outline(pv, Colour{0, 0, 0, 220});
         ui_.wrapped(info, st_.r(326, 304, 286, 40), theme::kDim, ts_);
         const bool back = ui_.button(st_.r(84, 367, 82, 22), tr("Back"));
         const bool go = ui_.button(st_.r(mpHostInternet_ ? 412 : 470, 367, mpHostInternet_ ? 200 : 142, 22),
                                    mpHostInternet_ ? tr("Use this and go back") : tr("Host game"), ButtonStyle::Primary,
-                                   mission ? !missions.empty() : !maps.empty());
+                                   available);
         if (back || (ui_.takeBack() && editField_ < 0)) {
             stopTextInput();
             if (mpHostInternet_) {  // back to the Internet tab (the choice stays)
@@ -1119,7 +1204,7 @@ MenuResult Menu::pageMultiplayer() {
                 net_ = NetConnect::host(set, me, static_cast<std::uint16_t>(settings_.mpPort), mpRulesHash(dataDir_), err);
                 if (!net_) showNotice(trf("Could not host on UDP port %d: %s", settings_.mpPort, uiUtf8(trNet(err)).c_str()));
                 else {
-                    net_->attachContent(dataDir_);
+                    net_->attachContent(dataDir_, library_.hosted());
                     mpOpenHostedLobby();
                 }
             }
@@ -1261,8 +1346,12 @@ bool Menu::lobbyHasMatchingContent() {
 }
 
 const MissionInfo* Menu::lobbyDownloadedMission(const std::string& map) {
-    if (!net_ || net_->isHost()) return nullptr;
-    if (!lobbyHasMatchingContent()) return nullptr;
+    if (!net_ || !lobbyHasMatchingContent()) return nullptr;
+    if (net_->isHost()) {
+        for (const auto& item : library_.missions)
+            if (item.map == map && library_.package(item.map, true, true)) return &item;
+        return nullptr;
+    }
     const auto& overlay = net_->lobbyContentOverlay();
     if (overlay.empty()) {
         lobbyDownloadedOverlay_.clear();
@@ -1278,6 +1367,7 @@ const MissionInfo* Menu::lobbyDownloadedMission(const std::string& map) {
             const auto ini = loadDownloadedMissionIni(dataDir_, overlay, map);
             lobbyDownloadedMission_.name = formats::lang::sourceToUtf8(ini.name, ini.codepage);
             lobbyDownloadedMission_.briefing = formats::missionBriefingUtf8(ini);
+            lobbyDownloadedMission_.coopBriefing = formats::missionCoopBriefingUtf8(ini);
             if (lobbyDownloadedMission_.briefing.empty() && !ini.textUibBriefingKey.empty()) {
                 const auto mods = formats::missionModsDataDir(formats::overlayDataDir(overlay), ini);
                 const std::string name = ini.textUib.empty() ? "Text.UIB" : ini.textUib;
@@ -1301,6 +1391,43 @@ const MissionInfo* Menu::lobbyDownloadedMission(const std::string& map) {
         lobbyDownloadedRevision_ = revision;
     }
     return lobbyDownloadedMission_.map.empty() ? nullptr : &lobbyDownloadedMission_;
+}
+
+void Menu::resolveUserMap(GameStart& start) const {
+    // Saves and replays persist the file name. Explicit overlays (a download or
+    // an editor test) and installed names always have priority over a package.
+    if (!start.mapFile.empty() || !start.contentOverlay.empty()) return;
+    const auto* package = library_.package(start.map, !start.skirmish);
+    if (!package) return;
+    if (start.mp && start.mp->dataHash &&
+        mpContent(dataDir_, !start.skirmish, start.map, start.mp->campaignId, package->dir).lobbyHash() != start.mp->dataHash)
+        return;
+    start.contentOverlay = package->dir;
+    if (start.briefing.empty() && package->mission) start.briefing = package->description;
+}
+
+// A co-op game's GameStart: the mission's briefing (online co-op starts carry none: the Emperor and community missions
+// had no in-game briefing) and its co-op note, from this player's mission list (campaigns, custom / built-in campaigns,
+// or the files received in the lobby). Presentation only.
+void Menu::fillCoopBriefing(GameStart& gs) {
+    if (!gs.mp || !gs.mp->campaign()) return;
+    const MissionInfo* m = lobbyDownloadedMission(gs.map);
+    if (!m && !gs.contentOverlay.empty()) {
+        const auto* package = library_.package(gs.map, true);
+        if (package && package->dir == gs.contentOverlay) {
+            if (gs.briefing.empty()) gs.briefing = package->description;
+            return;
+        }
+    }
+    if (!m) {
+        for (const auto& h : catalog_.campaign)
+            for (const MissionInfo& mi : h) if (!m && SDL_strcasecmp(mi.map.c_str(), gs.map.c_str()) == 0) m = &mi;
+        for (const MissionInfo& mi : catalog_.custom)
+            if (!m && SDL_strcasecmp(mi.map.c_str(), gs.map.c_str()) == 0) m = &mi;
+    }
+    if (!m) return;
+    if (gs.briefing.empty() && !m->briefingNeedsUnverifiedUib) gs.briefing = m->briefing;
+    gs.coopBriefing = m->coopBriefing;
 }
 
 // The co-op lobby's local Briefing overlay: the mission's full name and briefing text, and Watch cutscene when
@@ -1339,6 +1466,8 @@ MenuResult Menu::lobbyBriefingPage(const std::string& map, const net::LobbyState
     const MissionInfo* briefing = downloaded ? downloaded : m;
     std::string txt;
     if (briefing && (!briefing->briefingNeedsUnverifiedUib || !net_ || net_->isHost())) txt = briefing->briefing;
+    // The mission's co-op note (CoopBriefing=, 0.0.7; MrChaser and strategyfun's co-op stream, E6V1), after the briefing.
+    if (briefing && !briefing->coopBriefing.empty() && !txt.empty()) txt += "\n\n" + std::string(tr("Co-op")) + ": " + briefing->coopBriefing;
     if (txt.empty()) {
         const bool loading = net_ && net_->lobby().set.loading();
         txt = tr(haveFiles || loading ? "(No briefing text.)"
@@ -1480,17 +1609,17 @@ MenuResult Menu::lobbyPickerPage() {
             info += "\n" + m.group;
         } else {
             const MpMap& m = mpMaps()[static_cast<std::size_t>(lobbyPickerSel_)];
-            mpPreview(m.file, false);
+            mpPreview(m.file, false, m.overlay);
             info = trf("Up to %d players", m.maxPlayers) + "\n" + m.group;
         }
     }
     if (mission) mpHiddenMapBox(pv);
-    else preview_.draw({pv.x + 4, pv.y + 4, pv.w - 8, pv.h - 8});
+    const bool available = !entries.empty() && (mission || mapOverview(ui_, preview_, pv, mpPreviewInfo_, ts_, st_.s, settings_.threeD(), info));
     ui_.outline(pv, Colour{0, 0, 0, 220});
     ui_.wrapped(info, st_.r(372, 188, 250, 80), theme::kDim, ts_);
-    const bool choose = ui_.button(st_.r(520, 367, 104, 22), tr("Choose"), ButtonStyle::Primary, !entries.empty()) || ui_.takeActivate();
+    const bool choose = (ui_.button(st_.r(520, 367, 104, 22), tr("Choose"), ButtonStyle::Primary, available) || ui_.takeActivate()) && available;
     const bool cancel = ui_.button(st_.r(20, 367, 100, 22), tr("Cancel")) || ui_.takeBack();
-    if (choose && !entries.empty()) {
+    if (choose) {
         net::LobbySettings edit = lh->state().set;
         if (mission) {
             mpMissionSel_ = lobbyPickerSel_;
@@ -1501,8 +1630,6 @@ MenuResult Menu::lobbyPickerPage() {
         }
         lh->edit().set = edit;
         auto& rows = lh->edit().players;
-        for (auto& p : rows)
-            if (p.spawn >= edit.maxPlayers) p.spawn = -1;
         if (!mission) {
             int humans = 0;
             for (const auto& p : rows) humans += p.human;
@@ -1535,8 +1662,14 @@ MenuResult Menu::pageLobby() {
     const net::LobbySettings& set = L.set;
     const int me = net_->myRow();
     const bool campaign = set.mode == net::LobbyMode::CoopCampaign, coop = set.mode == net::LobbyMode::CoopSkirmish;
-    // One text size for the dense lobby (row text, the row buttons and the rules), between the body and label sizes.
-    const float rs = std::max(ts_, std::round((ts_ + ui_.textScale) * 0.5f * 2) / 2);
+    // Keep the compact lobby inside the safe area. The map opens into a full touch picker.
+    if (phoneUi()) {
+        const auto bounds = safeArea();
+        st_.s = std::min(bounds.w / 640.f, bounds.h / 400.f);
+        st_.x = bounds.x + (bounds.w - 640 * st_.s) * .5f;
+        st_.y = bounds.y + (bounds.h - 400 * st_.s) * .5f;
+    }
+    const float rs = std::min(st_.s * .67f, std::max(ts_, std::round((ts_ + ui_.textScale) * 0.5f * 2) / 2));
     struct ScaleBack {
         Ui& ui;
         float v;
@@ -1579,13 +1712,70 @@ MenuResult Menu::pageLobby() {
         if (useLocalMap) where = mpMapTitle(set.mapTitle, set.map, host);
         else if (where.empty()) where = set.map;
     }
+    const bool selectable = !campaign && !set.loading();
+    auto canPick = [&](int row) {
+        if (!selectable || row < 0 || row >= int(L.players.size())) return false;
+        const bool human = L.players[std::size_t(row)].human;
+        return human ? row == me && (!coop || row == 0) : host;
+    };
+    if (!canPick(lobbyPickSeat_)) lobbyPickSeat_ = canPick(me) ? me : -1;
+    StartPicks picks;
+    setup_ui::Swatches colours{};
+    {
+        picks.count = selectable ? set.startSlots() : 0;
+        picks.shared = (set.rules & game::mp_rules::kSharedStarts) != 0;
+        picks.at.fill(-1);
+        for (std::size_t i = 0; selectable && i < L.players.size(); ++i) {
+            const auto& p = lc && int(i) == me ? lc->mine() : L.players[i];
+            if (coop && i && p.human) continue;
+            picks.at[i] = p.spawn;
+            colours[i] = rowSwatch(p);
+        }
+    }
+    const bool mapAvailable = selectable && (haveFiles || !set.contentHash);
+    if (!mapAvailable) lobbyMapLarge_ = false;
+    else mpPreview(set.map, false, net_->lobbyContentOverlay());
+    auto sendPick = [&] {
+        if (!canPick(lobbyPickSeat_)) return;
+        const int chosen = picks.at[std::size_t(lobbyPickSeat_)];
+        if (lc) {
+            lc->mine().spawn = chosen;
+            lc->changed();
+        } else if (host) {
+            lh->edit().players[std::size_t(lobbyPickSeat_)].spawn = chosen;
+            lh->changed(false);
+        }
+    };
+    if (lobbyMapLarge_) {
+        std::vector<setup_ui::Seat> rows;
+        for (std::size_t i = 0; i < L.players.size(); ++i) {
+            const auto& p = int(i) == me && lc ? lc->mine() : L.players[i];
+            rows.push_back({int(i) == me ? tr("You") : uiUtf8(p.name), p.house, canPick(int(i))});
+            if (i && coop && p.human) {
+                rows.back().house = rows.front().house;
+                rows.back().name += " (" + std::string(tr("shared")) + ")";
+                colours[i] = colours[0];
+            }
+        }
+        const float unit = phoneUi() ? dp() : st_.s * .7f;
+        const SDL_FRect area = phoneUi() ? safeArea() : st_.r(14, 14, 612, 372);
+        if (setup_ui::chooseOnMap(ui_, preview_, area, unit, ts_ * 1.1f, picks, colours, lobbyPickSeat_, rows, lobbyMapScroll_,
+                                  lobbyMapLarge_))
+            sendPick();
+        return res;
+    }
+    if (phoneUi()) {
+        ui_.textScale = st_.s * .8f;
+        ts_ = rs;
+    }
     title(std::string(tr("Lobby")) + "  -  " + where, 30, 18);
     ui_.textScale = rs;
     const float s = ui_.textScale;
     {
         std::string sub = std::string(tr(modeName(set.mode)));
         // The AI rule for everybody at a glance (the computer players' behaviour; also in the rules below).
-        sub += std::string("   ") + tr("AI") + ": " + tr((set.rules & game::mp_rules::kModernAi) ? "Modern" : "Original");
+        sub += set.experimentalMap() ? std::string("   ") + tr("Modern AI only")
+                                     : std::string("   ") + tr("AI") + ": " + tr((set.rules & game::mp_rules::kModernAi) ? "Modern" : "Original");
         if (host && net_->online()) {
             sub += "   " + lobbyOnlineLine();
         } else if (host) {
@@ -1603,12 +1793,19 @@ MenuResult Menu::pageLobby() {
     // Players.
     const SDL_FRect pp = st_.r(20, 56, 400, 168);
     ui_.panel(pp);
-    const float cols[] = {26, 140, 216, 280, 324, 372};
+    const float cols[] = {
+        26, 140, selectable ? 212.f : 216.f, selectable ? 265.f : 280.f, selectable ? 294.f : 324.f, selectable ? 338.f : 372.f, 371, 402};
     {
-        const char* heads[] = {"Player", "House", "Colour", "Team", "Position", "Ready"};
-        for (int i = 0; i < 6; ++i) {
-            const SDL_FRect h = st_.r(cols[i], 60, 0, 0);
-            ui_.text(tr(heads[i]), h.x, h.y, theme::kDim, rs);
+        const char* heads[] = {"Player", "House", "Colour", "Team", "Position", "Ready", "Credits"};
+        for (int i = 0; i < (selectable ? 7 : 6); ++i) {
+            if (selectable && i > 0) {
+                std::string label = tr(heads[i]);
+                if (i == 5) label = std::string(tr("AI")) + "/" + tr("Ready");
+                setup_ui::centred(ui_, st_.r(cols[i], 58, cols[i + 1] - cols[i], 15), label, rs, theme::kDim);
+            } else {
+                const SDL_FRect h = st_.r(cols[i], 60, 0, 0);
+                ui_.text(tr(heads[i]), h.x, h.y, theme::kDim, rs);
+            }
         }
     }
     const std::vector<std::string> teams = {"-", "1", "2", "3", "4"};
@@ -1621,6 +1818,11 @@ MenuResult Menu::pageLobby() {
         const bool mine = row == me;
         const bool hostEditsComputer = host && !p.human;
         if (mine) ui_.fill(st_.r(22, y - 1, 396, 18), Colour{255, 200, 120, 26});
+        if (canPick(row)) {
+            const auto target = st_.r(25, y, 112, 16);
+            if (ui_.button(target, "", row == lobbyPickSeat_ ? ButtonStyle::Primary : ButtonStyle::Subtle)) lobbyPickSeat_ = row;
+            ui_.describe(target, tr("Select a player, then a number on the map."));
+        }
         // Name.
         {
             const SDL_FRect n = st_.r(cols[0], y + 2, 0, 0);
@@ -1667,6 +1869,12 @@ MenuResult Menu::pageLobby() {
         bool changed = false;
         auto cycle = [&](float x, float w, const std::string& label, bool editable, Colour c = theme::kText) -> bool {
             const SDL_FRect r = st_.r(x, y, w, 16);
+            if (selectable) {
+                const bool hit = editable && ui_.button(r, "");
+                setup_ui::centred(ui_, r, label, rs, editable ? theme::kText : c);
+                if (hit && canPick(row)) lobbyPickSeat_ = row;
+                return hit;
+            }
             if (editable) return ui_.button(r, label, ButtonStyle::Normal, true);
             ui_.text(ui_.ellipsize(label, r.w, rs), r.x + 3 * s, r.y + (r.h - ui_.textHeight(rs)) / 2, c, rs);
             return false;
@@ -1719,23 +1927,27 @@ MenuResult Menu::pageLobby() {
             const SDL_FRect r = st_.r(cols[1], y + 2, 0, 0);
             ui_.text(tr("shares the host's base"), r.x, r.y, theme::kAccent, rs);
         } else {
-            // House.
-            if (!p.human) {  // a computer player: Random (the original's draw) or a house the host picks (team skirmish)
-                const std::string hl = !game::skirmishHouseValid(want.house) ? std::string(tr("Random")) : std::string(tr(skirmishHouseName(want.house)));
-                if (cycle(cols[1], 70, hl, hostEditsComputer, theme::kDim)) {
-                    want.house = nextSkirmishHouse(game::skirmishHouseValid(want.house) ? want.house : -1, true);
-                    changed = true;
-                }
-            } else if (cycle(cols[1], 70, tr(skirmishHouseName(want.house)), mine)) {  // (3: the Emperor, protocol 29)
-                want.house = nextSkirmishHouse(want.house, false);
+            // The badge and the text are one house control. The emblem identifies
+            // the faction even when the player chooses a different army colour.
+            const int emblem = want.house;
+            const bool random = !game::skirmishHouseValid(emblem);
+            const auto label = std::string(tr(random ? "Random" : skirmishHouseName(want.house)));
+            const bool edit = !set.loading() && (mine || hostEditsComputer);
+            const auto hr = st_.r(cols[1], y, 70, 16);
+            if (edit && ui_.button(hr, "")) {
+                want.house = nextSkirmishHouse(random ? -1 : want.house, !p.human);
+                if (canPick(row)) lobbyPickSeat_ = row;
                 changed = true;
             }
+            const float icon = random ? 0.f : 16.f;
+            setup_ui::badge(ui_, st_.r(cols[1] + 1, y + 1, 14, 14), emblem);
+            setup_ui::centred(ui_, st_.r(cols[1] + icon, y, 70 - icon, 16), label, rs, p.human || edit ? theme::kText : theme::kDim);
             // Colour.
             if (p.human) {
                 const SDL_FRect sw = st_.r(cols[2], y + 3, 10, 10);
                 ui_.fill(sw, rowSwatch(want));
                 ui_.outline(sw, Colour{0, 0, 0, 255}, 1);
-                if (cycle(cols[2] + 12, 50, want.customRgb ? tr("Custom") : tr(colourName(want.color)), mine)) {  // opens the picker
+                if (cycle(cols[2] + 12, 39, want.customRgb ? tr("Custom") : tr(colourName(want.color)), mine && selectable)) {  // opens the picker
                     colourPicker_.open(net::rowRgb(want), want.customRgb ? -1 : want.color);
                     lobbyColourPick_ = true;
                 }
@@ -1745,50 +1957,44 @@ MenuResult Menu::pageLobby() {
                     ui_.fill(sw, rowSwatch(want));
                     ui_.outline(sw, Colour{0, 0, 0, 255}, 1);
                 }
-                if (cycle(cols[2] + 12, 50, want.color < 0 ? std::string(tr("Auto")) : std::string(tr(colourName(want.color))), hostEditsComputer,
-                          theme::kDim)) {
-                    // The order: Auto, then the six presets of the Skirmish page (kMpColours), skipping colours in use.
-                    int at = -1;
-                    for (int i = 0; i < 6; ++i)
-                        if (kMpColours[i] == want.color) at = i;
-                    int next = -1;
-                    for (int step = 0; step < 7; ++step) {
-                        at = at >= 5 ? -1 : at + 1;
-                        next = at < 0 ? -1 : kMpColours[at];
+                if (cycle(cols[2] + 12, 39, want.color < 0 ? tr("Auto") : tr(colourName(want.color)), edit, theme::kDim)) {
+                    // Same eight choices as the offline roster. A co-op guest shares the host's army.
+                    int next = want.color;
+                    for (int step = 0; step < 9; ++step) {
+                        next = next >= 7 ? -1 : next + 1;
                         if (next < 0) break;
-                        bool used = false;
-                        for (std::size_t i = 0; i < L.players.size(); ++i) {
-                            const net::LobbyPlayer& o = L.players[i];
-                            if (static_cast<int>(i) != row && o.color == next && (o.human ? o.customRgb == 0 : true)) used = true;
+                        if (!net::colourFree(L, row, next)) continue;
+                        if (coop) {
+                            bool taken = false;
+                            for (std::size_t i = 0; i < L.players.size(); ++i)
+                                if (int(i) != row && (!i || !L.players[i].human) && L.players[i].color == next) taken = true;
+                            if (taken) continue;
                         }
-                        if (!used) break;
+                        break;
                     }
                     want.color = next;
                     changed = true;
                 }
             }
-            // Team.
-            if (cycle(cols[3], 42, teams[static_cast<std::size_t>(std::clamp(want.team, 0, 4))], mine || hostEditsComputer)) {
+            // Team and flag number.
+            if (cycle(cols[3], 27, teams[static_cast<std::size_t>(std::clamp(want.team, 0, 4))], edit)) {
                 want.team = (want.team + 1) % 5;
                 changed = true;
             }
-            // Start position.
-            if (p.human) {
-                const std::string sp = want.spawn < 0 ? std::string(tr("Random")) : std::to_string(want.spawn + 1);
-                if (cycle(cols[4], 46, sp, mine)) {
-                    int next = want.spawn;
-                    for (int step = 0; step <= set.maxPlayers; ++step) {
-                        next = next + 1 >= set.maxPlayers ? -1 : next + 1;
-                        bool free = true;
-                        for (std::size_t i = 0; i < L.players.size(); ++i)
-                            if (static_cast<int>(i) != row && next >= 0 && L.players[i].spawn == next) free = false;
-                        if (free) break;
-                    }
-                    want.spawn = next;
+            const std::string sp = want.spawn < 0 ? std::string(tr("Random")) : std::to_string(want.spawn + 1);
+            if (cycle(cols[4], 42, sp, canPick(row))) {
+                want.spawn = picks.cycle(row);
+                changed = true;
+            }
+            if (selectable) {
+                const auto amount = p.human              ? std::to_string(set.credits)
+                                    : want.aiCredits < 0 ? std::string(tr("Auto"))
+                                                         : std::to_string(want.aiCredits);
+                if (cycle(cols[6], 30, amount, hostEditsComputer, theme::kDim)) {
+                    want.aiCredits = setup_ui::nextBudget(want.aiCredits);
                     changed = true;
                 }
-            } else {
-                cycle(cols[4], 46, "-", false, theme::kDim);
+                if (!p.human) ui_.describe(st_.r(cols[6], y, 30, 16), tr("Auto credits follow difficulty and enemy strength."));
             }
         }
         // Ready.
@@ -1810,12 +2016,13 @@ MenuResult Menu::pageLobby() {
             else if (!p.human) {  // the computer player's own AI difficulty (-1: the lobby's), the host cycles it
                 const int d = want.difficulty >= 0 ? want.difficulty : std::clamp(set.difficulty, 0, 2);
                 const char* dl = d == 0 ? "Easy" : d == 2 ? "Hard" : "Normal";
-                if (cycle(cols[5] - 2, 30, tr(dl), hostEditsComputer && !set.loading(), theme::kDim)) {
-                    want.difficulty = (d + 1) % 3;
+                if (cycle(cols[5], 31, tr(want.difficulty < 0 ? "Auto" : dl), hostEditsComputer && !set.loading(), theme::kDim)) {
+                    want.difficulty = want.difficulty == 2 ? -1 : want.difficulty + 1;
                     changed = true;
                 }
-            }
-            else ui_.text(p.ready ? tr("Ready") : "...", r.x, r.y, p.ready ? Colour{140, 220, 120, 255} : theme::kDim, rs);
+            } else
+                setup_ui::centred(ui_, st_.r(cols[5], y, 31, 16), p.ready ? tr("Ready") : "...", rs,
+                                  p.ready ? Colour{140, 220, 120, 255} : theme::kDim);
         }
         if (host && row > 0 && ui_.button(st_.r(402, y, 14, 16), "x", ButtonStyle::Subtle)) removeRow = row;
         if (changed) {
@@ -1831,12 +2038,16 @@ MenuResult Menu::pageLobby() {
                 live.spawn = want.spawn;
                 live.seat = want.seat;
                 live.difficulty = want.difficulty;
+                live.aiCredits = want.aiCredits;
                 lh->changed(false);
             }
         }
         if (p.human) ++humanIndex;
     }
-    if (host && removeRow > 0) lh->removeRow(removeRow);
+    if (host && removeRow > 0) {
+        lh->removeRow(removeRow);
+        lobbyPickSeat_=me;
+    }
     if (!host && me >= 0 && me < static_cast<int>(L.players.size()) && !set.loading() && set.contentHash != 0) {
         // This player's own files do not match: say what to do (the host cannot start until they do).
         const net::FilesState f = L.players[static_cast<std::size_t>(me)].files;
@@ -1914,12 +2125,12 @@ MenuResult Menu::pageLobby() {
             ui_.text(ui_.ellipsize(trf("Coming back: %s", names.c_str()), st_.r(0, 0, 262, 0).w, rs), t.x, t.y, theme::kDim, rs);
         }
     }
-    if (host && !campaign && !set.loading()) {
+    if (host && !campaign && !set.loading() && L.players.size()<net::kLobbyMaxRows) {
         int computers = 0, humans = 0;
         for (const auto& p : L.players) (p.human ? humans : computers)++;
         const int sides = (coop ? 1 : humans) + computers;
         if (ui_.button(st_.r(26, 204, 120, 16), std::string("+ ") + tr("Computer player"), ButtonStyle::Normal,
-                       sides < set.maxPlayers && static_cast<int>(L.players.size()) < net::kLobbyMaxRows))
+                       sides < set.maxPlayers))
             lh->addComputer();
     }
     // Chat.
@@ -1950,20 +2161,45 @@ MenuResult Menu::pageLobby() {
     // Map preview + the rules (the host edits, the others read).
     const SDL_FRect rp = st_.r(428, 56, 196, 302);
     ui_.panel(rp);
+    const float rulesY = selectable ? 220.f : 156.f;
     {
-        const SDL_FRect pv = st_.r(434, 60, 184, 92);
+        const SDL_FRect pv = st_.r(434, 60, 184, rulesY - 64);
         ui_.fill(pv, Colour{0, 0, 0, 170});
         if (campaign) {
             mpHiddenMapBox(pv);
+        } else if (selectable) {
+            if (!canPick(lobbyPickSeat_)) lobbyPickSeat_ = canPick(me) ? me : -1;
+            const int row = lobbyPickSeat_;
+            const auto title = row < 0 ? std::string(tr("Position"))
+                                       : (row == me ? std::string(tr("You")) : uiUtf8(L.players[std::size_t(row)].name)) + "    /    " +
+                                             tr("Position") + "   " +
+                                             (picks.at[row] < 0 ? std::string(tr("Random")) : std::to_string(picks.at[row] + 1));
+            const auto label = st_.r(434, 60, 184, 15);
+            const bool expand = mapAvailable && ui_.button(label, "", ButtonStyle::Subtle);
+            setup_ui::centred(ui_, label, mapAvailable ? title + "    +" : title, rs, theme::kTitle);
+            const auto map = st_.r(436, 75, 180, rulesY - 80);
+            if (mapAvailable) {
+                const bool phone = phoneUi();
+                const auto terrain = setup_ui::overviewArea(ui_, map, mpPreviewInfo_.width, mpPreviewInfo_.height, rs);
+                if (setup_ui::flagMap(ui_, preview_, terrain, 22 * st_.s, picks, colours, phone ? -1 : row)) sendPick();
+                if (expand || (phone && ui_.hotspot(map))) {
+                    stopTextInput();
+                    lobbyMapLarge_ = true;
+                    lobbyMapScroll_ = 0;
+                    ui_.resetFocus();
+                }
+            } else {
+                setup_ui::centred(ui_, map, tr("Waiting for files"), rs, theme::kDim);
+            }
         } else {
-            mpPreview(set.map, false);
+            mpPreview(set.map, false, net_->lobbyContentOverlay());
             preview_.draw({pv.x + 2, pv.y + 2, pv.w - 4, pv.h - 4});
         }
         ui_.outline(pv, Colour{0, 0, 0, 220});
     }
     {
-        const SDL_FRect view = st_.r(432, 156, 186, 198);
-        const int rowsN = (campaign ? 13 : 16) + 6;
+        const SDL_FRect view = st_.r(432, rulesY, 186, 354 - rulesY);
+        const int rowsN = (campaign ? 13 : 17) + 10 + (campaign ? 2 : 4);  // (+2 veterancy / factory queues, +2 Slon's "Concrete" / "Firing on the move", 0.0.7: +2 / +4)
         const float contentH = std::max(rowsN * 18.0f, lobbyRulesH_);
         float y = (ui_.beginScroll(view, lobbyRulesScroll_, contentH * st_.s, 4 * st_.s) - st_.y) / st_.s;
         const float y0 = y;
@@ -1976,7 +2212,7 @@ MenuResult Menu::pageLobby() {
         auto row = [&](const char* label, int& idx, const std::vector<std::string>& opts) {
             const SDL_FRect r = st_.r(434, y, 176, 17);
             y += 18;
-            if (editable) {
+            if (editable && opts.size() > 1) {
                 if (ui_.choice(r, tr(label), idx, opts)) changed = true;
                 return;
             }
@@ -2133,7 +2369,7 @@ MenuResult Menu::pageLobby() {
                     if (ui_.button(r, ui_.ellipsize(std::string(tr("Map")) + ": " + cur, r.w - 8 * s, rs))) {
                         lobbyPicker_ = 1;
                         lobbyPickerSel_ = std::max(0, sel);
-                        lobbyPickerScroll_ = 0;
+                        lobbyPickerScroll_ = set.mapSide > game::kOriginalMapMax ? Ui::kShowSelected : 0;
                     }
                 } else {
                     ui_.text(ui_.ellipsize(tr("Map"), r.w * 0.2f, rs), r.x + 4 * s, r.y + (r.h - ui_.textHeight(rs)) / 2, theme::kDim, rs);
@@ -2156,9 +2392,10 @@ MenuResult Menu::pageLobby() {
             int tech = std::clamp(edit.techLevel, 1, 7) - 1;
             row("Tech level", tech, {"1", "2", "3", "4", "5", "6", "7"});
             edit.techLevel = tech + 1;
-            int units = indexOf(kMpUnits, edit.unitCount, 3);
-            row("Starting units", units, {tr("MCV only"), trf("MCV + %d", 3), trf("MCV + %d", 5), trf("MCV + %d", 10)});
-            edit.unitCount = kMpUnits[static_cast<std::size_t>(units)];
+            row("Start kit", edit.readyBases, setup_ui::startKitNames());
+            setup_ui::StartingUnits units(edit.unitCount);
+            row("Starting units", units.index, units.labels);
+            edit.unitCount = units.count();
             int worms = std::clamp(edit.worms, 0, 3);
             row("Worms", worms, {tr("Off"), tr("Low"), tr("Medium"), tr("High")});
             edit.worms = worms;
@@ -2168,15 +2405,25 @@ MenuResult Menu::pageLobby() {
             int diff = std::clamp(edit.difficulty, 0, 2);
             row("AI difficulty", diff, {tr("Easy"), tr("Normal"), tr("Hard")});
             edit.difficulty = diff;
-            flag("AI", game::mp_rules::kModernAi, "Original", "Modern");  // (the computer players' behaviour, next to their difficulty)
+            if (edit.experimentalMap()) {
+                int fixed = 0;
+                row("AI", fixed, {tr("Modern")});
+            } else {
+                flag("AI", game::mp_rules::kModernAi, "Original", "Modern");
+            }
         }
-        int speed = indexOf(kMpSpeeds, edit.gameSpeed, 3);
-        row("Game speed", speed, {tr("Slow"), tr("Normal"), tr("Fast"), tr("Fastest")});
-        edit.gameSpeed = kMpSpeeds[static_cast<std::size_t>(speed)];
+        const int previousSpeed = Settings::speedStep(edit.gameSpeed);
+        int speed = previousSpeed;
+        row("Game speed", speed, Settings::speedLabels());
+        if (speed != previousSpeed) edit.gameSpeed = Settings::speedValues[speed];
         flag("Unit movement", game::mp_rules::kModernMovement, "Original", "Modern");
+        flag("Fog of war", game::mp_rules::kFogOfWar, "Off", "On");  // (Mihail, Discord; snowgoos and strategyfun)
         // Joiners and players resuming a save see the shared rule with any local graphics.
-        if (!editable || settings_.graphics != Settings::Graphics::Original)
+        if (!editable || settings_.graphics != Settings::Graphics::Original) {
             flag("Infantry turns", game::mp_rules::kInfantryTurns, "Original", "On the move");
+            flag("Veterancy", game::mp_rules::kVeterancy, "Off", "On");
+        }
+        flag("Factory queues", game::mp_rules::kFactoryQueues, "Shared", "Independent");
         flag("Delivery retries", game::mp_rules::kStarportRetry, "Off", "On");
         flag("Build on top row", game::mp_rules::kBuildTopRow, "Off", "On");
         flag("Wall repair", game::mp_rules::kWallRepair, "Off", "On");
@@ -2188,6 +2435,21 @@ MenuResult Menu::pageLobby() {
         flag("Last enemy units", game::mp_rules::kIgnoreLastHarvesters, "Original", "Ignore harvesters");  // (owner)
         flag("Worms eat thumpers", game::mp_rules::kWormsEatThumpers, "Original", "On");  // (X3M, Discord)
         flag("Free harvester", game::mp_rules::kFreeHarvester, "Original", "On");  // (Module and TAK02, Discord)
+        flag("Concrete", game::mp_rules::kNoBuildingDecay, "Original", "Not needed");  // (Slon, Discord)
+        flag("Firing on the move", game::mp_rules::kFireOnTheMove, "Original", "On");  // (Slon, Discord)
+        {   // (disorderforever-cmd, GitHub #90; the second rules word)
+            int pi = (edit.rules2 & game::mp_rules2::kPushInfantry) ? 1 : 0;
+            row("Building placement", pi, {tr("Original"), tr("Push infantry")});
+            edit.rules2 = pi ? (edit.rules2 | game::mp_rules2::kPushInfantry) : (edit.rules2 & ~game::mp_rules2::kPushInfantry);
+        }
+        {
+            int bs = buildSpeedIndex(game::mp_rules::buildSpeedOf(edit.rules));  // (DaveKing12345, GitHub #86)
+            row("Build speed", bs, buildSpeedNames());
+            edit.rules = game::mp_rules::withBuildSpeed(edit.rules, kBuildSpeedChoices[bs]);
+        }
+        if (!campaign) flag("Multiplayer-only units", game::mp_rules::kNoMpOnlyUnits, "On", "Off");  // (DaveKing12345, GitHub #88)
+        flag("Idle harvesters", game::mp_rules::kIdleHarvesters, "Original", "Back to work");  // (MrChaser and strategyfun)
+        if (!campaign) flag("Start positions", game::mp_rules::kSharedStarts, "Original", "Shared");  // (Pirate667, Discord)
         if (edit.mode != net::LobbyMode::Versus) {  // co-op only (the owner, after strategyfun and MrChaser's co-op stream)
             int es = game::mp_rules::enemyStrengthOf(edit.rules);
             row("Enemy strength", es, {tr("Normal"), tr("Co-op (scaled)"), tr("Hard co-op")});
@@ -2270,8 +2532,6 @@ MenuResult Menu::pageLobby() {
             lh->edit().set = edit;
             // Fewer start positions: computer rows over the limit go, start positions past it reset.
             auto& rows = lh->edit().players;
-            for (auto& p : rows)
-                if (p.spawn >= edit.maxPlayers) p.spawn = -1;
             if (!campaign) {
                 int humans = 0;
                 for (const auto& p : rows) humans += p.human;
@@ -2285,6 +2545,7 @@ MenuResult Menu::pageLobby() {
                 settings_.skirmishCredits = static_cast<int>(edit.credits);
                 settings_.skirmishTech = edit.techLevel;
                 settings_.skirmishUnits = edit.unitCount;
+                settings_.skirmishKit = edit.readyBases;
                 settings_.skirmishWorms = edit.worms;
                 settings_.skirmishCrates = edit.crates;
                 settings_.skirmishDifficulty = edit.difficulty;
@@ -2314,9 +2575,23 @@ MenuResult Menu::pageLobby() {
         } else if (blocker.ends_with(noSave)) {
             const auto name = uiUtf8(blocker.substr(0, blocker.size() - noSave.size()));
             blocker = trf("%s does not have this saved game", name.c_str());
+        } else if (blocker == "invalid start position") {
+            blocker = tr("Invalid start position");
         } else if (!blocker.empty()) {
             blocker = tr(blocker.c_str());
         }
+    }
+    const auto cap = supportedMapSide(settings_.threeD());
+    const bool compatible = !selectable || set.mapSide <= cap;
+    const auto limitHint = settings_.threeD() && cap == game::k3dMapMax
+                               ? trf("Use 2D for maps above %d x %d.", cap, cap) : mapLimitHint(settings_.threeD());
+    if (host && !set.loading() && !net_->lobbyContentOverlay().empty() && !set.contentHash) {
+        blocker = tr("Map changed. Reopen the editor to refresh the list.");
+    } else if (!compatible) {
+        blocker = limitHint;
+    } else if (const auto* p = net::mapLimitProblem(L)) {
+        const auto name = ui_.ellipsize(uiUtf8(p->name), st_.r(0, 0, 68, 0).w, rs);
+        blocker = trf("%s supports up to %d x %d", name.c_str(), p->mapLimit(), p->mapLimit());
     }
     if (ui_.button(st_.r(20, 367, 100, 22), tr("Leave")) || (ui_.takeBack() && editField_ < 0)) {
         stopTextInput();
@@ -2336,7 +2611,10 @@ MenuResult Menu::pageLobby() {
             mpLobbyDefaults(edit);
             lh->edit().set = edit;
             for (net::LobbyPlayer& p : lh->edit().players)
-                if (!p.human) p.house = -1, p.color = -1, p.team = 0, p.difficulty = -1;
+                if (!p.human) {
+                    p.house = p.color = p.difficulty = p.spawn = p.aiCredits = -1;
+                    p.team = 0;
+                }
             lh->edit().players[0].team = 0;
             lh->changed(true);
         }
@@ -2353,10 +2631,13 @@ MenuResult Menu::pageLobby() {
         }
     } else {
         const bool ready = me >= 0 && lc->mine().ready;
-        ui_.text(ui_.ellipsize(ready ? std::string(tr("Waiting for the host to start the game...")) : std::string(tr("Press Ready when you are set.")),
-                               st_.r(0, 0, 380, 0).w, rs),
-                 st_.r(130, 372, 0, 0).x, st_.r(0, 372, 0, 0).y, theme::kDim, rs);
-        if (ui_.button(st_.r(520, 367, 104, 22), ready ? tr("Not ready") : tr("Ready"), ready ? ButtonStyle::Normal : ButtonStyle::Primary, me >= 0)) {
+        const auto status = !compatible ? limitHint : ready ? tr("Waiting for the host to start the game...") : tr("Press Ready when you are set.");
+        if (compatible)
+            ui_.text(ui_.ellipsize(status, st_.r(0, 0, 380, 0).w, rs), st_.r(130, 372, 0, 0).x, st_.r(0, 372, 0, 0).y, theme::kDim, rs);
+        else
+            setup_ui::centred(ui_, st_.r(126, 367, 388, 22), status, rs, theme::kBad);
+        if (ui_.button(st_.r(520, 367, 104, 22), ready ? tr("Not ready") : tr("Ready"), ready ? ButtonStyle::Normal : ButtonStyle::Primary,
+                       me >= 0 && (compatible || ready))) {
             lc->mine().ready = !ready;
             lc->changed();
         }
@@ -2490,7 +2771,7 @@ bool Menu::openMultiplayerPreview(const std::string& name) {
         SDL_Log("lobby preview: %s", err.c_str());
         return false;
     }
-    hostConn->attachContent(dataDir_);
+    hostConn->attachContent(dataDir_, library_.hosted());
     if (name == "lobby-team") {  // offline team skirmish: the host alone, an allied computer and two enemies (no joiner)
         net::LobbyHost& lh = *hostConn->lobbyHost();
         for (int i = 0; i < 3; ++i) lh.addComputer();

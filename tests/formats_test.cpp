@@ -6,7 +6,10 @@
 #include <unistd.h>
 #endif
 #include "formats/language.hpp"
+#include "formats/file_list.hpp"
+#include "formats/tar_reader.hpp"
 #include "formats/map.hpp"
+#include "formats/content_manifest.hpp"
 #include "formats/mis.hpp"
 #include "formats/r16.hpp"
 #include "formats/ui_art_fixes.hpp"
@@ -30,6 +33,7 @@
 #include "formats/vqa.hpp"
 #include "formats/artpack_manifest.hpp"
 #include "formats/release_info.hpp"
+#include "platform/setup_guide.hpp"
 #include "formats/sha256.hpp"
 #include "formats/zip_reader.hpp"
 #include "formats/fs_safe.hpp"
@@ -152,6 +156,30 @@ void testUiLanguageScope() {
     setUiLanguage("en");
 }
 
+// Large maps (docs/large-maps.md): every text a player sees about map sizes exists in all 8 languages.
+void testLargeMapTexts() {
+    using namespace d2k::render;
+    static const char* const kKeys[] = {
+        "Experimental",
+        "Experimental map (larger than 255 x 255). Please report problems with Copy log.",
+        "This map is %d x %d. This version plays maps up to %d x %d.",
+        "This device plays maps up to %d x %d.",
+        "3D graphics play maps up to %d x %d. Choose Original or Enhanced graphics for this map.",
+        "Turn on Very large maps in Options to play maps larger than %d x %d.",
+        "Maps larger than 255 x 255 are played by the Modern AI.",
+        "Missions cannot use maps larger than 255 x 255.",
+        "%s cannot play this map: that player's game plays maps up to %s x %s."};
+    for (const char* code : {"fr", "de", "es", "ru-pc", "uk", "zh-CN", "nl"}) {
+        setUiLanguage(code);
+        for (const char* key : kKeys) {
+            if (std::string(code) == "es" && std::string(key) == "Experimental") continue;  // the same word in Spanish
+            if (std::string(tr(key)) == key) std::fprintf(stderr, "untranslated (%s): %s\n", code, key);
+            CHECK(std::string(tr(key)) != key);
+        }
+    }
+    setUiLanguage("en");
+}
+
 void testSha256() {
     using d2k::formats::Sha256;
     CHECK(Sha256::hex("", 0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -168,6 +196,39 @@ void testSha256() {
         left -= n;
     }
     CHECK(s.finishHex() == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+// First install and release upgrades use the same path as Options, with different first steps.
+void testSetupGuide() {
+    using namespace d2k::platform;
+    using S = SetupStep;
+    CHECK(setupDue(false, false, "", "0.0.7") == SetupEntry::None);  // screenshots, tests
+    CHECK(setupDue(true, false, "", "0.0.7") == SetupEntry::Install);
+    CHECK(setupDue(true, true, "", "0.0.7") == SetupEntry::Update);  // legacy settings
+    CHECK(setupDue(true, true, "0.0.7", "0.0.7") == SetupEntry::None);
+    CHECK(setupDue(true, true, "0.0.10", "0.0.7") == SetupEntry::None);
+    CHECK(setupDue(true, true, "0.0.9", "0.0.10") == SetupEntry::Update);
+    SetupGuide g;
+    g.begin(SetupEntry::Install, false);
+    CHECK(g.current == S::Preset && !g.seen(S::Rules) && g.seen(S::Preset));
+    CHECK(g.go(S::Rules) && g.seen(S::Rules) && g.current == S::Rules);
+    CHECK(!g.go(S::News));
+    g.setOriginal(true);
+    CHECK(g.current == S::Preset && !g.go(S::Rules));
+    CHECK(g.go(S::Controls) && g.go(S::Language) && g.go(S::Movies));
+    CHECK(g.move(-1) && g.current == S::Language);
+    g.showAll();
+    CHECK(g.go(S::Models) && g.go(S::Voices) && !g.move(1));
+    g.begin(SetupEntry::Update, true);
+    CHECK(g.current == S::News && g.move(1) && g.current == S::Preset);
+    CHECK(!g.seen(S::Models));
+    g.setOriginal(false);
+    CHECK(g.go(S::Effects) && g.go(S::Interface) && g.go(S::ThreeD));
+    g.begin(SetupEntry::Options, false);
+    CHECK(g.current == S::Preset && !g.move(-1));
+    int n = 1;
+    while (g.move(1)) ++n;
+    CHECK(n == int(S::Count) - 1 && g.current == S::Voices);
 }
 
 // The app update check (platform/app_update.*): semver order, the GitHub release JSON, and which
@@ -370,6 +431,207 @@ struct TestZip {
         return out;
     }
 };
+
+// Per-file lists (formats/file_list.hpp): parse / write, the update plan, the byte ranges, zip data offsets.
+void testFileList() {
+    using namespace d2k::formats;
+    namespace fs = std::filesystem;
+    const std::string h1(64, 'a'), h2(64, 'b'), h3(64, 'c'), h4(64, 'd');
+    FileList l;
+    l.name = "opend2k-redesign";
+    l.version = "0.0.7";
+    l.archive = "OpenD2K-redesign-pack-0.0.7.zip";
+    l.archiveSize = 100000;
+    l.archiveSha256 = h4;
+    l.prefix = "opend2k-redesign/";
+    l.files = {{"pack.ini", 10, h1, 100, 10, 0, false},
+               {"DATA/a b.png", 2000, h2, 200, 2000, 0, false},
+               {"models/x.glb", 9000, h3, 70000, 4000, 8, false},
+               {"bin/run", 5, h4, 90000, 5, 0, true}};
+    const std::string text = writeFileList(l);
+    FileList r;
+    std::string err;
+    CHECK(parseFileList(text, r, err));
+    CHECK(r.name == l.name && r.version == "0.0.7" && r.archiveSize == 100000 && r.archiveSha256 == h4 && r.prefix == l.prefix);
+    CHECK(r.files.size() == 4 && r.files[1].path == "DATA/a b.png" && r.files[2].method == 8 && r.files[2].stored == 4000 &&
+          r.files[3].exec && !r.files[0].exec && r.find("models/x.glb") == 2 && r.find("nope") == -1);
+    CHECK(writeFileList(r) == text);
+    // A tar list: no offsets.
+    {
+        FileList t = l;
+        t.files[0].offset = -1;
+        CHECK(parseFileList(writeFileList(t), r, err) && r.files[0].offset == -1);
+    }
+    // Refused: bad header, bad sha, unsafe / duplicate paths, offsets outside the archive, wrong count.
+    for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
+             {"OpenD2K-files 1", "OpenD2K-files 2"},
+             {h2 + "\t", "xyz\t"},
+             {"DATA/a b.png", "../evil.png"},
+             {"DATA/a b.png", "/abs.png"},
+             {"DATA/a b.png", "pack.ini"},
+             {"\t90000\t", "\t99999\t"},
+             {"count=4", "count=5"},
+             {"\t8\t-\t", "\t9\t-\t"}}) {
+        std::string bad = text;
+        const auto at = bad.find(from);
+        CHECK(at != std::string::npos);
+        if (at == std::string::npos) continue;
+        bad.replace(at, from.size(), to);
+        CHECK(!parseFileList(bad, r, err) && !err.empty());
+    }
+    CHECK(!parseFileList("", r, err) && !parseFileList("{\"json\":1}", r, err));
+    CHECK(isSha256Hex(h1) && !isSha256Hex("ABC") && !isSha256Hex(std::string(64, 'A')));
+
+    // The plan: pack.ini same, a b.png changed, x.glb new, bin/run same size other content; old.png gone;
+    // installed.ini kept.
+    LocalFiles have{{"pack.ini", {10, h1}},
+                    {"DATA/a b.png", {2000, h1}},
+                    {"bin/run", {5, h1}},
+                    {"old.png", {7, h2}},
+                    {"installed.ini", {30, h3}}};
+    UpdatePlan p = planUpdate(l, have, {"installed.ini", "installed-files.txt"});
+    CHECK(p.keep == std::vector<std::size_t>{0});
+    CHECK((p.fetch == std::vector<std::size_t>{1, 2, 3}));
+    CHECK(p.remove == std::vector<std::string>{"old.png"});
+    CHECK(p.fetchBytes == 2000 + 4000 + 5 && p.fetchSize == 2000 + 9000 + 5 && p.rangeable && !p.upToDate());
+    CHECK(planUpdate(l, localFilesFrom(l)).upToDate());
+    CHECK(planUpdate(l, {}).fetch.size() == 4);
+    // Ranges: 200..2200 alone (70000 is too far), 70000..74000 and 90000..90005 merged (gap 16 KB < 64 KB).
+    auto ranges = coalesceRanges(l, p.fetch);
+    CHECK(ranges.size() == 2);
+    if (ranges.size() == 2) {
+        CHECK(ranges[0].begin == 200 && ranges[0].end == 2200 && ranges[0].entries == std::vector<std::size_t>{1});
+        CHECK(ranges[1].begin == 70000 && ranges[1].end == 90005 && (ranges[1].entries == std::vector<std::size_t>{2, 3}));
+    }
+    CHECK(rangeBytes(ranges) == 2000 + 20005);
+    // At most one request: one range over everything.
+    ranges = coalesceRanges(l, p.fetch, 1);
+    CHECK(ranges.size() == 1 && ranges[0].begin == 200 && ranges[0].end == 90005 && ranges[0].entries.size() == 3);
+    // Worth it below 70 % of the archive; not when a file has no offset.
+    CHECK(deltaWorthwhile(p, coalesceRanges(l, p.fetch), 100000) && !deltaWorthwhile(p, ranges, 100000));
+    {
+        FileList t = l;
+        t.files[1].offset = -1;
+        const UpdatePlan q = planUpdate(t, have);
+        CHECK(!q.rangeable && !deltaWorthwhile(q, coalesceRanges(t, q.fetch), 100000));
+        CHECK(coalesceRanges(t, q.fetch).size() == 1);  // (the file without an offset is left out)
+    }
+
+    // zip data offsets: the stored bytes of each entry are where Archive::dataOffset says.
+    const fs::path tmp = fs::temp_directory_path() / uniqueName("d2k_filelist_test");
+    fs::create_directories(tmp);
+    TestZip z;
+    z.stored("p/", "", 040755);
+    z.stored("p/a.txt", "alpha");
+    z.stored("p/run.sh", "#!/bin/sh\n", 0100755);
+    const auto bytes = z.finish();
+    std::ofstream(tmp / "t.zip", std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    zip::Archive a;
+    CHECK(a.open((tmp / "t.zip").string(), err) && a.entries().size() == 3);
+    if (a.entries().size() == 3) {
+        std::uint64_t off = 0;
+        CHECK(a.dataOffset(a.entries()[1], off) && std::string(reinterpret_cast<const char*>(bytes.data() + off), 5) == "alpha");
+        CHECK(a.entries()[2].executable() && !a.entries()[1].executable());
+    }
+    // Extraction keeps the executable bit (POSIX).
+    const auto x = zip::extractAll((tmp / "t.zip").string(), (tmp / "out").string(), "p/");
+    CHECK(x.ok && x.files == 2);
+#ifndef _WIN32
+    CHECK((fs::status(tmp / "out/run.sh").permissions() & fs::perms::owner_exec) != fs::perms::none);
+    CHECK((fs::status(tmp / "out/a.txt").permissions() & fs::perms::owner_exec) == fs::perms::none);
+#endif
+    // inflateRaw: the deflated sample of testZipReader.
+    const std::vector<std::uint8_t> deflated{0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0xc0, 0x41, 0xa6, 0xa4, 0xa6, 0xe5, 0x24, 0x96, 0xa4,
+                                             0x2a, 0x64, 0xe6, 0x29, 0xf8, 0x17, 0xa4, 0xe6, 0xb9, 0x18, 0x79, 0x2b, 0x72, 0x01, 0x00};
+    std::vector<std::uint8_t> out;
+    CHECK(zip::inflateRaw(deflated.data(), deflated.size(), 50, out) && out.size() == 50 && out[0] == 'h');
+    CHECK(!zip::inflateRaw(deflated.data(), deflated.size(), 40, out));  // longer than announced: refused
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+// A ustar header + content for the tar test.
+void tarAdd(std::vector<std::uint8_t>& t, const std::string& name, char type, const std::string& content, unsigned mode,
+            const std::string& link = {}) {
+    std::uint8_t h[512] = {};
+    std::memcpy(h, name.data(), std::min<std::size_t>(name.size(), 100));
+    std::snprintf(reinterpret_cast<char*>(h + 100), 8, "%07o", mode);
+    std::snprintf(reinterpret_cast<char*>(h + 124), 12, "%011o", unsigned(content.size()));
+    h[156] = std::uint8_t(type);
+    std::memcpy(h + 157, link.data(), std::min<std::size_t>(link.size(), 100));
+    std::memcpy(h + 257, "ustar", 5);
+    t.insert(t.end(), h, h + 512);
+    t.insert(t.end(), content.begin(), content.end());
+    t.resize((t.size() + 511) / 512 * 512, 0);
+}
+
+// gzip of `data` with stored deflate blocks.
+std::vector<std::uint8_t> gzipStored(const std::vector<std::uint8_t>& data) {
+    std::vector<std::uint8_t> g{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3};
+    std::size_t at = 0;
+    do {
+        const std::size_t n = std::min<std::size_t>(65535, data.size() - at);
+        const bool last = at + n == data.size();
+        g.push_back(last ? 1 : 0);
+        g.push_back(std::uint8_t(n));
+        g.push_back(std::uint8_t(n >> 8));
+        g.push_back(std::uint8_t(~n));
+        g.push_back(std::uint8_t(~n >> 8));
+        g.insert(g.end(), data.begin() + std::ptrdiff_t(at), data.begin() + std::ptrdiff_t(at + n));
+        at += n;
+    } while (at < data.size());
+    const std::uint32_t crc = d2k::formats::zip::crc32(data.data(), data.size()), size = std::uint32_t(data.size());
+    for (int i = 0; i < 4; ++i) g.push_back(std::uint8_t(crc >> (8 * i)));
+    for (int i = 0; i < 4; ++i) g.push_back(std::uint8_t(size >> (8 * i)));
+    return g;
+}
+
+void testTarReader() {
+    using namespace d2k::formats;
+    namespace fs = std::filesystem;
+    std::vector<std::uint8_t> t;
+    tarAdd(t, "OpenD2K-0.0.7-linux-x86_64/", '5', "", 0755);
+    tarAdd(t, "OpenD2K-0.0.7-linux-x86_64/d2k", '0', "ELF fake", 0755);
+    tarAdd(t, "OpenD2K-0.0.7-linux-x86_64/libSDL3.so.0.4.20", '0', "lib", 0644);
+    tarAdd(t, "OpenD2K-0.0.7-linux-x86_64/libSDL3.so.0", '2', "", 0777, "libSDL3.so.0.4.20");
+    tarAdd(t, "././@LongLink", 'L', "OpenD2K-0.0.7-linux-x86_64/assets/" + std::string(120, 'n') + ".txt", 0644);
+    tarAdd(t, "OpenD2K-0.0.7-linux-x86_64/assets/short", '0', "long name", 0644);
+    t.resize(t.size() + 1024, 0);
+    std::vector<tar::Entry> entries;
+    std::string err;
+    CHECK(tar::parse(t, entries, err) && entries.size() == 5);
+    if (entries.size() == 5) {
+        CHECK(entries[1].name == "OpenD2K-0.0.7-linux-x86_64/d2k" && entries[1].mode == 0755 && entries[1].size == 8);
+        CHECK(entries[3].type == tar::Entry::Type::Symlink && entries[3].linkTarget == "libSDL3.so.0.4.20");
+        CHECK(entries[4].name.size() > 140 && entries[4].size == 9);
+    }
+    std::vector<std::uint8_t> back;
+    CHECK(tar::gunzip(gzipStored(t), back, err) && back == t);
+    const fs::path tmp = fs::temp_directory_path() / uniqueName("d2k_tar_test");
+    fs::create_directories(tmp);
+    const auto gz = gzipStored(t);
+    std::ofstream((tmp / "b.tar.gz").string(), std::ios::binary).write(reinterpret_cast<const char*>(gz.data()), std::streamsize(gz.size()));
+    const auto x = tar::extractTarGz((tmp / "b.tar.gz").string(), (tmp / "out").string(), "auto");
+    CHECK(x.ok && x.files == 3);
+    CHECK(readFile((tmp / "out/d2k").string()).size() == 8 && fs::is_symlink(tmp / "out/libSDL3.so.0"));
+#ifndef _WIN32
+    CHECK((fs::status(tmp / "out/d2k").permissions() & fs::perms::owner_exec) != fs::perms::none);
+    CHECK(readFile((tmp / "out/libSDL3.so.0").string()).size() == 3);  // through the link
+#endif
+    // Refused: a link leaving its folder, a path leaving the destination, a damaged gzip.
+    for (int k = 0; k < 2; ++k) {
+        std::vector<std::uint8_t> e;
+        if (k == 0) tarAdd(e, "a/lib", '2', "", 0777, "../../etc/passwd");
+        else tarAdd(e, "a/../../evil", '0', "x", 0644);
+        e.resize(e.size() + 1024, 0);
+        CHECK(!tar::parse(e, entries, err));
+    }
+    auto broken = gz;
+    broken[broken.size() - 9] ^= 0xff;  // the last data byte: CRC mismatch
+    CHECK(!tar::gunzip(broken, back, err) && !err.empty());
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
 
 void testFsSafe() {
     using namespace d2k::formats;
@@ -1849,6 +2111,120 @@ void testLanguageSynthetic() {
 }
 
 // Each available language with the real data: known keys / fonts / voices resolve.
+// A French / German / Spanish retail CD (GitHub #101, willow3100): plain Text.UIB / GAMESFX / FONT.FNT in that language,
+// ui_<LNG>.r16 next to UI_ENG.R16 (docs/languages.md "Non-English CDs"). Synthetic folders with invented sentences.
+void testStockLanguageCd() {
+    namespace lang = d2k::formats::lang;
+    namespace fs = std::filesystem;
+    using d2k::formats::StringTable;
+    auto table = [](const std::vector<std::pair<std::string, std::string>>& e) {
+        const auto b = uibBytes(e);
+        return d2k::formats::parseUib({reinterpret_cast<const std::uint8_t*>(b.data()), b.size()});
+    };
+    // Sentences built from each language's common words (repeated: a real table has hundreds of values).
+    auto sentences = [](const char* s, int n) {
+        std::vector<std::pair<std::string, std::string>> e;
+        for (int i = 0; i < n; ++i) e.emplace_back("K" + std::to_string(i), s);
+        return e;
+    };
+    const char* kEn = "Take the base and send your troops to the north of the map with the new tanks";
+    const char* kFr = "Prenez la base et envoyez vos troupes vers le nord avec les chars et des renforts du sud, votre mission est simple";
+    const char* kDe = "Nehmen Sie die Basis und schicken Sie der Armee mit den Panzern, das ist nicht leicht und der Feind kommt";
+    const char* kEs = "Tome la base y lleve los tanques del norte por el camino para el ataque, su mision es simple y las tropas esperan";
+    CHECK(lang::textLanguageByWords(table(sentences(kEn, 20))) == lang::Id::English);
+    CHECK(lang::textLanguageByWords(table(sentences(kFr, 20))) == lang::Id::French);
+    CHECK(lang::textLanguageByWords(table(sentences(kDe, 20))) == lang::Id::German);
+    CHECK(lang::textLanguageByWords(table(sentences(kEs, 20))) == lang::Id::Spanish);
+    CHECK(lang::textLanguageByWords(table(sentences(kFr, 2))) == lang::Id::English);  // too few words: no decision
+    // The "Language" value decides (case and blanks ignored), the words only without it.
+    auto withLang = [&](const char* value, const char* s) {
+        auto e = sentences(s, 20);
+        if (value) e.emplace_back("Language", value);
+        return table(e);
+    };
+    CHECK(lang::stockTextLanguage(withLang("FRE", kEn)) == lang::Id::French);
+    CHECK(lang::stockTextLanguage(withLang("ger ", kEn)) == lang::Id::German);
+    CHECK(lang::stockTextLanguage(withLang("SPA", kEn)) == lang::Id::Spanish);
+    CHECK(lang::stockTextLanguage(withLang("ENG", kFr)) == lang::Id::English);
+    CHECK(lang::stockTextLanguage(withLang(nullptr, kFr)) == lang::Id::French);
+    CHECK(lang::stockTextLanguage(withLang("XYZ", kDe)) == lang::Id::German);
+    CHECK(lang::stockTextLanguage(withLang(nullptr, kEn)) == lang::Id::English);
+    CHECK(lang::stockTextLanguage(StringTable{}) == lang::Id::English);
+    // A Russian repack (CP1251) is never a Latin CD.
+    CHECK(lang::stockTextLanguage(withLang("FRE", "\xC7\xE0\xE3\xF0\xF3\xE7\xE8\xF2\xFC \xE1\xE0\xE7\xF3")) == lang::Id::English);
+
+    // Data folders: the sidebar art ui_<LNG>.r16 must be there too.
+    const fs::path tmp = fs::temp_directory_path() / uniqueName("d2k_stock_language");
+    struct Cd { const char* lng; const char* text; lang::Id id; char movie; };
+    const Cd cds[] = {{"FRE", kFr, lang::Id::French, 'f'}, {"GER", kDe, lang::Id::German, 'g'}, {"SPA", kEs, lang::Id::Spanish, 's'}};
+    for (const Cd& cd : cds) {
+        const fs::path data = tmp / cd.lng / "Dune 2000" / "data";
+        auto e = sentences(cd.text, 20);
+        e.emplace_back("Language", cd.lng);
+        writeFile(data / "UI_DATA" / "text.uib", uibBytes(e));
+        writeFile(data / "UI_ENG.R16", "x");
+        writeFile(data / "FONT.FNT", "x");
+        writeFile(data / "GAMESFX" / "A_ATTACK.AUD", "x");
+        writeFile(data.parent_path() / "movies" / (std::string("intro_") + cd.movie + ".vqa"), "x");
+        const StringTable stock = d2k::formats::loadUib((data / "UI_DATA" / "text.uib").string());
+        CHECK(lang::stockLanguage(stock, data.string()) == lang::Id::English);  // no ui_<LNG>.r16 yet
+        writeFile(data / (std::string("ui_") + cd.lng + ".r16"), "x");
+        CHECK(lang::stockLanguage(stock, data.string()) == cd.id);
+
+        lang::Sources src;
+        src.dataDir = data.string();
+        src.movieDirs.push_back((data.parent_path() / "movies").string());
+        // Before detection (as before this change): only English.
+        CHECK(!lang::availability(cd.id, src).text);
+        src.stockLanguage = cd.id;
+        const lang::Availability a = lang::availability(cd.id, src);
+        CHECK(a.text && a.voices && a.movies && a.needs.empty());
+        const lang::Resolved r = lang::resolve({cd.id, cd.id, cd.id}, src);
+        CHECK(r.sel.text == cd.id && r.sel.voices == cd.id && r.sel.movies == cd.id);
+        CHECK(r.codepage == 1252 && r.textUib.empty() && r.fontFnt.empty() && r.fontBin.empty());  // the plain files
+        CHECK(fs::path(r.uiR16).filename() == std::string("ui_") + cd.lng + ".r16");
+        CHECK(fs::path(r.voicesDir).filename() == "GAMESFX");
+        CHECK(r.movieLetter == cd.movie);
+        CHECK(lang::campaignSuffix(r.sel.text) == std::string(lang::code(cd.id)));
+        // English stays offered (it keeps the CD's text and voices; the hint says so) with the English sidebar art.
+        CHECK(lang::availability(lang::Id::English, src).text && !lang::availability(lang::Id::English, src).needs.empty());
+        const lang::Resolved en = lang::resolve({lang::Id::English, lang::Id::English, lang::Id::English}, src);
+        CHECK(en.uiR16.empty() && en.movieLetter == 'e' && en.sel.text == lang::Id::English);
+        // The other CD languages are not available from this folder.
+        for (const Cd& other : cds)
+            if (other.id != cd.id) CHECK(!lang::availability(other.id, src).text);
+    }
+    // An English data folder (US CD / Gruntmods Text.UIB says ENG): English, as before.
+    {
+        const fs::path data = tmp / "ENG" / "data";
+        auto e = sentences(kEn, 20);
+        e.emplace_back("Language", "ENG");
+        writeFile(data / "UI_DATA" / "Text.UIB", uibBytes(e));
+        writeFile(data / "UI_ENG.R16", "x");
+        writeFile(data / "ui_FRE.r16", "x");  // (Gruntmods has every ui_<LNG>.r16)
+        CHECK(lang::stockLanguage(d2k::formats::loadUib((data / "UI_DATA" / "Text.UIB").string()), data.string()) == lang::Id::English);
+    }
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    // A real French CD v1.02 import: D2K_TEST_FRENCH_CD=<its Dune 2000/data folder> (skipped when unset).
+    const char* fr = std::getenv("D2K_TEST_FRENCH_CD");
+    const std::string frData = fr && *fr ? fr : "";
+    if (!frData.empty() && fs::is_directory(frData, ec)) {
+        const std::string text = d2k::formats::findFileNoCase(d2k::formats::findFileNoCase(frData, "UI_DATA"), "Text.UIB");
+        const StringTable stock = d2k::formats::loadUib(text);
+        CHECK(lang::stockTextLanguage(stock) == lang::Id::French);
+        CHECK(lang::textLanguageByWords(stock) == lang::Id::French);  // the words agree with Language=FRE
+        CHECK(lang::stockLanguage(stock, frData) == lang::Id::French);
+        lang::Sources src;
+        src.dataDir = frData;
+        src.stockLanguage = lang::Id::French;
+        const lang::Resolved r = lang::resolve({lang::Id::French, lang::Id::French, lang::Id::French}, src);
+        CHECK(r.sel.text == lang::Id::French && r.sel.voices == lang::Id::French && !r.uiR16.empty() && !r.voicesDir.empty());
+        std::printf("french CD: %s detected as French\n", text.c_str());
+    }
+}
+
 void testLanguageData(const std::string& data) {
     namespace lang = d2k::formats::lang;
     namespace fs = std::filesystem;
@@ -2122,9 +2498,12 @@ void testCampaignFolders() {
                 const bool ascii = std::all_of(trRaw.begin(), trRaw.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
                 CHECK((ascii || lang::isUtf8(trRaw)) && trRaw.find('\r') == std::string::npos);
                 CHECK(!tr.count("vars") && !tr.count("data") && !tr.count("sides"));
-                // [Basic]: Name and Briefing only (the rest - side, music, map - is the English file's).
+                // [Basic]: Name and Briefing, and CoopBriefing (0.0.7) when the English file has one (the rest - side,
+                // music, map - is the English file's).
                 const IniSection* tb = iniSection(tr, "Basic");
-                CHECK(tb && tb->size() == 2 && (*tb)[0].first == "Name" && (*tb)[1].first == "Briefing");
+                const bool coop = !iniGet(en, "Basic", "CoopBriefing").empty();
+                CHECK(tb && tb->size() == (coop ? 3u : 2u) && (*tb)[0].first == "Name" && (*tb)[1].first == "Briefing" &&
+                      (!coop || (*tb)[2].first == "CoopBriefing"));
                 const std::string enBrief = iniGet(en, "Basic", "Briefing"), trBrief = iniGet(tr, "Basic", "Briefing");
                 auto count = [](const std::string& hay, const std::string& needle) {
                     int n = 0;
@@ -2193,8 +2572,44 @@ void testCampaignFolders() {
 #endif
 }
 
+// Rule and animation have separate hover text. Only the animation owns
+// the looping demonstration. Both lookups use the localised row label.
+void testPlacementHelp() {
+    using namespace d2k::render;
+    for (const char* locale : {"en", "fr", "de", "es", "ru-pc", "uk", "zh-CN", "nl"}) {
+        setUiLanguage(locale);
+        const auto* rule = optionHelp(tr("Building placement"));
+        const auto* visual = optionHelp(tr("Building animation"));
+        CHECK(rule && *rule->text && !*rule->clip);
+        CHECK(visual && *visual->text && std::string(visual->clip) == "building-placement");
+        CHECK(rule && visual && std::string(rule->text) != visual->text);
+    }
+    setUiLanguage("en");
+}
+
 // Українська (docs/languages.md "Ukrainian"): OpenD2K's own text only (text_uk.tsv over the English Text.UIB, CP1251),
 // English voices (the Emperor announcer in Ukrainian) and cutscenes, English in Graphics: Original (no bitmap font has its letters).
+// Both front ends share these controls. The Mac modifier, batch size and the
+// distinction between ongoing production and choosing a producer should remain discoverable.
+void testSharedOptionsHelp() {
+    using namespace d2k::render;
+    for (const char* locale : {"en", "fr", "de", "es", "ru-pc", "uk", "zh-CN", "nl"}) {
+        setUiLanguage(locale);
+        for (const char* label : {"Factory queues", "Production queue", "Music preview", "Menu style"}) {
+            const auto* entry = optionHelp(tr(label));
+            CHECK(entry && *entry->text);
+            if (!entry || !entry->text) continue;
+            const std::string info = entry->text;
+            if (std::string(label) == "Production queue") {
+                CHECK(info.find("Option") != std::string::npos && info.find("10") != std::string::npos);
+                CHECK(std::string(entry->clip) == "production-queue");
+            }
+            if (std::string(label) == "Factory queues") CHECK(std::string(entry->clip) == "factory-queues");
+        }
+    }
+    setUiLanguage("en");
+}
+
 void testUkrainian() {
     namespace lang = d2k::formats::lang;
     using lang::Id;
@@ -2445,23 +2860,54 @@ void testColourRamp(const std::string& data) {
     CHECK(worst < 8.0);
 }
 
+static void testLargeMapDiscovery() {
+    using namespace d2k::formats;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / uniqueName("d2k_overview");
+    MapFile m;
+    m.width = 1024;
+    m.height = 513;
+    m.cells.resize(std::size_t(m.width) * m.height);
+    for (int i = 0; i < 9; ++i) m.cells[m.cells.size() - 1 - i * 8192].special = 0x17;
+    auto bytes = writeMap(m);
+    auto write = [&]() {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    };
+    write();
+    CHECK(mapStartPositions(path.string()) == 8);  // flags beyond the old 512^2 scanner
+    bytes.resize(bytes.size() - 1);
+    write();
+    CHECK(mapStartPositions(path.string()) == 0);  // even a truncated map with eight flags
+    bytes = {1, 4, 17, 0};
+    write();
+    const auto info = inspectMap(path.string(), false);
+    CHECK(info.width == 1025 && info.height == 17 && !info.complete);
+    CHECK(mapStartPositions(path.string()) == 0);
+    fs::remove(path);
+}
+
 int main() {
     using namespace d2k::formats;
 
     // Synthetic: RGB555 conversion expands 5-bit channels to full range.
     CHECK(rgb555ToRgba(0x7FFF) == 0xFFFFFFFFu);
     CHECK(rgb555ToRgba(0x7C00) == 0xFF0000FFu);  // pure red -> R byte 0xFF
+    testLargeMapDiscovery();
     testDirIterationNeverThrows();
     testCommunitySynthetic();
     testBuiltinMissionsSynthetic();
     testLocalizedIniSynthetic();
     testCampaignFolders();
+    testPlacementHelp();
+    testSharedOptionsHelp();
     testUkrainian();
     testChinese();
     testSkirmishCredits();
     testDutch();
     testLanguageSynthetic();
     testRussianRepack();
+    testStockLanguageCd();
     testPs1SpeechSynthetic();
 
     testNsisSynthetic();
@@ -2473,9 +2919,13 @@ int main() {
     testSha256();
     testUtf8Bom();
     testUiLanguageScope();
+    testLargeMapTexts();
     testArtPackManifest();
+    testSetupGuide();
     testReleaseInfo();
     testZipReader();
+    testFileList();
+    testTarReader();
     testFsSafe();
     testColourRamp(D2K_GAME_DATA_DIR);
 

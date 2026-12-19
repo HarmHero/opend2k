@@ -20,6 +20,7 @@
 // Pure integer maths, fixed iteration orders: deterministic like the rest of the model.
 
 #include "game/geometry.hpp"
+#include "game/map_policy.hpp"
 #include "game/world.hpp"
 
 #include <algorithm>
@@ -247,7 +248,8 @@ bool World::modernWantsStop(const Unit& u) const {
 bool World::modernAttackApproach(const Unit& u, int ex, int ey, int& ax, int& ay) const {
     const auto& t = unitTemplate(u);
     if (t.primaryWeapon < 0) return false;
-    const int range = static_cast<int>(rules_.templates->bin.weapons[t.primaryWeapon].range);  // px
+    const auto baseRange = rules_.templates->bin.weapons[t.primaryWeapon].range;
+    const int range = static_cast<int>(veterancy::reach(baseRange, veteranBonuses(u).range));  // px
     const int R = std::max(2, range / 32);
     if (chebyshev(u.blockFromX, u.blockFromY, ex, ey) <= R + 2) return false;
     const Side& side = sides_[u.side];
@@ -297,6 +299,56 @@ bool World::modernAttackApproach(const Unit& u, int ex, int ey, int& ax, int& ay
     return false;
 }
 
+// A guarding vehicle chases an enemy near its post only while the two stay less than 6 tiles apart
+// (World::updateGuarding, the original's leash). The original steps toward the enemy tile by tile; a
+// modern vehicle drives the A* route, and when a cliff lies between them that route can lead away
+// first: the leash drops the enemy, the vehicle drives back to its post, finds the same enemy and sets
+// off again - a guard circling a few tiles for ever (owner report 2026-12-18, save 1, E5V1: a Harkonnen
+// quad at its post 27,13 with Ordos infantry beyond a rock ridge). True when a cell next to the enemy
+// (at pixel epx, epy) is reachable over modernStaticPass without leaving the leash, i.e. through cells
+// at most 5 tiles from the enemy (one tile margin for the pixel distance the leash measures). A pure
+// function of the terrain; units in the way are ignored (they move on). False: the guard does not
+// chase (World::updateGuarding fires from where it stands while the enemy is in range).
+bool World::modernGuardCanReach(const Unit& u, int epx, int epy) const {
+    constexpr int kR = 5, kN = 2 * kR + 3;  // (the grid has room for a start cell one beyond)
+    const int ex = epx / 32, ey = epy / 32;
+    auto inLeash = [&](int x, int y) {
+        const int dx = x - ex, dy = y - ey;
+        return dx * dx + dy * dy <= kR * kR;
+    };
+    auto goal = [&](int x, int y) { return chebyshev(x, y, ex, ey) <= 1; };
+    const int sx = u.blockFromX, sy = u.blockFromY;
+    if (goal(sx, sy)) return true;
+    // (The start cell itself may lie outside: the guard takes an enemy up to its guard radius from the post.)
+    if (std::abs(sx - ex) > kR + 1 || std::abs(sy - ey) > kR + 1) return false;
+    std::array<bool, kN * kN> seen{};
+    std::array<int, kN * kN> queue{};
+    int head = 0, tail = 0;
+    auto idx = [&](int x, int y) { return (y - ey + kR + 1) * kN + (x - ex + kR + 1); };
+    seen[std::size_t(idx(sx, sy))] = true;
+    queue[std::size_t(tail++)] = idx(sx, sy);
+    static constexpr int kDx[8] = {0, 1, 0, -1, 1, 1, -1, -1};
+    static constexpr int kDy[8] = {-1, 0, 1, 0, -1, 1, 1, -1};
+    while (head < tail) {
+        const int c = queue[std::size_t(head++)];
+        const int cx = c % kN - kR - 1 + ex, cy = c / kN - kR - 1 + ey;
+        bool cardinal[4]{};
+        for (int d = 0; d < 8; ++d) {
+            const int nx = cx + kDx[d], ny = cy + kDy[d];
+            const bool ok = inBounds(nx, ny) && inLeash(nx, ny) && modernStaticPass(nx, ny, u);
+            if (d < 4) cardinal[d] = ok;
+            if (!ok) continue;
+            if (d >= 4 && (!cardinal[d - 4] || !cardinal[(d - 3) % 4])) continue;  // no corner cutting, as modernPlan
+            const int n = idx(nx, ny);
+            if (seen[std::size_t(n)]) continue;
+            if (goal(nx, ny)) return true;
+            seen[std::size_t(n)] = true;
+            queue[std::size_t(tail++)] = n;
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------------------
 // Planning
 
@@ -320,6 +372,12 @@ int World::modernUnitCellCost(int x, int y, const Unit& u) const {
 // closed). An unreachable target becomes the closest reached cell. The cell path is then
 // string-pulled into at most kModernWaypoints corners. Returns false when there is no step to
 // take (the vehicle stays: target = its cell).
+namespace {
+constexpr int kKeyCellBits = 20;
+constexpr std::uint64_t kKeyCellMask = (std::uint64_t(1) << kKeyCellBits) - 1;
+constexpr std::uint64_t kKeyHMask = (std::uint64_t(1) << (40 - kKeyCellBits)) - 1;
+}  // namespace
+
 bool World::modernPlan(Unit& u) {
     ModernMotion& m = u.mm;
     const int W = width_, H = height_;
@@ -363,12 +421,16 @@ bool World::modernPlan(Unit& u) {
             for (int x = std::max(0, tx - 2); x <= std::min(W - 1, tx + 2); ++x)
                 if (modernStaticPass(x, y, u)) nearestPossibleH = std::min(nearestPossibleH, heur(x, y));
     }
+    // The open list's key: f (24 bits) | h | cell index. The cell index takes 20 bits (a 1024 x 1024 map has 2^20
+    // cells; it was 16 bits, so above 255 x 255 the search expanded wrong cells and vehicles never moved: owner report
+    // 2026-12-18) and h the 20 bits between (h <= 14 x 1024). Up to 255 x 255 every key orders as before.
+    static_assert(std::size_t(1) << kKeyCellBits >= std::size_t(kEnabledMapMax) * std::size_t(kEnabledMapMax));
     // A fallback search discards the outer frontier and returns its result directly.
     auto& open = astarOpen_;
     open.clear();
     constexpr std::greater<std::uint64_t> byLowestKey{};
     auto push = [&](int c, int g, int h) {
-        open.push_back((std::uint64_t(std::uint32_t(g + h)) << 40) | (std::uint64_t(std::uint32_t(h)) << 16) | std::uint64_t(c));
+        open.push_back((std::uint64_t(std::uint32_t(g + h)) << 40) | (std::uint64_t(std::uint32_t(h)) << kKeyCellBits) | std::uint64_t(c));
         std::push_heap(open.begin(), open.end(), byLowestKey);
     };
     astarSeen_[std::size_t(start)].seen = astarStamp_;
@@ -382,11 +444,11 @@ bool World::modernPlan(Unit& u) {
         std::pop_heap(open.begin(), open.end(), byLowestKey);
         const std::uint64_t key = open.back();
         open.pop_back();
-        const int cc = static_cast<int>(key & 0xFFFF);
+        const int cc = static_cast<int>(key & kKeyCellMask);
         const int f = static_cast<int>(key >> 40);
         const int g = astarG_[std::size_t(cc)];
         if (avoid && f > detourLimit) break;
-        const int h = static_cast<int>((key >> 16) & 0xFFFFFFu);
+        const int h = static_cast<int>((key >> kKeyCellBits) & kKeyHMask);
         if (g + h != f) continue;  // a stale entry
         if (h < bestH || (h == bestH && g < bestG)) best = cc, bestH = h, bestG = g;
         if (cc == goal) {
@@ -477,8 +539,8 @@ bool World::modernPlan(Unit& u) {
             m.flags |= ModernMotion::kPartial;
             break;
         }
-        m.wpX[m.wpCount] = static_cast<std::uint8_t>(path[std::size_t(ok)] % W);
-        m.wpY[m.wpCount] = static_cast<std::uint8_t>(path[std::size_t(ok)] / W);
+        m.wpX[m.wpCount] = static_cast<std::uint16_t>(path[std::size_t(ok)] % W);
+        m.wpY[m.wpCount] = static_cast<std::uint16_t>(path[std::size_t(ok)] / W);
         ++m.wpCount;
         ax = cx(ok);
         ay = cy(ok);
@@ -626,8 +688,8 @@ bool World::modernPullOver(Unit& u, const Unit& v) {
     m.wpIndex = 0;
     for (int k = 0; k < len; ++k) {
         const int c = path[len - 1 - k];
-        m.wpX[std::size_t(k)] = static_cast<std::uint8_t>(sx - R + c % D);
-        m.wpY[std::size_t(k)] = static_cast<std::uint8_t>(sy - R + c / D);
+        m.wpX[std::size_t(k)] = static_cast<std::uint16_t>(sx - R + c % D);
+        m.wpY[std::size_t(k)] = static_cast<std::uint16_t>(sy - R + c / D);
     }
     m.flags = static_cast<std::uint8_t>((m.flags | ModernMotion::kPartial | ModernMotion::kYield) &
                                         ~(ModernMotion::kAvoidUnits | ModernMotion::kStopping));

@@ -49,3 +49,17 @@ du -sh "$STAGE"
 tar -C /tmp/stage -czf "/out/$NAME.tar.gz" "$NAME"
 chown "${HOST_UID:-0}:${HOST_GID:-0}" "/out/$NAME.tar.gz" || true
 echo "wrote /out/$NAME.tar.gz"
+
+# The OpenD2K Launcher (docs/launcher.md): opend2k-launcher + the same libSDL3 (RPATH $ORIGIN) + licences.
+LNAME="${NAME/OpenD2K-/OpenD2KLauncher-}"
+LSTAGE=/tmp/stage/$LNAME
+mkdir -p "$LSTAGE"
+cp /build/opend2k-launcher "$LSTAGE/"
+cp -P "$STAGE"/libSDL3.so* "$LSTAGE/"
+cp -R "$STAGE/licenses" "$LSTAGE/licenses"
+cp "$STAGE/README.md" "$STAGE/LICENSE.txt" "$LSTAGE/" 2>/dev/null || true
+strip --strip-unneeded "$LSTAGE/opend2k-launcher" 2>/dev/null || true
+if ldd "$LSTAGE/opend2k-launcher" | grep -q "not found"; then echo "launcher: missing libraries"; exit 1; fi
+tar -C /tmp/stage -czf "/out/$LNAME.tar.gz" "$LNAME"
+chown "${HOST_UID:-0}:${HOST_GID:-0}" "/out/$LNAME.tar.gz" || true
+echo "wrote /out/$LNAME.tar.gz"

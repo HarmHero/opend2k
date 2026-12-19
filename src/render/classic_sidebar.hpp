@@ -18,6 +18,7 @@
 #include "formats/templates.hpp"
 #include "formats/uib.hpp"
 #include "game/world.hpp"
+#include "render/radar_view.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -28,6 +29,8 @@
 #include <vector>
 
 namespace d2k::render {
+
+namespace radar { class Large; }
 
 class TtfFont;
 
@@ -91,7 +94,7 @@ public:
     // top-left; messages = active message lines (oldest first); cursorMode: 0 none, 2 repair,
     // 3 sell (the original DAT_00516438; drawn as a small marker next to the mouse).
     void draw(const game::World& w, int side, float camX, float camY, const std::vector<std::string>& messages,
-              int cursorMode, float mouseX, float mouseY);
+              int cursorMode, float mouseX, float mouseY, radar::Large* large = nullptr);
 
     // Mouse input in output pixels. `unitsSelected`: the radar moves units instead of the view.
     ClassicAction mouseDown(float sx, float sy, int button, const game::World& w, int side, bool unitsSelected);
@@ -102,12 +105,12 @@ public:
     // Not original ("Show last enemies"): world pixels -> game pixels on the radar (one cell = one pixel); false while
     // the radar shows no map (off, or the house logo).
     bool worldToRadar(float wx, float wy, const game::World& w, int side, float& gx, float& gy) const;
+    const radar::Window& radarWindow() const { return radarWindow_; }
     void wheel(float sx, float sy, float dy, const game::World& w, int side);
     // Opens the starport page (as the STARPORT button does), e.g. for one-frame screenshots.
     void showStarportPage() { page_ = Page::Starport; }
     void showUpgradePage() { page_ = Page::Upgrade; }
-    // Not original: Extended production queue mode (Settings::productionQueue) - unit icons of a
-    // busy factory are not greyed and every queued type shows its count / infinity mark.
+    // Extended production keeps other valid orders available while a producer is busy.
     bool extendedQueue = false;
     // Not original: Minimap without radar: Navigate (Settings::minimapNav; like the PS1 version) - with the
     // radar off the box is black with only the view rectangle (no house logo) and a left click / drag centres
@@ -143,6 +146,7 @@ public:
 private:
     mutable std::unique_ptr<TtfFont> unicode_;
     void drawQueueCount(const game::World& w, int side, int type, int house, int x, int y);
+    void drawCount(const game::AutoQueueState& st, int house, int x, int y);
     struct Tex {
         SDL_Texture* t = nullptr;
         int w = 0, h = 0;
@@ -169,7 +173,7 @@ private:
     int by(int i) const;
     void buildFrame();
     void drawBackdrop();
-    void drawRadar(const game::World& w, int side, float camX, float camY);
+    void drawRadar(const game::World& w, int side, float camX, float camY, radar::Large* large);
     void drawPower(const game::World& w, int side);
     void drawCredits(const game::World& w, int side);
     void drawStrips(const game::World& w, int side);
@@ -194,10 +198,14 @@ private:
     std::vector<Tex> ui_;
     std::unordered_map<long long, Tex> icons_;
     struct Work { Tex tex; int frame = -1, house = -1, degrees = -1; };
-    std::array<Work, 12> work_{};  // 0 building, 1..10 unit queues, 11 upgrade
+    // Independent lines can share a queue slot. Each unit type has one
+    // portrait in the strip, so its progress clock gets its own texture.
+    static constexpr int kUpgradeClock = 1 + formats::kMaxUnitTypes;
+    std::array<Work, kUpgradeClock + 1> work_{};  // 0 building, 1 + type for units, last upgrade
     Tex textAtlas_, textMask_;
     std::vector<SDL_Rect> glyphRects_;
     Tex radar_;
+    radar::Window radarWindow_;  // origin of the window the player actually clicked
     std::vector<formats::Rgba> radarPx_;
     int radarFade_ = 1;       // DAT_0051647c: logo fade-in counter (0 = radar map shown)
     std::array<Button, 15> buttons_{};

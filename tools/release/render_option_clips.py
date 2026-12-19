@@ -57,6 +57,8 @@ SCENES = {
     # sand east of it.
     "models": dict(map="H5V1.MAP", at=(17, 58), args=["--vfx-demo", "--reveal"],
                    env={"D2K_VFX_DEMO": "reimagined", SITE: "17,57"}),
+    # A worm chases a stationary MCV across a clear patch of sand.
+    "worm": dict(map="H5V1.MAP", at=(43, 37), args=["--vfx-demo", "--reveal"], env={"D2K_VFX_DEMO": "worm", SITE: "42,38"}),
     # Infantry of every type, on open sand.
     "infantry": dict(map="H5V1.MAP", at=(26, 40), args=["--vfx-demo", "--reveal"], env={"D2K_VFX_DEMO": "infantry"}),
     # The mission start with its shroud (no --reveal): shroud options.
@@ -106,6 +108,11 @@ START = dict(crop=(0, 200, 576, 360))
 MODELS = dict(zoom=1.7, tilt=50, crop=MAP3D)
 MODELS_NEAR = dict(zoom=3.0, tilt=50, crop=(200, 200, 640, 400))
 
+# Give both radar styles the same explored H5V1 terrain. Use the existing
+# recording controls so this only applies to these option clips.
+RADAR_TERRAIN = {"D2K_REVEAL_AT": ";".join(
+    f"{x} {y} 7" for y in range(4, 80, 8) for x in range(4, 70, 8))}
+
 CLIPS = [
     # --- Enhanced (2D) -----------------------------------------------------------------------------------------
     clip("effects", "fight", [("Classic" + ORIG, ["--effects", "classic"]), ("Modern", ["--effects", "modern"])], ENH,
@@ -140,6 +147,44 @@ CLIPS = [
     clip("shroud-edge", "start", [("Classic", ["--shroud", "classic"]), ("Soft", ["--shroud", "soft"])], ENH, **LOOK, **START),
     clip("shroud-look", "start", [("Black", ["--shroud-look", "black"]), ("Sandstorm", ["--shroud-look", "sandstorm"])], ENH,
          every=2, per_value=26, fps=8, **START),
+    # The same selected workshop in all four desktop layouts.
+    clip("sidebar-layout", "start", [("Full", ["--sidebar-layout", "full"]),
+                                     ("Compact", ["--sidebar-layout", "compact"]),
+                                     ("Columns", ["--sidebar-layout", "columns"]),
+                                     ("Field orders", ["--sidebar-layout", "field"])],
+         REIM + ["--art-pack", PACK, "--model-pack", PACK, "--sidebar-page", "demo-factories", "--your-house", "atreides",
+                 "--factory-queues", "independent", "--ui-scale", "175", "--upgrade-reminder", "off", "--reveal"],
+         at=(8, 13), zoom=2.3, tilt=52, yaw=1, crop=(128, 0, 1152, 720), extra_env=RADAR_TERRAIN,
+         needs="models-reimagined", **LOOK),
+    clip("producer-shortcuts", "start", [("Off", ["--producer-shortcuts", "off"]),
+                                         ("Below radar", ["--producer-shortcuts", "services"]),
+                                         ("Below credits", ["--producer-shortcuts", "credits"])],
+         REIM + ["--art-pack", PACK, "--model-pack", PACK, "--sidebar-page", "demo-factories", "--your-house", "atreides",
+                 "--factory-queues", "independent", "--sidebar-layout", "field", "--ui-scale", "175",
+                 "--upgrade-reminder", "off", "--reveal"],
+         at=(14, 13), zoom=2.3, tilt=52, yaw=1, crop=(624, 0, 656, 410), extra_env=RADAR_TERRAIN,
+         needs="models-reimagined", **LOOK),
+    clip("factory-queues", "start", [("Shared", ["--factory-queues", "shared"]),
+                                     ("Independent", ["--factory-queues", "independent"])],
+         REIM + ["--art-pack", PACK, "--model-pack", PACK, "--sidebar-page", "demo-factories", "--your-house", "atreides",
+                 "--ui-scale", "175", "--compact-sidebar", "on", "--production-menu", "on", "--upgrade-reminder", "off", "--reveal"],
+         at=(8, 13), zoom=2.4, tilt=52, yaw=1, crop=(100, 86, 960, 600), needs="models-reimagined", **LOOK),
+    clip("production-menu", "start", [
+             ("Off", ["--production-menu", "off", "--factory-queues", "independent"]),
+             ("Auto (independent)", ["--production-menu", "auto", "--factory-queues", "independent"]),
+             ("Auto (shared)", ["--production-menu", "auto", "--factory-queues", "shared"]),
+             ("On (shared)", ["--production-menu", "on", "--factory-queues", "shared"])],
+         REIM + ["--art-pack", PACK, "--model-pack", PACK, "--sidebar-page", "demo-factories", "--your-house", "atreides",
+                 "--ui-scale", "175", "--sidebar-layout", "compact", "--upgrade-reminder", "off", "--reveal"],
+         at=(8, 13), zoom=2.4, tilt=52, yaw=1, crop=(393, 155, 672, 420),
+         needs="models-reimagined", per_value=8, fps=4, every=5),
+    # Move the viewport over the same terrain in both recordings.
+    clip("minimap-look", "start", [("Original", ["--minimap-look", "original"]), ("Detailed", ["--minimap-look", "detailed"])],
+         REIM + ["--art-pack", PACK, "--model-pack", PACK, "--sidebar-page", "demo-base", "--your-house", "atreides",
+                 "--ui-scale", "225", "--compact-sidebar", "on", "--upgrade-reminder", "off"],
+         at=(21, 22), zoom=1.75, tilt=50, yaw=14, crop=(856, 0, 424, 265),
+         extra_env={**RADAR_TERRAIN, "D2K_CAMERA_MOVE": "wait=2,secs=2.8,yaw=14:42,at=21:22:42:43"},
+         needs="models-reimagined", **LOOK),
     clip("panel-transparency", "base", [("Off", ["--panel-transparency", "off"]), ("Medium", ["--panel-transparency", "medium"])],
          ENH, zoom=1.6, crop=(800, 400, 480, 300), **LOOK),
     clip("frame-time", "base", [(None, ["--perf-overlay"])], ENH, zoom=1.6, crop=(0, 0, 480, 300), start=120, per_value=16, fps=4, every=5),
@@ -150,6 +195,9 @@ CLIPS = [
     # --- 3D ----------------------------------------------------------------------------------------------------
     clip("models-3d", "models", [("Art pack", ["--models3d", "new"]), ("PS1" + ORIG, ["--models3d", "ps1", "--ps1", "@PS1"])], D3,
          **LOOK, **MODELS),
+    clip("epic-sandworm", "worm", [(None, ["--epic-sandworm", "on"])],
+         D3 + ["--game-speed", "100", "--effects", "modern", "--time-of-day", "day", "--tilt-with-zoom", "off"],
+         start=67, every=2, per_value=40, fps=10, zoom=2.48, tilt=58, crop=(42, 100, 976, 610)),
     clip("infantry-3d", "infantry", [("Models", ["--infantry3d", "models"]), ("Sprites" + ORIG, ["--infantry3d", "sprites"])], D3,
          every=3, per_value=24, fps=8, zoom=3.0, tilt=50, crop=(280, 120, 752, 470)),
     clip("terrain-3d", "models", [("Tiles" + ORIG, ["--terrain3d", "tiles"]), ("Designed", ["--terrain3d", "designed"])], D3,
@@ -237,7 +285,7 @@ def font(size, bold=True):
 WATERMARK = "Dune 2000 © Westwood Studios / EA"
 
 
-def frame_image(path, crop, label, watermark=False):
+def frame_image(path, crop, label, watermark=False, label_bottom=False):
     im = Image.open(path).convert("RGB")
     if im.size != (W, H):
         im = im.resize((W, H), Image.LANCZOS)
@@ -249,8 +297,9 @@ def frame_image(path, crop, label, watermark=False):
         d = ImageDraw.Draw(im, "RGBA")
         f = font(18)
         tw = d.textlength(label, font=f)
-        d.rectangle((5, 5, 5 + tw + 14, 5 + 26), fill=(16, 12, 8, 190))
-        d.text((12, 7), label, font=f, fill=(240, 214, 150, 255))
+        y = FH - 31 if label_bottom else 5
+        d.rectangle((5, y, 5 + tw + 14, y + 26), fill=(16, 12, 8, 190))
+        d.text((12, y + 2), label, font=f, fill=(240, 214, 150, 255))
     if watermark:  # as preset_previews.cpp drawWatermark: bottom right, light text on a faint dark box
         d = ImageDraw.Draw(im, "RGBA")
         f = font(12, bold=False)
@@ -275,7 +324,9 @@ def render(exe, data, ps1, spec, work, probe=False):
         raw += paths
         mark = bool(label) and label.endswith(ORIG)
         shown = label[:-len(ORIG)] if mark else label
-        images += [frame_image(p, spec["crop"], shown if len(spec["values"]) > 1 else None, mark) for p in paths]
+        # The radar sits beside the credit balance. Leave both unobstructed.
+        images += [frame_image(p, spec["crop"], shown if len(spec["values"]) > 1 else None, mark,
+                               label_bottom=spec["key"] in ("minimap-look", "producer-shortcuts")) for p in paths]
     return images, raw
 
 

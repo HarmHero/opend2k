@@ -158,6 +158,8 @@
 {"Leave", "Quitter", "Verlassen", "Salir", "Выйти"},
 // "Back to lobby" after a match (docs/multiplayer.md section 15).
 {"Back to lobby", "Retour au salon", "Zurück zur Lobby", "Volver a la sala", "Вернуться в лобби"},
+{"Next mission", "Mission suivante", "Nächste Mission", "Siguiente misión", "Следующая миссия"},
+{"Leave the room", "Quitter le salon", "Raum verlassen", "Salir de la sala", "Покинуть комнату"},
 {"The host closed the room", "L'hôte a fermé le salon", "Der Gastgeber hat den Raum geschlossen", "El anfitrión cerró la sala", "Хост закрыл комнату"},
 {"Waiting for the host to return to the lobby...", "En attente du retour de l'hôte au salon...", "Warte, bis der Gastgeber zur Lobby zurückkehrt...", "Esperando a que el anfitrión vuelva a la sala...", "Ожидание возвращения хоста в лобби..."},
 {"Coming back: %s", "De retour bientôt : %s", "Kommen zurück: %s", "Volviendo: %s", "Возвращаются: %s"},
@@ -494,6 +496,9 @@
 {"Room", "Salle", "Raum", "Sala", "Комната"},
 {"Public", "Publique", "Öffentlich", "Pública", "Открытая"},
 {"Private", "Privée", "Privat", "Privada", "Закрытая"},
+// The host's Room choice (MrChaser and strategyfun, YouTube co-op stream: they looked for a Private game in the list).
+{"In the list", "Dans la liste", "In der Liste", "En la lista", "В списке"},
+{"Code only", "Avec un code", "Nur mit Code", "Con código", "По коду"},
 {"public", "publique", "öffentlich", "pública", "открытая"},
 {"private", "privée", "privat", "privada", "закрытая"},
 {"password", "mot de passe", "Passwort", "contraseña", "пароль"},
@@ -689,3 +694,13 @@
 // Co-op awareness (strategyfun and MrChaser, YouTube co-op stream; the owner)
 {"Ping the map at the cursor", "Signaler la carte sous le curseur", "Kartenmarkierung am Mauszeiger", "Marcar el mapa bajo el cursor", "Отметка на карте под курсором"},
 {"Show partner's cursor / pings / camera", "Afficher curseur / signaux / caméra du partenaire", "Cursor / Markierungen / Kamera des Partners zeigen", "Mostrar cursor / marcas / cámara del compañero", "Курсор / отметки / камера напарника"},
+// Large maps (docs/large-maps.md; plan 2026-12-18-large-maps-007 Task 3)
+{"Experimental", "Expérimental", "Experimentell", "Experimental", "Экспериментальная"},
+{"Experimental map (larger than 255 x 255). Please report problems with Copy log.", "Carte expérimentale (plus de 255 x 255). Signalez les problèmes avec Copier le journal.", "Experimentelle Karte (größer als 255 x 255). Bitte Probleme mit Protokoll kopieren melden.", "Mapa experimental (mayor de 255 x 255). Informa de los problemas con Copiar registro.", "Экспериментальная карта (больше 255 x 255). Сообщайте о проблемах через «Копировать журнал»."},
+{"This map is %d x %d. This version plays maps up to %d x %d.", "Cette carte fait %d x %d. Cette version joue des cartes jusqu'à %d x %d.", "Diese Karte ist %d x %d groß. Diese Version spielt Karten bis %d x %d.", "Este mapa es de %d x %d. Esta versión juega mapas de hasta %d x %d.", "Размер карты %d x %d. Эта версия играет карты до %d x %d."},
+{"This device plays maps up to %d x %d.", "Cet appareil joue des cartes jusqu'à %d x %d.", "Dieses Gerät spielt Karten bis %d x %d.", "Este dispositivo juega mapas de hasta %d x %d.", "Это устройство играет карты до %d x %d."},
+{"3D graphics play maps up to %d x %d. Choose Original or Enhanced graphics for this map.", "Les graphismes 3D jouent des cartes jusqu'à %d x %d. Choisissez les graphismes Original ou Amélioré pour cette carte.", "3D-Grafik spielt Karten bis %d x %d. Wähle für diese Karte die Grafik Original oder Verbessert.", "Los gráficos 3D juegan mapas de hasta %d x %d. Elige gráficos Original o Mejorado para este mapa.", "3D-графика поддерживает карты до %d x %d. Выберите для этой карты графику «Оригинал» или «Улучшенная»."},
+{"Turn on Very large maps in Options to play maps larger than %d x %d.", "Activez Très grandes cartes dans les Options pour jouer des cartes de plus de %d x %d.", "Schalte Sehr große Karten in den Optionen ein, um Karten größer als %d x %d zu spielen.", "Activa Mapas muy grandes en Opciones para jugar mapas mayores de %d x %d.", "Включите «Очень большие карты» в настройках, чтобы играть карты больше %d x %d."},
+{"Maps larger than 255 x 255 are played by the Modern AI.", "Les cartes de plus de 255 x 255 sont jouées par l'IA moderne.", "Karten größer als 255 x 255 spielt die moderne KI.", "Los mapas mayores de 255 x 255 los juega la IA moderna.", "На картах больше 255 x 255 играет современный ИИ."},
+{"Missions cannot use maps larger than 255 x 255.", "Les missions ne peuvent pas utiliser de cartes de plus de 255 x 255.", "Missionen können keine Karten größer als 255 x 255 verwenden.", "Las misiones no pueden usar mapas mayores de 255 x 255.", "Миссии не могут использовать карты больше 255 x 255."},
+{"%s cannot play this map: that player's game plays maps up to %s x %s.", "%s ne peut pas jouer cette carte : son jeu joue des cartes jusqu'à %s x %s.", "%s kann diese Karte nicht spielen: das Spiel dieses Spielers spielt Karten bis %s x %s.", "%s no puede jugar este mapa: su juego juega mapas de hasta %s x %s.", "%s не может играть на этой карте: его игра поддерживает карты до %s x %s."},

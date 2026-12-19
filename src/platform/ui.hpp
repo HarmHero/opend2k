@@ -49,6 +49,8 @@ struct ListRow {
     bool enabled = true;
 };
 
+struct LineEdit;
+
 // Width of the part of a row (from its left edge) where hovering shows the row's description: the label half (55 %),
 // cut short where the value widget starts (`valueLeftOffset` from the row's left edge), so the tip never covers a
 // choice's arrows / value or a slider's track.
@@ -94,6 +96,9 @@ public:
     void endFrame();
     void resetFocus(int id = 0) { focus_ = id; skipClamp_ = 2; }
     int focus() const { return focus_; }
+    int takePage() { const int d = page_; page_ = 0; return d; }  // Page Up/Down, gamepad shoulders
+    bool padShoulderHints() const { return padDesc_ && padHoldButton_; }
+    SDL_GamepadType padType() const { return padType_; }
     // Widget ids handed out so far this frame (the next widget gets this id), and the choice / toggle
     // under the mouse this frame (-1 none) with the step a click there would make (-1 the left arrow,
     // +1 the value or right arrow): the Graphics page previews the row being pointed at.
@@ -113,6 +118,14 @@ public:
     bool mouseDown() const { return mouseDown_; }
     bool mousePressed() const { return mousePressed_; }  // left button went down this frame
     void addClickSound() { ++clicks_; }
+    // Shared field for menus and the editor. The menu owns the network
+    // encoding limits. The editor uses a movable UTF-8 caret and selection.
+    bool overField(const SDL_FRect& r) const { return hovered(r); }
+    void startText(SDL_Window* window);
+    void textField(const SDL_FRect& r, const std::string& label, const std::string& value, bool editing, bool placeholder,
+                   LineEdit* edit = nullptr, float scale = 0);
+    enum class TextResult { None, Handled, Submit, Cancel };
+    TextResult editLine(LineEdit& edit, const SDL_Event& event);
     // Typed text since the last call (SDL text input events) and Backspace presses; only
     // delivered while SDL text input is started (SDL_StartTextInput) by the page.
     std::string takeTextInput(bool utf8 = false);
@@ -167,6 +180,15 @@ public:
     // Text shortened with "..." to fit `maxW`.
     std::string ellipsize(const std::string& s, float maxW, float scale) const;
 
+    // Inline help for Setup. A focused row on a gamepad or a hovered row on
+    // desktop uses the same descriptions and clips without covering any controls.
+    struct InlineHelp {
+        std::string text, clip;
+        bool underPointer = false;
+    };
+    void beginInlineHelp() { inlineHelp_ = true; activeHelp_ = {}; }
+    InlineHelp endInlineHelp() { inlineHelp_ = false; return activeHelp_; }
+
     // Hover description (generic): call after the row's widget with its rect and a (translated) sentence; while the
     // mouse is over the label half of `r` (or the row's (i) mark), endFrame() draws the sentence in a small panel under the pointer, above
     // everything else. Used by the per-game rule rows so far (Starport retries, Build on the top row); any row can
@@ -203,12 +225,14 @@ public:
     bool button(const SDL_FRect& r, const std::string& label, ButtonStyle style = ButtonStyle::Normal, bool enabled = true,
                 float textScale = 1);
     // Invisible focusable region with a highlight frame (e.g. house emblems); `hot` = hovered/focused.
-    bool hotspot(const SDL_FRect& r, bool* hot = nullptr);
+    bool hotspot(const SDL_FRect& r, bool* hot = nullptr, bool drawRing = true);
     bool toggle(const SDL_FRect& r, const std::string& label, bool& value);
     bool slider(const SDL_FRect& r, const std::string& label, float& value);
     // Integer slider lo..hi (Left/Right step by 1); `valueText` is shown on the right.
     bool slider(const SDL_FRect& r, const std::string& label, int& value, int lo, int hi, const std::string& valueText);
     bool choice(const SDL_FRect& r, const std::string& label, int& index, const std::vector<std::string>& options);
+    // Set the scroll offset to this once to reveal a restored selection.
+    static constexpr float kShowSelected = -1.f;
     // Scrollable list; Up/Down change the selection while it has the focus. Returns the row
     // activated by double-click or Enter, else -1.
     int list(const SDL_FRect& r, const std::vector<ListRow>& rows, int& selected, float& scroll, float textScale = 1);
@@ -258,6 +282,8 @@ private:
     int clicks_ = 0;
     int hoverId_ = -1, hoverDir_ = 1;
     std::string tip_;  // describe(): this frame's hovered row description
+    bool inlineHelp_ = false;
+    InlineHelp activeHelp_;
     std::string tipClip_;  // its clip key ("" = none)
     void autoDescribe(const SDL_FRect& r, const std::string& label, float valueLeft = 1e9f);  // the help table's description for a widget label
     bool overDescribed(const SDL_FRect& r, const std::string& label, float valueLeft = 1e9f) const;  // pointer over the label half or the mark
@@ -276,6 +302,7 @@ private:
     int count_ = 0;
     // Scroll area (beginScroll .. endScroll).
     bool scrolling_ = false, scrollFocusSeen_ = false, keyFocusMoved_ = false, scrollDrag_ = false;
+    SDL_FPoint scrollDragOrigin_{};  // only the bar that took the press follows the pointer
     SDL_FRect scrollView_{}, scrollFocus_{};
     float* scrollRef_ = nullptr;
     float scrollContentH_ = 0, scrollBarW_ = 6;

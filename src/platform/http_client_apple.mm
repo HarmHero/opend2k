@@ -136,7 +136,10 @@ Response get(const Request& req, const Callbacks& cb, const std::atomic<bool>& c
         rq.HTTPMethod = @"GET";
         [rq setValue:[NSString stringWithUTF8String:userAgent().c_str()] forHTTPHeaderField:@"User-Agent"];
         [rq setValue:@"*/*" forHTTPHeaderField:@"Accept"];
-        if (req.resumeFrom > 0)
+        if (req.rangeEnd >= 0)
+            [rq setValue:[NSString stringWithFormat:@"bytes=%lld-%lld", (long long)req.resumeFrom, (long long)req.rangeEnd]
+                forHTTPHeaderField:@"Range"];
+        else if (req.resumeFrom > 0)
             [rq setValue:[NSString stringWithFormat:@"bytes=%lld-", (long long)req.resumeFrom] forHTTPHeaderField:@"Range"];
         NSURLSessionDataTask* task = [session dataTaskWithRequest:rq];
         [task resume];

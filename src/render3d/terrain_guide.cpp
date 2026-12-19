@@ -790,6 +790,7 @@ bool TerrainGuide::build(const game::World& w, const render::TileAtlas* atlas, c
             for (int cx = 0; cx < cw_; ++cx) {
                 const std::size_t sci = std::size_t(cy) * cw_ + cx;
                 if (!cliffCells_[sci]) continue;
+                if (prm.propMask && sci < prm.propMask->size() && (*prm.propMask)[sci]) continue;  // a decoration prop stands here
                 // (A tall cell is a cliff: no boulders. Outcrops and infantry-only rock lie level.)
                 const bool inf = walkOnly[sci] != 0;
                 const float lvl = ck[sci] == kCCliff && !interior[sci] && !inf ? level[sci] : 0.0f;

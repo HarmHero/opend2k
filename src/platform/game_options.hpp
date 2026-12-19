@@ -20,26 +20,43 @@ struct Settings;
 //            drag keeps selection, smooth unit motion | smooth camera, production queue | factory rally points,
 //            upgrade reminder | cursor size, minimap without radar, Shift + group key adds (Modern controls), double-click
 //            selects, box select harvesters | drag scrolling, the "Key bindings" button (platform/key_bindings_page.hpp)
-//            when `openKeys` is set, and show last enemies.
-//   Game rules (rulesOptionRows, what a new game uses): unit movement, infantry turns, unit limit, order limit, starport retries,
+//            when `openKeys` is set, show last enemies, and Shift queues orders (Modern controls) | target lines.
+//   Game rules (rulesOptionRows, what a new game uses): unit movement, infantry turns, veterancy, factory queues, unit limit, order limit, starport retries,
 //            build on the top row, cheats, AI, wall repair, starport order limit, last enemy units, worms eat thumpers, free harvester, co-op enemy strength.
 //   Graphics: the Graphics page (presets / Custom) in the main menu; in game inGameGraphicsRows below.
 enum class OptionsTab { General, Controls, Rules, Graphics };
 constexpr int kOptionsTabCount = 4;
+int soundOptionRows(Ui& ui, Settings& s, const std::function<SDL_FRect(int)>& row);
 int generalGameRows(Ui& ui, Settings& settings, const std::function<SDL_FRect(int)>& row);
-constexpr int kGeneralGameRows = 3;
+constexpr int kGeneralGameRows = 4;
 int controlsOptionRows(Ui& ui, Settings& settings, const std::function<SDL_FRect(int)>& row,
                        const std::function<void()>& openKeys = {});
-constexpr int kControlsOptionRows = 15;
+constexpr int kControlsOptionRows = 17;
 int rulesOptionRows(Ui& ui, Settings& settings, const std::function<SDL_FRect(int)>& row);
-// Extra rows for Enhanced / 3D infantry turns and for the 1998 CD's data.
+// Extra rows for Enhanced / 3D infantry turns and veterancy and for the 1998 CD's data.
 int rulesOptionRowCount(const Settings& settings);
+// The pause menu sets the running game's rules while its options are open (null = main menu): rows that differ get a
+// "next game" tag (a game's rules are fixed when it starts; Restart and new games take the Options values).
+void setRunningRules(const Settings* running);
 void infantryTurnsChoice(Ui& ui, Settings& settings, const SDL_FRect& r);
-// "Starport order limit" (Duke Falcon, forum.dune2k.com): the choice values 6 / 10 / 15 / 20 / 0 = Unlimited, their
-// translated names ("Original (6)" ... "Unlimited") and the index of a value (unknown -> 0 = the original 6).
-inline constexpr int kStarportLimitChoices[5] = {6, 10, 15, 20, 0};
+void factoryQueuesChoice(Ui& ui, Settings& settings, const SDL_FRect& r);
+void veterancyChoice(Ui& ui, Settings& settings, const SDL_FRect& r);
+// "Starport order limit" (Duke Falcon, forum.dune2k.com): the choice values 6 / 10 / 15 / 20 / 0 = Unlimited /
+// 255 = 6 per starport (0.0.7), their translated names ("Original (6)" ... "6 per starport") and the index of a value
+// (unknown -> 0 = the original 6).
+inline constexpr int kStarportLimitChoices[6] = {6, 10, 15, 20, 0, 255};
 std::vector<std::string> starportLimitNames();
 int starportLimitIndex(int limit);
+// The display name of a starport limit value ("Original (6)", "10", "Unlimited", "6 per starport").
+std::string starportLimitName(int limit);
+// "Build speed" (0.0.7, DaveKing12345, GitHub #86): the choice values in percent and their names ("Original", "1.5x"...).
+inline constexpr int kBuildSpeedChoices[4] = {100, 150, 200, 300};
+std::vector<std::string> buildSpeedNames();
+int buildSpeedIndex(int percent);
+// The other 0.0.7 rules rows (Options -> Game rules; the lobby has its own rows): Build speed, Multiplayer-only units,
+// Idle harvesters and Start positions. Returns the rows used (kRules007Rows).
+inline constexpr int kRules007Rows = 4;
+int rules007Choices(Ui& ui, Settings& settings, const std::function<SDL_FRect(int)>& row, int first);
 // The tab names (untranslated), in OptionsTab order.
 inline const char* optionsTabName(int tab) {
     static const char* const kNames[kOptionsTabCount] = {"General", "Controls", "Game rules", "Graphics"};
@@ -64,7 +81,7 @@ int stereoRowCount(const Settings& s);
 void stereoRows(Ui& ui, Settings& s, const std::function<void(const std::function<void(const SDL_FRect&)>&)>& row);
 void stereoSeparationSlider(Ui& ui, Settings& s, const SDL_FRect& r);
 void stereoConvergenceSlider(Ui& ui, Settings& s, const SDL_FRect& r);
-constexpr int kInGameGraphicsRows = 22;  // the most rows (3D: shroud look | storm lightning (2D: storm lightning on its own row), Enhanced: + effects intensity / ground detail, 3D: dust haze / ground dust, aerial haze / world beyond the map, realistic grade / vehicle wrecks, photo terrain / ambient occlusion, sand drift / wildlife, infantry size, Brightness, Contrast, Gamma, Saturation, Reset)
+constexpr int kInGameGraphicsRows = 24;  // the most rows (3D: shroud look | storm lightning (2D: storm lightning | zoom limit, then silhouettes | bold selection, infantry halo | unit names), Enhanced: + effects intensity / ground detail, 3D: dust haze / ground dust, aerial haze / world beyond the map, realistic grade / vehicle wrecks, photo terrain / ambient occlusion, sand drift / wildlife, infantry size, epic sandworm, minimap look, Brightness, Contrast, Gamma, Saturation, Reset)
 // The most rows of any in-game tab (the pause menu keeps one panel height for all of them).
 constexpr int kInGameOptionRows = kInGameGraphicsRows;
 
@@ -73,12 +90,15 @@ constexpr int kInGameOptionRows = kInGameGraphicsRows;
 // content y / height (page units) to the full-width screen rect; rows are `rowH` high with `gap`
 // between them, headers `headerH`. Draws from `y0`; returns the content height used. A change to
 // a preset value marks the preset Custom. `window`: the Fullscreen row switches it.
+// The setup guide visits the same rows in smaller groups.
+enum class GraphicsGroup { All, Effects, Interface, ThreeD, Display };
 struct OptionListLayout {
     std::function<SDL_FRect(float y, float h)> rect;
     float rowH = 20, gap = 1, headerH = 16;
     // Options -> Graphics: opens Options -> Art pack. Set: the "Art" header offers the art pack
     // ("Get the art pack") while no redesign pack is installed (the in-game options leave it unset).
     std::function<void()> getArtPack;
+    GraphicsGroup group = GraphicsGroup::All;
 };
 // An installed redesign art pack (render::ArtPack::isRedesign; cached per ArtPack::generation()).
 bool redesignArtPackInstalled();
@@ -103,7 +123,7 @@ const char* pictureOptionLabel(PictureOption o);  // the row's label (untranslat
 std::string pictureOptionValue(const Settings& s, PictureOption o);  // its current value, translated
 // Its height (for the scroll area before it is drawn; the menu then uses what graphicsOptionList returned): 11 headers,
 // 29 rows (Mode 1, Terrain 1, Art 1, Effects 4, Lighting 1, Quality 2, Shroud 2, Interface 4, 3D 12 (+3D upscale), Classic view 1), the
-// Display rows and the Stereo rows (stereoRowCount; not counted: the PS1 models' note row).
+// compact sidebar row on desktop, Display rows and the Stereo rows (stereoRowCount; excludes the PS1 models' note).
 // Display rows (displayOptionList): resolution, fullscreen / render, touch, vsync / limit, HDR rendering / display,
 // brightness, contrast, gamma, saturation, reset picture + test pattern; Windows: + graphics API. Not counted: the Stereo
 // rows after HDR (stereoRowCount).
@@ -113,9 +133,7 @@ inline constexpr int kDisplayOptionRows = 12;
 #else
 inline constexpr int kDisplayOptionRows = 11;
 #endif
-inline float graphicsOptionListHeight(const OptionListLayout& L, const Settings& s) {
-    return 11 * (L.headerH + L.gap) + (29 + kDisplayOptionRows + stereoRowCount(s)) * (L.rowH + L.gap);
-}
+float graphicsOptionListHeight(const OptionListLayout& L, const Settings& s);
 // The GPU backend this run uses ("vulkan", "direct3d12", ...; "" = none), for the graphics API row's label.
 void setActiveGpuDriver(const char* driver);
 // The Display rows alone (resolution / UI scale, fullscreen | render resolution, touch layout |

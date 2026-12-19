@@ -65,7 +65,9 @@ void TouchControls::button(Session& s, Ui& ui, float x, float y, int b, bool dow
     SDL_Event e{};
     e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
     e.button.timestamp = SDL_GetTicksNS();
-    e.button.which = 0;
+    // Sent directly to the session. Preserve the popup's dedicated infinity
+    // button even when a mouse is connected to the same device.
+    e.button.which = SDL_TOUCH_MOUSEID;
     e.button.button = Uint8(b);
     e.button.down = down;
     e.button.clicks = 1;
@@ -310,6 +312,11 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
             gestureT0_ = now;
         }
         gestureMax_ = std::max(gestureMax_, int(fingers_.size()));
+        if (state_ == State::Ping) {
+            s.finishPingWheel(false);
+            state_ = State::Consumed;
+            return true;
+        }
         if (fingers_.size() >= 3) {
             // Three or more fingers: a multi-finger tap (deselect / overlay) or nothing. A
             // gesture in progress is wound down first.
@@ -346,10 +353,14 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
             lastY_ = y;
             scrollAcc_ = 0;
         } else if (fingers_.size() == 2) {
-            if (state_ == State::Pending || state_ == State::Pan || state_ == State::Hold) {
+            const Finger &a = fingers_[0], &b = fingers_[1];
+            const bool radar = s.zoomableRadar() && s.touchZone(a.x0, a.y0) == Session::TouchZone::Radar &&
+                               s.touchZone(b.x0, b.y0) == Session::TouchZone::Radar;
+            if (state_ == State::Pending || state_ == State::Pan || state_ == State::Hold || (radar && (state_ == State::RadarDrag || state_ == State::RadarPan))) {
                 if (state_ == State::Hold) hideMouse(s, ui);
+                if (state_ == State::RadarDrag) s.cancelRadarDrag();
+                twoRadar_ = radar;
                 state_ = State::Two;
-                const Finger &a = fingers_[0], &b = fingers_[1];
                 twoDist_ = std::max(1.0f, dist(a.x, a.y, b.x, b.y));
                 twoAngle_ = std::atan2(b.y - a.y, b.x - a.x);
                 twoCx_ = (a.x + b.x) / 2;
@@ -368,6 +379,9 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
 
     if (e.type == SDL_EVENT_FINGER_MOTION) {
         switch (state_) {
+        case State::Ping:
+            if (primary) s.movePingWheel(x, y);
+            break;
         case State::Pending:
             if (!primary || dist(x, y, f->x0, f->y0) < kSlop * ppp_) break;
             switch (s.touchZone(f->x0, f->y0)) {
@@ -376,6 +390,14 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
                 s.touchPan(x - f->x0, y - f->y0);
                 break;
             case Session::TouchZone::Radar:  // press on the radar and drag the view along
+                // On an overview a swipe can turn into a two-finger pinch.
+                // A synthetic press here would order the current selection
+                // to the first finger before we even see the second finger.
+                if (s.zoomableRadar()) {
+                    state_ = State::RadarPan;
+                    s.touchRadarPan(x, y, x - f->x0, y - f->y0);
+                    break;
+                }
                 state_ = State::RadarDrag;
                 motion(s, ui, f->x0, f->y0);
                 button(s, ui, f->x0, f->y0, SDL_BUTTON_LEFT, true);
@@ -393,6 +415,12 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
                 state_ = std::abs(x - f->x0) > std::abs(y - f->y0) ? State::Swipe : State::Consumed;
                 break;
             }
+            lastX_ = x;
+            lastY_ = y;
+            break;
+        case State::RadarPan:
+            if (!primary) break;
+            s.touchRadarPan(x, y, x - lastX_, y - lastY_);
             lastX_ = x;
             lastY_ = y;
             break;
@@ -441,6 +469,13 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
             const Finger &a = fingers_[0], &b = fingers_[1];
             const float d = std::max(1.0f, dist(a.x, a.y, b.x, b.y)), ang = std::atan2(b.y - a.y, b.x - a.x);
             const float cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+            if (twoRadar_) {
+                s.touchRadarPinch(d / twoDist_, cx, cy, cx - twoCx_, cy - twoCy_);
+                twoDist_ = d;
+                twoCx_ = cx;
+                twoCy_ = cy;
+                break;
+            }
             s.touchPan(cx - twoCx_, cy - twoCy_);
             if (s.touchZoomable() && std::abs(d / twoDist_ - 1) > 0.002f) s.touchZoom(d / twoDist_, cx, cy);
             float da = ang - twoAngle_;
@@ -479,6 +514,10 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
     case State::Pending:
         if (!cancelled) tap(s, ui, up.x0, up.y0, now);
         break;
+    case State::Ping:
+        s.movePingWheel(up.x, up.y);
+        s.finishPingWheel(!cancelled);
+        break;
     case State::Hold: hideMouse(s, ui); break;
     case State::Box: {
         // A box needs >= 4 px each way (else the session takes it as a click = an order).
@@ -490,15 +529,20 @@ bool TouchControls::handleEvent(const SDL_Event& e, Session& s, Ui& ui, SDL_Wind
         hideMouse(s, ui);
         break;
     }
+    case State::RadarPan:
+        if (!cancelled) s.touchRadarPan(up.x, up.y, up.x - lastX_, up.y - lastY_);
+        hideMouse(s, ui);
+        break;
     case State::RadarDrag:
-        button(s, ui, up.x, up.y, SDL_BUTTON_LEFT, false);
+        if (cancelled) s.cancelRadarDrag();
+        else button(s, ui, up.x, up.y, SDL_BUTTON_LEFT, false);
         hideMouse(s, ui);
         break;
     case State::Swipe:
         if (!cancelled) s.touchSwipe(up.x0, up.y0, up.x - up.x0, up.y - up.y0);
         break;
     case State::Pan: s.touchPanEnd(!cancelled); break;  // Smooth camera: a fling keeps some momentum
-    case State::Two: s.touchPanEnd(false); break;
+    case State::Two: if (!twoRadar_) s.touchPanEnd(false); break;
     case State::Button:
         if (peekDown_) {  // the classic view button let go (also when slid off it)
             peekDown_ = false;
@@ -561,8 +605,13 @@ void TouchControls::update(Session& s, Ui& ui) {
     if (now - f.t0 < kLongPressMs) return;
     if (state_ == State::Pending) {
         switch (s.touchZone(f.x0, f.y0)) {
-        case Session::TouchZone::Battlefield:
         case Session::TouchZone::Radar:
+            if (s.openPingWheel(f.x0, f.y0, false)) {
+                state_ = State::Ping;
+                break;
+            }
+            [[fallthrough]];
+        case Session::TouchZone::Battlefield:
             state_ = State::Hold;  // hover: tooltips; a drag from here draws a selection box
             motion(s, ui, f.x0, f.y0);
             break;

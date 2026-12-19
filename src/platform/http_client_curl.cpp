@@ -36,7 +36,7 @@ constexpr int OPT_WRITEDATA = kObject + 1, OPT_URL = kObject + 2, OPT_ERRORBUFFE
               OPT_HEADERFUNCTION = kFunction + 79, OPT_HEADERDATA = kObject + 29, OPT_NOSIGNAL = kLong + 99,
               OPT_RESUME_FROM_LARGE = kOffT + 116, OPT_PROTOCOLS = kLong + 181, OPT_REDIR_PROTOCOLS = kLong + 182,
               OPT_XFERINFOFUNCTION = kFunction + 219, OPT_PROTOCOLS_STR = kObject + 318,
-              OPT_REDIR_PROTOCOLS_STR = kObject + 319;
+              OPT_REDIR_PROTOCOLS_STR = kObject + 319, OPT_RANGE = kObject + 7;
 constexpr int INFO_RESPONSE_CODE = 0x200000 + 2;
 constexpr long PROTO_HTTP = 1 << 0, PROTO_HTTPS = 1 << 1;
 constexpr int E_OK = 0, E_WRITE_ERROR = 23, E_ABORTED_BY_CALLBACK = 42;
@@ -182,7 +182,9 @@ Response get(const Request& req, const Callbacks& cb, const std::atomic<bool>& c
     l.setopt(h, OPT_NOPROGRESS, 0L);
     l.setopt(h, OPT_XFERINFOFUNCTION, &onProgress);
     l.setopt(h, OPT_XFERINFODATA, &c);
-    if (req.resumeFrom > 0) l.setopt(h, OPT_RESUME_FROM_LARGE, static_cast<std::int64_t>(req.resumeFrom));
+    const std::string range = req.rangeEnd >= 0 ? std::to_string(req.resumeFrom) + "-" + std::to_string(req.rangeEnd) : std::string();
+    if (!range.empty()) l.setopt(h, OPT_RANGE, range.c_str());
+    else if (req.resumeFrom > 0) l.setopt(h, OPT_RESUME_FROM_LARGE, static_cast<std::int64_t>(req.resumeFrom));
     const CurlCode rc = l.perform(h);
     long code = 0;
     l.getinfo(h, INFO_RESPONSE_CODE, &code);

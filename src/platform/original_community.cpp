@@ -74,8 +74,10 @@ const formats::UilPage* OriginalMenus::communityPage(const std::string& menu) co
         // Tabs: text buttons like Cancel, over the two lists.
         button("tabCampaigns", 22, 46, "D2kCommunityTab 0");
         button("tabMaps", 326, 46, "D2kCommunityTab 1");
+        // The map editor (not original; docs/map-editor.md): a wide button right of the tabs.
+        button("editor", 482, 46, "D2kEditor");
         for (auto& w : ws) {  // the wide button art of the settings page's rows
-            if (w.name != "tabCampaigns" && w.name != "tabMaps") continue;
+            if (w.name != "tabCampaigns" && w.name != "tabMaps" && w.name != "editor") continue;
             w.fields[7] = "but3_up";
             w.fields[8] = "but3_dn";
         }
@@ -254,6 +256,7 @@ void OriginalMenus::communityOverrides(const std::string& menu, UilOverrides& ov
         };
         ov.text["tabCampaigns"] = tab(translated ? render::tr("Campaigns") : "Campaigns", communityTab_ == 0);
         ov.text["tabMaps"] = tab(translated ? render::tr("Maps & missions") : "Maps & Missions", communityTab_ == 1);
+        ov.text["editor"] = translated ? render::tr("Map editor") : "Map Editor";
         ov.text["start"] = communityTab_ == 0 ? (translated ? render::tr("Open campaign") : "Open") : start;
         const int n = catalog_ ? int(communityTab_ == 0 ? catalog_->community.size() : catalog_->custom.size()) : 0;
         if (sel < 0 || sel >= n) ov.disabled.insert("start");
@@ -282,6 +285,10 @@ bool OriginalMenus::communityCommand(const std::string& menu, const std::string&
         else communityMapSel_ = std::max(0, sel);
         communityTab_ = arg == "1" ? 1 : 0;
         enterCommunity("D2K_COMMUNITY", s);
+        return true;
+    }
+    if (op == "D2kEditor") {
+        action_.kind = OriginalMenuAction::Editor;
         return true;
     }
     if (op == "D2kCommunityGo") {

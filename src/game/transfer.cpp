@@ -101,7 +101,7 @@ bool World::orderSendCredits(int side, int toSide, int amount) {
 Unit* World::transferUnit(int fromSide, int toSide, int index) {
     Side& F = sides_[fromSide & 7];
     Unit& u = F.units[static_cast<std::size_t>(index)];
-    const int fx = u.blockFromX & 0xff, fy = u.blockFromY & 0xff;
+    const int fx = coords().t8(u.blockFromX), fy = coords().t8(u.blockFromY);
     const std::uint32_t saved = cell(fx, fy).flags;
     // A unit of that type for the receiver (its occupancy marking is undone below: the cells keep the old marks).
     const int ni = addUnit(toSide & 7, u.type, fx, fy, fx, fy);
@@ -111,6 +111,7 @@ Unit* World::transferUnit(int fromSide, int toSide, int index) {
     --T.unitsBuilt;  // (a gift is not "built": ModelAddUnit counted it)
     --T.unitsBuiltPerType[u.type];
     if (!attackMoves_.empty()) cancelAttackMove(fromSide, index);
+    if (!orderQueue_.empty()) cancelQueuedOrders(fromSide, index);  // (order_queue.cpp: the list stays with the giver)
     std::erase_if(formationBatch_, [&](const FormationEntry& e) { return e.side == fromSide && e.index == index; });
     Unit& n = T.units[static_cast<std::size_t>(ni)];
     const bool alive = n.alive;

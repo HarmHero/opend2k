@@ -548,6 +548,7 @@ const TerrainGuide* DesignedTerrain::prepareGuide(const game::World& w, const re
         p.faceEastWest = 10.0f;
         p.topDown = true;
     }
+    if (propMask_ && propMask_->size() == std::size_t(w.width()) * std::size_t(w.height())) p.propMask = propMask_;
     if (!guide_.build(w, atlas, p)) return nullptr;
     if (!ensureFaithPipeline()) {
         guide_.clear();
@@ -1615,6 +1616,7 @@ int DesignedTerrain::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, SD
         SDL_BindGPUFragmentSamplers(pass, 0, sb, faith ? 13 : 7);
         SDL_DrawGPUIndexedPrimitives(pass, indexCount, 1, firstIndex, 0, 0);
         ++calls;
+        if (f.surround != 2) calls += f.patch.draw(pass);
     }
     SDL_GPUBuffer* ivb = rocks ? rocks->vb : instVB_;
     const std::uint32_t* ifirst = rocks ? rocks->first : instFirst_;

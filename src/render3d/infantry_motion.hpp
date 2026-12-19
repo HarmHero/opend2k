@@ -23,6 +23,7 @@ public:
         float frameDt = 0;           // display seconds for estimating the pace
         std::uint32_t key = 0;       // side and slot, for small differences between walkers
         bool walking = false;
+        bool bracing = false;  // already taking a stance, before the first active frame
         bool moveTurn = false;  // the simulation steers while the first steps are already under way
         int action = 0;  // 0 for stand and walk, otherwise the frame-map action
         float actionFrame = -1;  // continuous frame in a five-key character action, negative otherwise
@@ -68,6 +69,9 @@ public:
     bool canCrawl() const { return !low_.empty(); }
     bool hasWrists() const { return wrists_; }
     bool pairedHands() const { return wrists_ && !freeArms_; }
+    bool canBrace() const { return pairedHands() && !braced_.empty(); }
+    // Light and trail origin on the last visible pose, in model coordinates.
+    bool effectPoint(const InfantryMotion& motion, std::uint32_t key, Vec3& out) const;
     // Append one palette for this draw, shared by the model, its shadow and both stereo views.
     using Ground = std::function<float(float, float)>;
     // For a low action, upperBase points to the shared authored palette, in matrices.
@@ -76,6 +80,8 @@ public:
               const Ground& paving = {}) const;
     // Pass through a shared clip or blend the visible pose into the next action on a private copy.
     int transition(InfantryMotion& motion, int base, std::vector<float>& palette) const;
+    // A thumper lifted clear of the sand. base points to the shared deployment clip.
+    int airborne(int base, std::vector<float>& palette, float age) const;
 
 private:
     struct Limb {
@@ -99,6 +105,11 @@ private:
     // Pivot between the hands and lateral half-width in the ready pose.
     Vec3 loadCentre_{};
     float loadHalfSpan_ = 0;
+    Vec3 tip_{};           // centre of the forward rim at bind
+    bool hasTip_ = false;
+    Vec3 shoulderRest_{};   // carry pivot in the chest frame for high loads
+    bool shoulderLoad_ = false;
+    int pulseKey_ = -1;    // single authored cue, or -1 for alternating pulses
     float leg_ = 0, crown_ = 0;
     bool freeArms_ = false, wrists_ = false;
     void gesture(const InfantryMotion& motion, float* palette) const;
@@ -113,6 +124,7 @@ private:
         float hip = 0, knee = 0, toe = 0, restToe = 0, elbow = 0;
     } clearance_;
     void crawl(const InfantryMotion& motion, const Ground& ground, std::vector<float>& palette) const;
+    std::vector<float> braced_; // first stance, with the light held off
     std::vector<float> low_;    // extended crawl, with the original hand positions
     std::vector<float> ready_;  // the model's own upper-body pose relative to its chest
 };

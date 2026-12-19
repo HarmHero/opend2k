@@ -1,10 +1,7 @@
-// Factory rally points (NOT ORIGINAL; the 1998 game has none). A player sets a tile for one of
-// their factories (barracks, light / heavy factory, high-tech, WOR, starport); a unit that
-// leaves that factory - or is dropped by the frigate at that starport - gets an ordinary move
-// order (ProcessOrder case 0x13) to the tile once it has finished leaving, i.e. when it would
-// otherwise stand idle. Everything is order-driven and saved (World::rallyPoints_ /
-// rallyPending_), so it is deterministic. World::rallyPointsEnabled (the "Factory rally points"
-// setting) off: the points stay but are not used.
+// Factory rally points are an optional addition to the 1998 rules. A factory, Starport or
+// Repair Pad can send a new, delivered or repaired unit to its flag with an ordinary move
+// order (ProcessOrder case 0x13) once the unit is free to leave. Both the points and pending
+// moves are saved. Turning off World::rallyPointsEnabled preserves the flags for later.
 
 #include "game/world.hpp"
 
@@ -18,8 +15,7 @@ namespace {
 constexpr std::uint32_t kRallyTimeout = 0x400;  // ticks a unit may take to leave its factory
 }  // namespace
 
-// Factories: the buildings units leave from (SetBuildingAsPrimary slots 1-7: light / heavy
-// factory, high-tech, the second high-tech kind, barracks, WOR, starport).
+// The seven primary production slots and the separate vehicle service bay.
 bool World::canHaveRallyPoint(int side, int buildingIndex) const {
     if (side < 0 || side >= kMaxSides || buildingIndex < 0 || buildingIndex >= sides_[side].poolSize()) return false;
     const Side& s = sides_[side];
@@ -27,7 +23,8 @@ bool World::canHaveRallyPoint(int side, int buildingIndex) const {
     const Building& b = s.buildings[buildingIndex];
     if (!b.alive) return false;
     const int beh = buildingTemplate(b).specialBehavior;
-    return beh >= building_behaviour::kLightFactory && beh <= building_behaviour::kStarport;
+    return (beh >= building_behaviour::kLightFactory && beh <= building_behaviour::kStarport) ||
+           beh == building_behaviour::kRepairPad;
 }
 
 bool World::orderSetRallyPoint(int side, int buildingIndex, int tileX, int tileY) {

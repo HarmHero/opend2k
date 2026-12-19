@@ -247,6 +247,10 @@ std::int32_t World::getSpeed(const Unit& u) const {
         const float f = rules_.speed ? rules_.speed->values[terr][st] : 1.0f;
         s = static_cast<std::int32_t>(static_cast<double>(t.speed) * static_cast<double>(f));
     }
+    if (s > 0 && u.experience) {
+        const auto speed = veterancy::adjust(s, veteranBonuses(u).speed);
+        return static_cast<std::int32_t>(std::min<std::uint32_t>(speed, INT32_MAX));
+    }
     return s;  // (DebugFatal "theSpeed == 0" when 0)
 }
 
@@ -521,6 +525,7 @@ void World::crushInfantry(Unit& u, int killerSide, int killerIndex) {
     ++sides_[u.side].unitsLost;
     ++sides_[u.side].unitsLostPerType[u.type];
     // (+0x24c98 per type and side kill statistics are not modelled)
+    if (veterancy_) creditDestruction(veteranSource(killerSide, killerIndex), u.side, unitTemplate(u).cost, &u);
     ++sides_[killerSide & 7].unitsKilled;  // +0x24c90 of the crushing side
     setInfantryAnim(u, 13);
     destroyUnit(u);
@@ -540,8 +545,8 @@ void World::storeRoute(Unit& u, const PathPoint* p, int len) {
     if (n > 11) n = 12;
     u.routeSteps = static_cast<int>(n);
     for (unsigned i = 0; i < n; ++i) {
-        u.routeX[n - 1 - i] = static_cast<std::uint8_t>(p[i].x);
-        u.routeY[n - 1 - i] = static_cast<std::uint8_t>(p[i].y);
+        u.routeX[n - 1 - i] = static_cast<std::uint16_t>(coords().t8(p[i].x));
+        u.routeY[n - 1 - i] = static_cast<std::uint16_t>(coords().t8(p[i].y));
     }
 }
 
@@ -681,8 +686,8 @@ void World::getNextSquare(Unit& u) {
             if (n > 11) n = 12;
             u.routeSteps = static_cast<int>(n);
             for (unsigned i = 0; i < n; ++i) {
-                u.routeX[n - 1 - i] = static_cast<std::uint8_t>(store[i].x);
-                u.routeY[n - 1 - i] = static_cast<std::uint8_t>(store[i].y);
+                u.routeX[n - 1 - i] = static_cast<std::uint16_t>(coords().t8(store[i].x));
+                u.routeY[n - 1 - i] = static_cast<std::uint16_t>(coords().t8(store[i].y));
             }
         }
     }
@@ -816,7 +821,8 @@ bool World::moveUnit(Unit& u) {
     } else {
         rotateBody(u, dir);
     }
-    if (t.primaryWeaponUseBarrel && (u.blockFromX != u.targetX || u.blockFromY != u.targetY))
+    if (t.primaryWeaponUseBarrel && (u.blockFromX != u.targetX || u.blockFromY != u.targetY) &&
+        !canFireOnTheMove(u))  // (not original: "Firing on the move" aims the turret at the enemy itself, combat.cpp)
         rotateTurret(u, getDir8(u.blockFromX, u.blockFromY, u.targetX, u.targetY));  // at the final target
     if (canMove) {
         u.flags &= 0x3FFFFFFFu;

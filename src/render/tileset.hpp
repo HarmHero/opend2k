@@ -26,8 +26,10 @@ public:
     // hq: tiles upscaled 4x with Scale2x and sampled linearly (HQ mode). pack (Enhanced): tiles
     // from <pack>/<tileset>/<tile>.png replace the originals; the atlas is built at the pack's
     // scale and the other tiles are upscaled to match.
+    // remap (decoration props, render/decor_props.hpp): remap[i] >= 0 = tile i is drawn with tile remap[i]'s
+    // pixels (the clean ground under a prop), everywhere the atlas is read (tiles, bake, 3D guide, effects).
     TileAtlas(SDL_Renderer* renderer, const formats::R16File& tiles, bool hq = false, const ArtPack* pack = nullptr,
-              const std::string& tileset = {});
+              const std::string& tileset = {}, const std::vector<int>* remap = nullptr);
     ~TileAtlas();
     TileAtlas(const TileAtlas&) = delete;
     TileAtlas& operator=(const TileAtlas&) = delete;

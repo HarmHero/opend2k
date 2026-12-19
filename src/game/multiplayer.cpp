@@ -42,6 +42,8 @@ void World::applyMpRules() {
     if (!mp_.active) return;
     rallyPointsEnabled = (mp_.rules & mp_rules::kRallyPoints) != 0;
     infantryTurns_ = (mp_.rules & mp_rules::kInfantryTurns) != 0;
+    setVeterancy((mp_.rules & mp_rules::kVeterancy) != 0);
+    setFactoryQueues((mp_.rules & mp_rules::kFactoryQueues) != 0);
     modernMovement_ = (mp_.rules & mp_rules::kModernMovement) != 0;
     starportRetry_ = (mp_.rules & mp_rules::kStarportRetry) != 0;
     buildTopRow_ = (mp_.rules & mp_rules::kBuildTopRow) != 0;
@@ -50,7 +52,12 @@ void World::applyMpRules() {
     ignoreLastHarvesters_ = (mp_.rules & mp_rules::kIgnoreLastHarvesters) != 0;
     wormsEatThumpers_ = (mp_.rules & mp_rules::kWormsEatThumpers) != 0;
     freeHarvester_ = (mp_.rules & mp_rules::kFreeHarvester) != 0;
-    modernAi_ = (mp_.rules & mp_rules::kModernAi) != 0;
+    noBuildingDecay_ = (mp_.rules & mp_rules::kNoBuildingDecay) != 0;
+    fireOnTheMove_ = (mp_.rules & mp_rules::kFireOnTheMove) != 0;
+    buildSpeedPercent_ = mp_rules::buildSpeedOf(mp_.rules);                 // (0.0.7 rules)
+    idleHarvesters_ = (mp_.rules & mp_rules::kIdleHarvesters) != 0;
+    setNoMpOnlyUnits((mp_.rules & mp_rules::kNoMpOnlyUnits) != 0);         // (rebuilds the sidebars when it changes)
+    modernAi_ = (mp_.rules & mp_rules::kModernAi) != 0 || coords().large();  // large maps: always the Modern AI
     orderUnitLimit_ = (mp_.rules & mp_rules::kUnlimitedOrders) ? 0 : kOrderUnitsOriginal;
 }
 
@@ -70,6 +77,8 @@ bool World::orderAllowed(const Order& o) const {
     case Order::CheatSpawnBuilding:
     case Order::CheatReinforce:
     case Order::CheatCancelReinforcement: return false;  // cheats: never in multiplayer
+    case Order::QueueBuilding:
+    case Order::UnqueueBuilding:
     case Order::AutoAdd:
     case Order::AutoInfinite:
     case Order::AutoRemove: return (mp_.rules & mp_rules::kExtendedQueue) != 0;

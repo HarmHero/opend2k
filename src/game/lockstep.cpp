@@ -1,6 +1,7 @@
 // Multiplayer order stream, game start and the in-process lockstep pair (docs/multiplayer.md).
 
 #include "game/lockstep.hpp"
+#include "game/start_kit_io.hpp"
 
 #include "formats/content_transfer.hpp"
 
@@ -138,6 +139,8 @@ std::uint8_t MpStart::humanMask() const {
     return static_cast<std::uint8_t>(m);
 }
 
+static constexpr std::uint32_t kFundsTag = 0x444e5546;  // FUND
+
 std::vector<std::uint8_t> encodeStart(const MpStart& s) {
     SaveWriter w;
     w.u32(kStartMagic);
@@ -189,6 +192,15 @@ std::vector<std::uint8_t> encodeStart(const MpStart& s) {
     w.u64(s.saveHash);
     w.u8(static_cast<std::uint8_t>(s.cutscenes));
     w.u8(s.dayNight);
+    w.u32(s.rules2);
+    // Ordinary starts retain their existing representation, including in
+    // recorded matches. Explicit computer funds and bases each have a tagged suffix.
+    if (std::any_of(s.players.begin(), s.players.end(), [](const MpPlayer& p) { return !p.human && p.aiCredits >= 0; })) {
+        w.u32(kFundsTag);
+        for (const auto& p : s.players)
+            if (!p.human) w.i32(p.aiCredits);
+    }
+    if (!s.campaign()) writeStartKit(w, s.readyBases);
     return std::move(w.data());
 }
 
@@ -258,7 +270,17 @@ MpStart decodeStart(std::span<const std::uint8_t> data) {
     s.cutscenes = static_cast<CoopCutscenes>(cs);
     s.dayNight = r.u8();
     if (s.dayNight > kDayNightDawn) throw SaveError("game start: bad day/night rule");
+    s.rules2 = mp_rules2::knownRules2(r.u32());
     if (s.campaign() && (s.missionSide < 0 || s.missionSide >= kMaxSides)) throw SaveError("game start: bad mission side");
+    if (!r.atEnd() && r.peekU32() == kFundsTag) {
+        (void)r.u32();
+        for (auto& p : s.players) {
+            if (p.human) continue;
+            p.aiCredits = r.i32();
+            if (p.aiCredits < -1 || p.aiCredits > 100000) throw SaveError("game start: bad computer funds");
+        }
+    }
+    if (!s.campaign()) s.readyBases = readStartKit(r);
     if (!r.atEnd()) throw SaveError("game start: trailing data");
     return s;
 }
@@ -269,6 +291,7 @@ SkirmishSetup skirmishSetupOf(const MpStart& s, const formats::TechPos* techPos)
     k.techLevel = s.techLevel;
     k.startingCredits = s.startingCredits;
     k.unitCount = s.unitCount;
+    k.readyBases = s.campaign() ? 0 : s.readyBases;
     k.worms = s.worms;
     k.difficulty = std::clamp(s.difficulty, 0, 2);
     k.seed = s.seed;
@@ -296,6 +319,8 @@ SkirmishSetup skirmishSetupOf(const MpStart& s, const formats::TechPos* techPos)
         k.aiHouses.push_back(p.aiHouse);
         k.aiColors.push_back(p.aiColor);
         k.aiDifficulties.push_back(p.difficulty);
+        k.aiSpawns.push_back(p.spawn);
+        k.aiCredits.push_back(p.aiCredits);
     }
     return k;
 }

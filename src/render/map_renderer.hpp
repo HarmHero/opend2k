@@ -4,9 +4,11 @@
 #include "formats/templates.hpp"
 #include "game/scenario.hpp"
 #include "game/world.hpp"
+#include "render/crater_decals.hpp"
 #include "render/control_groups.hpp"
 #include "render/effect_anchors.hpp"
 #include "render/effects.hpp"
+#include "render/flyer_fade.hpp"
 #include "render/lighting.hpp"
 #include "render/sprites.hpp"
 #include "render/storm_gusts.hpp"
@@ -30,13 +32,19 @@ class ShroudHaze2D;
 class WindLayer;
 class Wildlife;
 class WildlifeSprites;
-class TtfFont;
+class UiSkin;
 class SceneLights;
 class Bloom;
 class OrderFeedback;
 class Hdr;
 struct SceneLight;
 struct InfantrySheet;
+struct MachinerySheet;
+struct ModelSheet;
+
+namespace decor {
+class Sprites;
+}
 
 struct Camera {
     float x = 0, y = 0;  // world pixels at the top-left of the view
@@ -51,6 +59,10 @@ public:
     virtual ~TerrainLayer() = default;
     // Draws the view's terrain with the tiles' screen mapping; false = draw the tiles instead.
     virtual bool drawTerrain(SDL_Renderer* r, const Camera& cam, int viewW, int viewH) = 0;
+    // Optional downsample of all baked chunks for the radar. Never schedules
+    // extra zoomed-in detail or changes the camera.
+    virtual bool drawOverview(SDL_Renderer*, int) const { return false; }
+    virtual std::uint64_t overviewRevision() const { return 0; }
     // Where map cell (cx, cy) is in the layer's own textures for a view at `zoom` (the sharpest copy minified at
     // most 2x; never the zoomed-in detail): for the ground beyond the map (MapRenderer::drawBeyondGround), which
     // mirrors the map's edge cells. False = not available (the tiles are used).
@@ -67,8 +79,11 @@ public:
 
     // Terrain + live objects from the world; misc markers from the scenario.
     void draw(const game::World& w, const game::Scenario& s, const Camera& cam, int viewW, int viewH);
+    int buildingArtTop(const game::World& w, const game::Building& b, int firstRow = 0);
     bool showMarkers = false;  // player starts / worm spawners / blooms as debug markers
     bool showShroud = true;
+    // Decoration props (render/decor_sprites.hpp; Enhanced 2D): drawn on the ground before the objects (nullptr = none).
+    const decor::Sprites* decorSprites = nullptr;
     // Enhanced "Terrain: Designed": drawn instead of the tiles when set (nullptr = the tiles).
     TerrainLayer* terrainLayer = nullptr;
     // Enhanced "Soft" shroud (render/soft_shroud.hpp) instead of the original edge pieces.
@@ -83,6 +98,10 @@ public:
     bool sandstormShroud = false;
     // "Storm lightning" (Settings::stormLightning; render/storm_lightning.hpp): rare soft flashes deep inside it.
     bool stormLightning = true;
+    // 0.0.7 map drawing (Settings::unitSilhouettes ... softMapEdge; docs/enhanced-graphics.md "Map readability"; never
+    // with classicSelection): own units behind a building as a house-colour silhouette, bold selection marks, a ground
+    // ring under soldiers, a sandworm's health bar, a soft fade over the map's outermost cells.
+    bool unitSilhouettes = false, boldSelection = false, infantryHalo = false, wormHealthBar = false, softMapEdge = false;
     int playerSide = 0;  // own cloaked units shimmer, enemy cloaked units are invisible
     // Selection overlay: false = modern brackets + bar (default), true = the original
     // bar/bracket/pip images from DATA.R16 (BlitVehicles 0x428e30), also for buildings.
@@ -94,9 +113,9 @@ public:
     // Mode 4 ("Selected + hover"): the object under the pointer (side, pool index; -1 = none), set per frame by Session.
     int hoverUnitSide = -1, hoverUnit = -1, hoverBuildingSide = -1, hoverBuilding = -1;
     // Enhanced (Settings::groupNumbers): own units' control-group badges. 0 off, 1 selected units,
-    // 2 every grouped unit; drawn with groupFont (the UI's Play font; nullptr = none).
+    // 2 every grouped unit. The same skin supplies the primary factory pin.
     int groupNumbers = 0;
-    TtfFont* groupFont = nullptr;
+    UiSkin* badgeSkin = nullptr;
     // The local player's control groups (badges and the original group digit); nullptr = Unit::groupId.
     const ControlGroups* groups = nullptr;
     int groupOf(const game::Unit& u) const { return groups ? groups->groupOf(u) : u.groupId; }
@@ -105,6 +124,7 @@ public:
     // selection box, health bar and group badge follow (infantryBox). Render only.
     float infantryScale = 1.0f;
     const InfantrySheet* infantrySheet = nullptr;
+    const MachinerySheet* machinerySheet = nullptr;
     // The soldier's ground contact below the unit position (world px): the pivot the infantry scale grows about,
     // so the feet stay where they were and the figure grows upwards.
     static constexpr float kInfantryFootY = 4.0f;
@@ -123,6 +143,9 @@ public:
     void updateEffects(const game::World& w, const Camera& viewCam, int viewW, int viewH);
     const Effects* effects() const { return effects_.get(); }
     Effects* effects() { return effects_.get(); }
+    // The modern craters (render/crater_decals.hpp), made on first use: the craters on the designed terrain, 2D and
+    // 3D, whatever the effects setting.
+    CraterDecals* craterDecals();
     // A new World (Restart mission): the soft shroud, which keys its state on the World's address, starts afresh.
     void forgetWorld();
     // Game clock for the effects (gameTicks + fraction of the next tick), set every frame before
@@ -153,6 +176,8 @@ public:
     // rigid sprites): ground vehicles drawn with their hull pose - a small shear / offset of the
     // body and turret sprites, the turret pushed back on firing. The shadow stays on the ground.
     const VehicleMotion* vehicleMotion = nullptr;
+    // Large maps: flyers fading in / out at the start and end of their flights (render/flyer_fade.hpp); null = none.
+    const FlyerFade* flyerFade = nullptr;
     // Order feedback (render/order_feedback.hpp): the original's cursor puffs, drawn when
     // classicSelection is on (Graphics: Original), after the projectiles and before the shroud.
     const OrderFeedback* orderFeedback = nullptr;
@@ -192,7 +217,7 @@ private:
                        bool whole);
     // Modern build-up of redesigned buildings (render/buildup_fx.hpp).
     bool packBuildup(const game::World& w, const game::Building& b);
-    // ArtPack::kHouseVariantBase for an Emperor-owned barracks whose pack has the house-variant frames, else 0.
+    // Alternate pack frames for the Emperor barracks and the Imperial heavy factory.
     int houseVariant(const game::World& w, const game::Building& b) const;
     float deathAge(const game::World& w, const game::Building& bld) const;
     float buildupTickFrac(const game::World& w) const;
@@ -211,13 +236,17 @@ private:
     SDL_Texture* rockTex_ = nullptr;
     SDL_Texture* puffTex_ = nullptr;
     void drawUnit(const game::World& w, const game::Unit& u, const Camera& cam);
-    void drawInfantryTile(int tile, float x, float y, const Camera& cam, float opacity, bool translucent, float light);
+    void drawModelTile(const ModelSheet& sheet, int tile, int cells, float x, float y, const Camera& cam,
+                       float scale, float opacity, bool translucent, float light);
+    bool drawMachinery(int side, int index, const Camera& cam);
     // Modern effects + "Vehicle wrecks": the charred hulks of destroyed vehicles (Effects::vehicleHulks), under the
     // live objects (docs/enhanced-graphics.md "Vehicle wrecks").
     void drawHulks(const game::World& w, const Camera& cam);
+    void drawDevastators(const Camera& cam, bool air);
     struct CharMod { float shade = 1, ember = 0, alpha = 1; } char_;  // Blend::Char's look
     void drawSelection(const game::World& w, const game::Unit& u, const Camera& cam);
     void drawHealthBars(const game::World& w, const Camera& cam);
+    float unitBarGap(const game::World& w, const game::Unit& u, float zoom, float z) const;
     void drawPipRow(float x, float y, float w, float h, int filled, int n, float z);
     void drawBar(float x, float y, float w, float h, float frac);
     void drawClassicUnitSelection(const game::World& w, const game::Unit& u, const Camera& cam);
@@ -258,8 +287,8 @@ private:
     SDL_Texture* weldTex_ = nullptr;
     std::vector<EffectAnchor> weldTmp_;
     void drawShroud(const game::World& w, const Camera& cam, int viewW, int viewH);
-    SDL_Texture* shroudTexture(int frame);
-    std::vector<SDL_Texture*> shroudTex_;  // subtractive edge pieces, index = shroud byte
+    SDL_Texture* shroudTexture(int frame, bool fog = false);
+    std::vector<SDL_Texture*> shroudTex_;  // shroud byte, then a separate bank of translucent edges
     int decalJitterX_[16] = {}, decalJitterY_[16] = {};  // 0x503f88 / 0x502ed8
     bool decalJitterInit_ = false;
 
@@ -282,6 +311,7 @@ private:
     std::vector<int> collapseI_;
 
     std::unique_ptr<Effects> effects_;
+    std::unique_ptr<CraterDecals> craters_;
     std::unique_ptr<SoftShroud> soft_;
     std::unique_ptr<ShroudHaze2D> haze2d_;  // Sandstorm shroud (render/shroud_haze.hpp)
     double hazeClock_ = -1;                 // its clock (real s, wrapped hourly; < 0: not started)
@@ -327,6 +357,21 @@ private:
     enum class SilMode { Direct, Collect, Skip } silMode_ = SilMode::Direct;
     SDL_Texture* silMask_ = nullptr;
     SDL_Texture* silBlur_ = nullptr;  // the mask blurred at half size (SpriteShadowWarp::soft), composited instead
+    // 0.0.7 map drawing (docs/enhanced-graphics.md "Map readability").
+    // unitSilhouettes: an own unit drawn before a building whose art box covers it is painted again (sprite only,
+    // silPaint_: no shadows / glows / flash) into silUnits_ (view size, rgb white, alpha = coverage); silEdge_ gets
+    // its outline (dilated minus itself) and a faint fill, cut to the boxes, and goes over the picture in the house colour.
+    struct HiddenUnit { const game::Unit* u; float x, y, w, h; };  // (the clip box, view px)
+    void drawUnitSilhouettes(const game::World& w, const Camera& cam, const std::vector<HiddenUnit>& hidden);
+    SDL_Texture* silUnits_ = nullptr;
+    SDL_Texture* silEdge_ = nullptr;
+    bool silPaint_ = false;
+    // infantryHalo: a soft ring (haloTex_, made once) on the ground under every visible soldier, in his house colour.
+    void drawInfantryHalos(const game::World& w, const Camera& cam);
+    SDL_Texture* haloTex_ = nullptr;
+    // softMapEdge: a dark fade over the map's outermost cells (vertex-coloured strips; Nixon, Discord).
+    void drawSoftMapEdge(const game::World& w, const Camera& cam);
+    std::uint32_t houseRgb(const game::World& w, int side) const;  // COLOURS.BIN shade 8 of the side's row (0xBBGGRR)
     void sweepSilhouette(const Sprite& sp, float anchorX, float anchorY, const Camera& cam, float degrees);
     // One shadow model for everything that stands in the sorted list (owner 2026-11-26; docs/enhanced-graphics.md
     // "One shadow model"): a building's sweep - the frame at world (worldX, worldY), each column squeezed towards
@@ -353,6 +398,7 @@ private:
     // flyers' own glows and lamps.
     std::vector<GlowDraw> airGlows_;
     bool airGlow_ = false, flyerRedraw_ = false, redrawHit_ = false, flyerDrawn_ = false;
+    float fadeAlpha_ = 1.0f;  // drawFlyers: the alpha of the flyer being drawn (FlyerFade; blitScreen applies it)
     const std::vector<SDL_FRect>* redrawCover_ = nullptr;
     float redrawTint_[3] = {1, 1, 1};
     std::vector<SDL_FRect> coverRects_;

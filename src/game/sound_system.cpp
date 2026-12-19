@@ -32,7 +32,11 @@ void SoundSystem::positionalMix(int tileX, int tileY, const SoundView& view, int
     const unsigned mw = static_cast<unsigned>(mapWidth > 0 ? mapWidth : 1);
     const int halfW = (view.w / 2) >> 5, halfH = (view.h / 2) >> 5;
     const unsigned cx = static_cast<unsigned>((view.x >> 5) + halfW), cy = static_cast<unsigned>((view.y >> 5) + halfH);
-    const unsigned x = static_cast<unsigned>(tileX) & 0xff, y = static_cast<unsigned>(tileY) & 0xff;
+    // Bytes as the original (an off-map tile -1 is 255); a tile beyond 255 exists only on large maps
+    // (docs/large-maps.md), where coordinates are not wrapped.
+    const bool wide = mapWidth > 255 || tileX > 255 || tileY > 255;
+    const unsigned x = wide ? static_cast<unsigned>(std::max(tileX, 0)) : static_cast<unsigned>(tileX) & 0xff;
+    const unsigned y = wide ? static_cast<unsigned>(std::max(tileY, 0)) : static_cast<unsigned>(tileY) & 0xff;
     const unsigned dx = static_cast<unsigned>(std::abs(static_cast<int>(cx - x)));
     const unsigned dy = static_cast<unsigned>(std::abs(static_cast<int>(cy - y)));
     unsigned p = 0x40;

@@ -103,9 +103,9 @@ OpenD2K also finds a game folder placed next to it and the usual install locatio
 Downloads are on the [Releases](https://github.com/OpenD2K/opend2k/releases) page.
 
 **macOS 11 or later** (Apple Silicon and Intel): `OpenD2K-<version>-macos-universal.zip`. Unzip and move
-`OpenD2K.app` to Applications. The app is not notarised by Apple, so the first start is blocked: open
-*System Settings → Privacy & Security* and click **Open Anyway** (or run
-`xattr -dr com.apple.quarantine /Applications/OpenD2K.app` once).
+`OpenD2K.app` to Applications. Since 0.0.7 the game and the OpenD2K Launcher are signed and notarised by Apple, so
+macOS only asks once whether to open an app downloaded from the internet. (Up to 0.0.6 the first start was blocked:
+*System Settings → Privacy & Security* → **Open Anyway**.)
 
 **Windows 10 (1903) / 11, x64**: `OpenD2K-<version>-windows-x64.zip`. Unzip anywhere and start
 `OpenD2K.exe` (`d2k.exe` is the same program with a console window and the command-line options).
@@ -270,11 +270,15 @@ The original mouse scheme is the default (Options → Controls: Original / Moder
 | Esc | in-game menu (Modern controls: P too) |
 | Space | **tactical pause**: the battle stops, you keep giving orders (Options → Tactical pause; on in Enhanced / 3D) |
 | T / Y / G / R / X | the original's hotkeys: repair, sell, guard, retreat, scatter |
+| Shift+H | Recall all harvesters. Each returns to its nearest working refinery. |
+| Shift+R | Retreat all armed ground units to your base. |
 | P | make the selected building primary (Original controls; Shift+P with Modern controls) |
 | H / N / E / Home | centre on the base / next unit / select all units on screen / centre on the selection (E and Home: in 3D with Modern controls they turn / reset the camera) |
 | **Attack-move** | press **A** once, then click the ground (also on the minimap; A again, Esc or a right click cancels; holding A while clicking works too): the selected units walk there and fight every enemy they meet on the way, then guard. Options → Attack-move (on in the Enhanced / 3D presets) |
-| **Factory rally point** | select one of your factories (barracks, factories, starport) with no units selected, then Alt + click on the ground (Original) or right click (Modern); new units drive there. The same click on the factory clears it. Options → Factory rally points |
-| **Production queue** (Extended, default) | unit icon: left click +1, Shift + left +10, **right click: build forever (∞)**, right click on ∞: stop, Ctrl + right click: one fewer. Options → Production queue: Original for the 1998 behaviour |
+| **Factory rally point** | Select one barracks, factory, Starport or Repair Pad with no units selected. Alt + click the ground (Original) or right click (Modern). New units and repaired vehicles go there after clearing the exit. Harvesters follow a flag on spice. The same click on the building clears the flag. Options → Factory rally points |
+| **Production columns** (Enhanced 2D and 3D desktop) | Choose **Options → Graphics → Sidebar → Columns** to keep buildings on the left and units on the right. Scroll either side separately. Use the tank icon to jump to vehicles. [Sidebar layouts](docs/enhanced-graphics.md#desktop-sidebar) |
+| **Production queue** (Extended, default) | Click a unit for one, Shift-click for ten. **Alt-click adds a repeating turn (∞)**. Right-click cancels that type, Ctrl-right-click removes one. See [production controls](docs/factory-queues.md). Choose Original in Options for the 1998 controls. |
+| **Construction Yard** (Extended) | Click to queue one building or Shift-click for ten. Place the ready building to start the next. Right-click removes a waiting copy, then holds or cancels active construction. |
 | **3D camera** | rotate: **, / .** (Original controls, where E and Home are the 1998 hotkeys) or **Q / E** and , / . (Modern controls); reset: End (Modern: also Home); tilt: Page Up / Down or Ctrl + wheel; middle drag rotates + tilts |
 
 Touch (iPad / iPhone / Android): tap to select / order, two-finger drag to scroll, pinch to zoom, long press for

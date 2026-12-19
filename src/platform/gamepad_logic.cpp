@@ -53,6 +53,17 @@ int pickNeighbour(std::span<const Rect> rects, int from, int dir) {
     return best;
 }
 
+float ringLabelWidth(int slices, float radius, float iconW, float iconH, float labelH, float gap) {
+    float width = radius * 2 - iconW - 2 * gap;
+    for (int i = 0; i < slices && slices > 1; ++i) {
+        const float angle = 6.2831853f * i / slices;
+        if (std::abs(std::cos(angle)) * radius > (labelH + iconH) / 2 + gap) continue;
+        const float dx = std::abs(std::sin(angle)) * radius;
+        width = std::min(width, 2 * (dx - gap) - iconW);
+    }
+    return std::max(0.f, width);
+}
+
 int ringSlice(float x, float y, int slices) {
     if (slices <= 0 || x * x + y * y < 0.25f) return -1;
     // 0 = up (y negative), clockwise.

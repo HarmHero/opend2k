@@ -5,8 +5,9 @@
 // an attack-move adds, on the unit's own check tick ((index & 7) == (ticks & 7), like Idle /
 // Guarding), the original searches with the unit's weapon range:
 //   1. FindNearestEnemy 0x4a4900 (ground units, start tile skipped, cloaked skipped),
-//   2. the enemy that hit it within the last 8 ticks (Unit+0x32 attacker, LastAttacked == 0) when
-//      it is no further than the leash - so a longer-ranged shooter is answered,
+//   2. when it was hit within the last 8..16 ticks (LastAttacked <= 1): the recorded attacker (Unit+0x32) if
+//      it still exists and can reach the unit, else the nearest enemy whose weapon reaches it, no further than
+//      the leash - so a longer-ranged shooter is answered (attackMoveFindShooter),
 //   3. FindNearestEnemyBuilding 0x4a4fd0, turrets first, then any other (never walls),
 // and puts the unit into the original attack states 4 / 5 (AttackUnit 0x496b00 chases and
 // fires, AttackBuilding 0x496d10). When the target is gone the attack state ends in state 7 at
@@ -62,6 +63,7 @@ void World::processAttackMoveOrder(const Order& o) {
     Unit* u = unit(o.side, o.unitIndex);
     if (!u || !inBounds(o.x, o.y)) return;
     cancelAttackMove(o.side, o.unitIndex);
+    if (!orderQueue_.empty() && !dispatchingQueue_) cancelQueuedOrders(o.side, o.unitIndex);  // (order_queue.cpp)
     const auto& t = unitTemplate(*u);
     // Unarmed units (harvesters, MCVs, engineers ...) and aircraft: an ordinary move order.
     if (t.primaryWeapon == -1 || isAircraft(t.specialBehavior) || (u->flags & kFlying)) {
@@ -89,6 +91,8 @@ bool World::attackMoveAcquire(Unit& u, AttackMove& r) {
     const auto& W = rules_.templates->bin.weapons;
     std::uint32_t range = W[t.primaryWeapon].range;
     if (t.secondaryWeapon != -1 && range < W[t.secondaryWeapon].range) range = W[t.secondaryWeapon].range;
+    const int rangeBonus = veteranBonuses(u).range;
+    range = veterancy::reach(range, rangeBonus);
     const int cx = u.blockFromX * 32 + 16, cy = u.blockFromY * 32 + 16;
     auto engage = [&](UnitState st, int es, int ei) {
         if (!unitAdjustState(u, st)) return false;
@@ -108,27 +112,93 @@ bool World::attackMoveAcquire(Unit& u, AttackMove& r) {
             !modernAiSkipsHarvester(u, *e))  // "AI: Modern" waves may walk past harvesters (ai_modern.cpp)
             return engage(UnitState::AttackingUnit, es, ei);
     }
-    // 2. Whoever just hit it (LastAttacked counts ticks/8 since the last hit), within the leash.
-    if (u.lastAttacked == 0 && u.attackerIndex != kNoIndex && u.attackerSide < kMaxSides &&
-        diplomacy(u.side, u.attackerSide) == 1) {
-        const int as = u.attackerSide, ai = u.attackerIndex;
-        const int lim = kAttackMoveLeash * kAttackMoveLeash;
-        if (const Unit* a = unit(as, ai)) {
-            const int dx = a->blockFromX - u.blockFromX, dy = a->blockFromY - u.blockFromY;
-            if (a->state != UnitState::Dead && !(a->flags & (kExcluded | kCloaked)) && dx * dx + dy * dy <= lim &&
-                unitTemplate(*a).specialBehavior != behaviour::kSandworm)
-                return engage(UnitState::AttackingUnit, as, ai);
-        } else if (const Building* b = building(as, ai)) {
-            const int dx = b->tileX - u.blockFromX, dy = b->tileY - u.blockFromY;
-            if (b->state != 17 && dx * dx + dy * dy <= lim) return engage(UnitState::AttackingBuilding, as, ai);
-        }
+    // 2. Recently hit (LastAttacked counts ticks/8 since the last hit: 0 or 1 = within the last 8..16 ticks): answer
+    // the shooter, within the leash - so a longer-ranged shooter is answered. Unit+0x32 (attacker) is only a hint:
+    // DamageTiles records just the FIRST attacker and nothing clears it for a player's unit (Slon, Discord), so it is
+    // used only while that object still exists and its weapon can reach the unit; otherwise the nearest enemy
+    // within the leash whose weapon reaches the unit is taken.
+    if (u.lastAttacked <= 1) {
+        int as = 0, ai = kNoIndex;
+        bool isBuilding = false;
+        if (attackMoveFindShooter(u, as, ai, isBuilding))
+            return engage(isBuilding ? UnitState::AttackingBuilding : UnitState::AttackingUnit, as, ai);
     }
     // 3. Enemy buildings in weapon range: turrets first, then any (FindNearestEnemyBuilding never
     // returns walls).
     for (bool turretsOnly : {true, false})
-        if (findNearestEnemyBuilding(cx, cy, u.side, x, y, es, ei, t.primaryWeapon, t.secondaryWeapon, turretsOnly))
+        if (findNearestEnemyBuilding(cx, cy, u.side, x, y, es, ei, t.primaryWeapon, t.secondaryWeapon, turretsOnly, rangeBonus))
             return engage(UnitState::AttackingBuilding, es, ei);
     return false;
+}
+
+// Who most likely just hit an attack-moving unit: the recorded attacker (Unit+0x32) when it is a live enemy within
+// the leash whose weapon reaches the unit, else the nearest such enemy unit or building (ties: lower side, then the
+// list order). Ground units only (no flyers, cloaked units, sandworms); never walls. Read-only, no RNG.
+bool World::attackMoveFindShooter(const Unit& u, int& oSide, int& oIndex, bool& isBuilding) {
+    const auto& W = rules_.templates->bin.weapons;
+    const int lim = kAttackMoveLeash * kAttackMoveLeash;
+    auto reach = [&](int p, int s) -> int {  // weapon reach in tiles (rounded up), -1 = unarmed
+        if (p < 0) return -1;
+        std::uint32_t r = W[p].range;
+        if (s != -1 && r < W[s].range) r = W[s].range;
+        return static_cast<int>((r + 31) / 32);
+    };
+    // dist2 when (side, index) is a candidate, else -1.
+    auto unitCandidate = [&](int es, int ei) -> int {
+        const Unit* e = unit(es, ei);
+        if (!e || !e->alive || e->state == UnitState::Dead || (e->flags & (kExcluded | kCloaked))) return -1;
+        const auto& et = unitTemplate(*e);
+        if (et.specialBehavior == behaviour::kSandworm) return -1;
+        const int r = reach(et.primaryWeapon, et.secondaryWeapon);
+        const int dx = e->blockFromX - u.blockFromX, dy = e->blockFromY - u.blockFromY, d2 = dx * dx + dy * dy;
+        if (r < 0 || d2 > lim || d2 > (r + 1) * (r + 1)) return -1;
+        return d2;
+    };
+    auto buildingCandidate = [&](int es, int ei) -> int {
+        const Building* b = building(es, ei);
+        if (!b || !b->alive || b->state == 17) return -1;
+        const auto& bt = buildingTemplate(*b);
+        if (bt.specialBehavior == building_behaviour::kWall) return -1;
+        const int r = reach(bt.primaryWeapon, bt.secondaryWeapon);
+        int cx = 0, cy = 0;
+        closestBuildingTile(u.blockFromX, u.blockFromY, *b, cx, cy);
+        const int dx = cx - u.blockFromX, dy = cy - u.blockFromY, d2 = dx * dx + dy * dy;
+        if (r < 0 || d2 > lim || d2 > (r + 1) * (r + 1)) return -1;
+        return d2;
+    };
+    if (u.attackerIndex != kNoIndex && u.attackerSide < kMaxSides && diplomacy(u.side, u.attackerSide) == 1) {
+        const int as = u.attackerSide, ai = u.attackerIndex;
+        if (unit(as, ai) ? unitCandidate(as, ai) >= 0 : buildingCandidate(as, ai) >= 0) {
+            oSide = as;
+            oIndex = ai;
+            isBuilding = unit(as, ai) == nullptr;
+            return true;
+        }
+    }
+    int best = -1;
+    for (int s = 0; s < kMaxSides; ++s) {
+        if (diplomacy(u.side, s) != 1) continue;
+        const Side& S = sides_[s];
+        for (int i = S.firstUnit; i != -1; i = S.nextObject(i)) {
+            const int d2 = unitCandidate(s, i);
+            if (d2 >= 0 && (best < 0 || d2 < best)) {
+                best = d2;
+                oSide = s;
+                oIndex = i;
+                isBuilding = false;
+            }
+        }
+        for (int i = S.firstBuilding; i != -1; i = S.nextObject(i)) {
+            const int d2 = buildingCandidate(s, i);
+            if (d2 >= 0 && (best < 0 || d2 < best)) {
+                best = d2;
+                oSide = s;
+                oIndex = i;
+                isBuilding = true;
+            }
+        }
+    }
+    return best >= 0;
 }
 
 void World::updateAttackMoves() {

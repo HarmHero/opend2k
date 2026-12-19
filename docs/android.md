@@ -80,6 +80,9 @@ OOM killer took the app and the system UI; on phones a submission that long trip
 GPU memory on Mali is not in `dumpsys meminfo` ("Graphics 0"): the kernel's `mali ... OOM notifier: tsk SDLThread ...
 N kB` lines in logcat show it.
 
+## Meta Horizon OS stereo
+On Meta Quest the system composes the side-by-side frame into the two eyes itself: [docs/horizon-os.md](horizon-os.md).
+
 ## Notes
 - Renderer: SDL's GPU renderer on Vulkan where available (the 3D mode needs it); otherwise SDL falls back
   to OpenGL ES (2D only).

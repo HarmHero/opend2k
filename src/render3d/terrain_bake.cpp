@@ -55,6 +55,11 @@ SDL_GPUTexture* makeTarget(SDL_GPUDevice* dev, SDL_GPUTextureFormat f, int w, in
 
 }  // namespace
 
+void TerrainBaker::setPropMask(const std::vector<std::uint8_t>* mask) {
+    if (designed_) designed_->setPropMask(mask);
+    world_ = nullptr;
+}
+
 std::unique_ptr<TerrainBaker> TerrainBaker::create(SDL_Renderer* r) {
     SDL_GPUDevice* dev = gpuDeviceOf(r);
     if (!dev) {
@@ -316,12 +321,12 @@ bool TerrainBaker::bakeAllChunks() {
         SDL_GPUCommandBuffer* cmd = gpuAcquire(dev_, "Terrain bake");
         if (!cmd) return false;
         bake(cmd, jobs);
-        for (const Job& j : jobs) j.s->dx1 = j.s->dx0;  // clean
         SDL_GPUFence* fence = gpuSubmitWithFence(cmd, "Terrain bake");
-        if (fence) {
-            SDL_WaitForGPUFences(dev_, true, &fence, 1);
-            SDL_ReleaseGPUFence(dev_, fence);
-        }
+        if (!fence) return false;
+        SDL_WaitForGPUFences(dev_, true, &fence, 1);
+        SDL_ReleaseGPUFence(dev_, fence);
+        for (const Job& j : jobs) j.s->dx1 = j.s->dx0;  // clean
+        ++overviewRevision_;
     }
     return true;
 }
@@ -434,7 +439,6 @@ bool TerrainBaker::update(const game::World& w, const render::TileAtlas* atlas) 
         if (!c.dirty()) continue;
         todo.push_back({&c, c.dx0, c.dy0, c.dx1, c.dy1});
         cells += (c.dx1 - c.dx0) * (c.dy1 - c.dy0);
-        c.dx1 = c.dx0;
     }
     if (!todo.empty()) {
         Uint64 tg = t0;
@@ -452,13 +456,14 @@ bool TerrainBaker::update(const game::World& w, const render::TileAtlas* atlas) 
         const double recordMs = double(SDL_GetTicksNS() - tg) / 1e6;
         if (timing_) {
             SDL_GPUFence* fence = gpuSubmitWithFence(cmd, "Terrain bake");
-            if (fence) {
-                SDL_WaitForGPUFences(dev_, true, &fence, 1);
-                SDL_ReleaseGPUFence(dev_, fence);
-            }
-        } else {
-            gpuSubmit(cmd, "Terrain bake");
-        }
+            if (!fence) return ready_;
+            SDL_WaitForGPUFences(dev_, true, &fence, 1);
+            SDL_ReleaseGPUFence(dev_, fence);
+        } else if (!gpuSubmit(cmd, "Terrain bake")) return ready_;
+        // A single harvest can span four chunks submitted on different
+        // frames. Publish each of them once its new pixels are queued.
+        for (const Job& job : todo) job.s->dx1 = job.s->dx0;
+        ++overviewRevision_;
         rebakeMs_ = double(SDL_GetTicksNS() - tg) / 1e6 / reps;
         if (render::FrameProbe::get().on) render::FrameProbe::get().add("chunkRebakeCells", Uint64(cells) * 1000000);
         rebakeCells_ = cells;
@@ -909,6 +914,18 @@ void TerrainBaker::updateDetail(const render::Camera& cam, int viewW, int viewH)
         }
     }
     evictTiles(detailBudget_);
+}
+
+bool TerrainBaker::drawOverview(SDL_Renderer* r, int ppc) const {
+    if (!ready_ || chunks_.empty()) return false;
+    for (const Chunk& c : chunks_) {
+        const int level = c.levels - 1;
+        const float texels = float(c.ppc >> level);
+        const SDL_FRect src{0, 0, c.cw * texels, c.ch * texels};
+        const SDL_FRect dst{float(c.cx0 * ppc), float(c.cy0 * ppc), float(c.cw * ppc), float(c.ch * ppc)};
+        if (!SDL_RenderTexture(r, c.sdl[level], &src, &dst)) return false;
+    }
+    return true;
 }
 
 bool TerrainBaker::drawTerrain(SDL_Renderer* r, const render::Camera& viewCam, int viewW, int viewH) {

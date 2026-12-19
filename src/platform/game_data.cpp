@@ -2,6 +2,8 @@
 
 #include "platform/data_dir.hpp"
 #include "platform/language.hpp"
+#include "platform/map_labels.hpp"
+#include "render/ui_text.hpp"
 
 #include "formats/content_manifest.hpp"
 #include "formats/io.hpp"
@@ -257,13 +259,18 @@ game::SkirmishSetup skirmishSetupOf(const GameData& g) {
     s.difficulty = g.start.sk.difficulty;
     s.crates = g.start.sk.crates;
     s.playerColor = g.start.sk.playerColor;
+    s.playerSpawn = g.start.sk.playerSpawn;
     s.playerTeam = g.start.sk.playerTeam;
+    s.sharedStarts = g.start.sharedStarts();  // "Start positions: Shared" (not original; Pirate667, Discord)
+    s.readyBases = std::clamp(g.start.readyBasesRule, 0, 3);  // "Ready bases" (not original; game/start_kit.hpp)
     for (int a = 0; a < s.aiPlayers && a < static_cast<int>(g.start.sk.computers.size()); ++a) {
         const SkirmishOptions::Computer& c = g.start.sk.computers[static_cast<std::size_t>(a)];
         s.aiHouses.push_back(c.house);
         s.aiColors.push_back(c.color);
         s.aiTeams.push_back(c.team);
         s.aiDifficulties.push_back(c.difficulty);
+        s.aiSpawns.push_back(c.spawn);
+        s.aiCredits.push_back(c.credits);
     }
     return s;
 }
@@ -295,6 +302,15 @@ formats::MissionIni loadDownloadedMissionIni(const std::string& dataDir, const s
     if (builtin.builtin()) return loadBuiltinMissionIni(builtin.ini, dataDir, stem, true);
     const auto missions = formats::missionsDir(formats::overlayDataDir(overlay));
     return formats::loadMissionIni(formats::findFileNoCase(missions, stem + ".ini"));
+}
+
+void stockMapTileset(const std::string& stem, std::string& tileset, std::string& tileAttributes) {
+    formats::MisFile m;
+    m.tileset = "BLOXBGBS";
+    m.tileAttributes = "TILEATR3";
+    applyMpTilesetOverride(stem, m);
+    tileset = m.tileset;
+    tileAttributes = m.tileAttributes;
 }
 
 GameData loadGameData(const std::string& dataDir, const GameStart& start) {
@@ -350,10 +366,21 @@ GameData loadGameData(const std::string& dataDir, const GameStart& start) {
         return formats::findOverlayFile(modsData, data, sub, name);
     };
 
-    std::string mapPath = builtin.map;
+    std::string mapPath = start.mapFile.empty() ? builtin.map : start.mapFile;
     if (mapPath.empty()) mapPath = findFileNoCase(mapsDir, start.map);
     if (mapPath.empty()) mapPath = findFileNoCase(missionsDir, start.map);
-    const auto map = formats::loadMap(require(mapPath, "map " + start.map));
+    // Refuse an unsupported header before loading the grid. Check the decoded
+    // dimensions too in case the map was replaced between inspection and load.
+    const auto checkMap = [&](int width, int height) {
+        if (const auto why = game::mapRefusal(width, height, start.limits); why != game::MapRefusal::None)
+            throw std::runtime_error(mapRefusalText(why, width, height, start.limits));
+        if (!start.skirmish && game::mapClassOf(width, height) == game::MapClass::Experimental)
+            throw std::runtime_error(render::tr("Missions cannot use maps larger than 255 x 255."));
+    };
+    const auto info = formats::inspectMap(require(mapPath, "map " + start.map), false);
+    if (info.width && info.height) checkMap(info.width, info.height);
+    const auto map = formats::loadMap(mapPath);
+    checkMap(map.width, map.height);
 
     // The mission file names the tileset and assigns houses to sides. Campaign maps
     // have their own _NAME.MIS / NAME.MIS; skirmish maps share _SPAWN.MIS.
@@ -381,7 +408,9 @@ GameData loadGameData(const std::string& dataDir, const GameStart& start) {
         applyMpTilesetOverride(stem, mis);
         // A community map with start positions (a campaign map played in multiplayer) takes its tileset and
         // TILEATR from its own mission file (net lobby "community maps", docs/multiplayer.md).
-        if (start.mp) {
+        // A user map (an overlay: a lobby download or the editor's package) takes it from its own mission file in a
+        // single-player skirmish too (docs/map-editor.md "Playing user maps"); maps of the data folder as before.
+        if (start.mp || useOverlay) {
             if (const std::string src = formats::communityMapMis(root, start.map); !src.empty()) {
                 const auto own = formats::loadMis(src);
                 mis.tileset = own.tileset;
@@ -600,14 +629,15 @@ const char* houseName(int house) {
     return house >= 0 && house < 8 ? kNames[house] : "?";
 }
 
-std::vector<PlayAsOption> playAsOptions(const std::string& dataDir, const std::string& map) {
+std::vector<PlayAsOption> playAsOptions(const std::string& dataDir, const std::string& map, const std::string& overlay) {
     using formats::findFileNoCase;
     std::vector<PlayAsOption> out;
     try {
-        const std::string mapsDir = formats::dataSubdir(dataDir, "maps"), missionsDir = formats::missionsDir(dataDir);
+        const auto& root = overlay.empty() ? dataDir : formats::overlayDataDir(overlay);
+        const std::string mapsDir = formats::dataSubdir(root, "maps"), missionsDir = formats::missionsDir(root);
         const std::string stem = std::filesystem::path(map).stem().string();
         // OpenD2K's own missions are written for one side: no choice.
-        if (formats::findBuiltinMission(dataDir, builtinMissionDirs(), stem).builtin()) return out;
+        if (overlay.empty() && formats::findBuiltinMission(dataDir, builtinMissionDirs(), stem).builtin()) return out;
         std::string mapPath = findFileNoCase(mapsDir, map);
         if (mapPath.empty()) mapPath = findFileNoCase(missionsDir, map);
         // (the same .MIS search as loadGameData; no _SPAWN.MIS fallback: campaign-style missions only)

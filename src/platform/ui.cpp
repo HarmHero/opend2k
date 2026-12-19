@@ -1,4 +1,5 @@
 #include "platform/ui.hpp"
+#include "platform/ui_line.hpp"
 #include "platform/pad_glyphs.hpp"
 #include "platform/key_routing.hpp"
 static_assert(SDLK_ESCAPE == 0x1B && SDLK_BACKSPACE == 0x08, "key_routing.hpp mirrors these");
@@ -215,6 +216,10 @@ bool Ui::padDescribes(int id, const SDL_FRect& r) {
 }
 
 void Ui::autoDescribe(const SDL_FRect& r, const std::string& label, float valueLeft) {
+    if (inlineHelp_) {
+        if (const render::OptionHelp* h = render::optionHelp(label)) setTip(r, h->text, h->clip);
+        return;
+    }
     if (padDesc_) {
         if (!render::optionHelp(label) || !padDescribes(count_ - 1, r)) return;
     } else if (!overDescribed(r, label, valueLeft)) {
@@ -253,6 +258,10 @@ void Ui::infoMark(const SDL_FRect& r, const std::string& label, float maxX) {
 }
 
 void Ui::describe(const SDL_FRect& r, const std::string& description, const char* clip) {
+    if (inlineHelp_) {
+        setTip(r, description, clip);
+        return;
+    }
     if (description.empty()) return;
     if (padDesc_) {
         if (!padDescribes(count_ - 1, r)) return;  // (the widget just drawn is the described row)
@@ -264,6 +273,11 @@ void Ui::describe(const SDL_FRect& r, const std::string& description, const char
 
 void Ui::setTip(const SDL_FRect& r, const std::string& description, const char* clip) {
     if (description.empty()) return;
+    if (inlineHelp_) {
+        const bool point = !padDesc_ && hovered(r);
+        if (point || (!activeHelp_.underPointer && count_ - 1 == focus_)) activeHelp_ = {description, clip ? clip : "", point};
+        return;
+    }
     tip_ = description;
     tipClip_ = clip ? clip : "";
     tipScale_ = textScale;
@@ -448,12 +462,16 @@ void Ui::endScroll() {
         const SDL_FRect track{v.x + v.w + 2, v.y, scrollBarW_, v.h};
         const float th = std::max(20.f, v.h * v.h / scrollContentH_);
         const bool overTrack = mx_ >= track.x - 2 && mx_ < track.x + track.w + 2 && my_ >= track.y && my_ < track.y + track.h;
-        if (overTrack && mousePressed_) scrollDrag_ = true;
-        if (scrollDrag_ && mouseDown_) scroll = (my_ - v.y - th / 2) / std::max(1.f, v.h - th) * maxScroll;
+        if (overTrack && mousePressed_) {
+            scrollDrag_ = true;
+            scrollDragOrigin_ = {track.x, track.y};
+        }
+        const bool dragging = scrollDrag_ && scrollDragOrigin_.x == track.x && scrollDragOrigin_.y == track.y;
+        if (dragging && mouseDown_) scroll = (my_ - v.y - th / 2) / std::max(1.f, v.h - th) * maxScroll;
         scroll = std::clamp(scroll, 0.f, maxScroll);
         fill(track, Colour{0, 0, 0, 120});
         fill({track.x + 1, v.y + (v.h - th) * (scroll / maxScroll), track.w - 2, th},
-             scrollDrag_ || overTrack ? Colour{240, 184, 80, 230} : Colour{200, 140, 60, 200});
+             dragging || overTrack ? Colour{240, 184, 80, 230} : Colour{200, 140, 60, 200});
     }
     scroll = std::clamp(scroll, 0.f, maxScroll);
 }
@@ -504,6 +522,136 @@ float Ui::text(const std::string& s, float x, float y, Colour c, float scale, Al
     SDL_RenderDebugText(r_, x / scale, y / scale, s.c_str());
     SDL_SetRenderScale(r_, sx, sy);
     return w;
+}
+
+void Ui::startText(SDL_Window* window) {
+    if (window) SDL_StartTextInput(window);
+    typed_.clear();
+    backspaces_ = 0;
+}
+
+void Ui::textField(const SDL_FRect& r, const std::string& label, const std::string& value, bool editing, bool placeholder, LineEdit* edit,
+                   float scale) {
+    const float s = scale > 0 ? scale : textScale;
+    const bool hover = hovered(r);
+    fill(r, Colour{12, 8, 5, 210});
+    outline(r, editing ? theme::kAccent : hover ? Colour{190, 140, 80, 255} : theme::kEdge, 1);
+    float x = r.x + 6 * s;
+    const float ty = r.y + (r.h - textHeight(s)) / 2;
+    if (!label.empty() && placeholder) {  // no label column: the text starts at the field's edge; the label is a hint while empty
+        if (value.empty() && !editing) text(label, x, ty, theme::kDim, s);
+    } else if (!label.empty()) {
+        text(label, x, ty, theme::kDim, s);
+        x = r.x + std::max(r.w * 0.34f, textWidth(label, s) + 14 * s);
+    }
+    std::string shown = value;
+    const bool caret = editing && (SDL_GetTicks() / 500) % 2 == 0;
+    const float room = r.x + r.w - 6 * s - x;
+    if (editing && edit) {
+        const auto first = std::min(edit->anchor, edit->caret);
+        auto before = value.substr(0, edit->caret);
+        const float cursor = textWidth(before, s);
+        const float tail = cursor + textWidth(edit->composition, s);
+        const float inner = std::max(1.f, room - 2 * s);
+        edit->scroll = std::clamp(edit->scroll, std::max(0.f, tail - inner), tail);
+        if (textWidth(shown + edit->composition, s) <= inner) edit->scroll = 0;
+        x -= edit->scroll;
+        const bool clipped = SDL_RenderClipEnabled(r_);
+        SDL_Rect old{}, clip{int(r.x + 3 * s), int(r.y), std::max(1, int(r.w - 6 * s)), int(r.h)};
+        SDL_GetRenderClipRect(r_, &old);
+        if (clipped) {
+            SDL_Rect both{};
+            if (!SDL_GetRectIntersection(&old, &clip, &both)) return;
+            clip = both;
+        }
+        SDL_SetRenderClipRect(r_, &clip);
+        if (edit->caret != edit->anchor) {
+            const float lead = textWidth(value.substr(0, first), s);
+            fill({x + lead, ty, textWidth(edit->selection(), s), textHeight(s)}, {135, 85, 32, 235});
+        }
+        text(before, x, ty, theme::kText, s);
+        if (!edit->composition.empty()) {
+            text(edit->composition, x + cursor, ty, theme::kTitle, s);
+            fill({x + cursor, ty + textHeight(s), tail - cursor, 1}, theme::kAccent);
+        }
+        text(value.substr(edit->caret), x + tail, ty, theme::kText, s);
+        if (caret) fill({x + tail, ty, std::max(1.f, s), textHeight(s)}, theme::kTitle);
+        SDL_SetRenderClipRect(r_, clipped ? &old : nullptr);
+        return;
+    }
+    while (!shown.empty() && textWidth(shown + "_", s) > room) {
+        const char* next = shown.data();
+        std::size_t remaining = shown.size();
+        SDL_StepUTF8(&next, &remaining);
+        // SDL stops at an embedded NUL. Keep advancing through the display copy.
+        shown.erase(0, std::max<std::size_t>(1, shown.size() - remaining));
+    }
+    text(shown + (caret ? "_" : ""), x, ty, theme::kText, s);
+}
+
+Ui::TextResult Ui::editLine(LineEdit& edit, const SDL_Event& event) {
+    if (event.type == SDL_EVENT_TEXT_INPUT) {
+        if (event.text.text) edit.insert(event.text.text);
+        edit.composition.clear();
+        typed_.clear();
+        return TextResult::Handled;
+    }
+    if (event.type == SDL_EVENT_TEXT_EDITING) {
+        edit.composition = event.edit.text ? event.edit.text : "";
+        return TextResult::Handled;
+    }
+    if (event.type != SDL_EVENT_KEY_DOWN) return TextResult::None;
+    // The App has already fed Ui the key. A space, Enter, Escape or an
+    // arrow used for editing must not also move focus or activate a button.
+    activate_ = back_ = false;
+    vert_ = horiz_ = page_ = backspaces_ = 0;
+    const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
+    const bool cmd = (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+    if (!edit.composition.empty()) return TextResult::Handled;
+    switch (event.key.key) {
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+    case SDLK_TAB:
+        return TextResult::Submit;
+    case SDLK_ESCAPE:
+        return TextResult::Cancel;
+    case SDLK_HOME:
+        edit.jump(0, shift);
+        break;
+    case SDLK_END:
+        edit.jump(edit.value.size(), shift);
+        break;
+    case SDLK_LEFT:
+        if (cmd) edit.jump(0, shift);
+        else edit.move(-1, shift);
+        break;
+    case SDLK_RIGHT:
+        if (cmd) edit.jump(edit.value.size(), shift);
+        else edit.move(1, shift);
+        break;
+    case SDLK_BACKSPACE:
+        edit.erase(true);
+        break;
+    case SDLK_DELETE:
+        edit.erase(false);
+        break;
+    case SDLK_A:
+        if (cmd) edit.all();
+        break;
+    case SDLK_C:
+    case SDLK_X:
+        if (cmd && edit.anchor != edit.caret && SDL_SetClipboardText(edit.selection().c_str()) && event.key.key == SDLK_X) edit.erase(true);
+        break;
+    case SDLK_V:
+        if (cmd) {
+            char* text = SDL_GetClipboardText();
+            if (text) edit.insert(text);
+            SDL_free(text);
+        }
+        break;
+    default: break;
+    }
+    return TextResult::Handled;
 }
 
 std::string Ui::takeTextInput(bool utf8) {
@@ -613,6 +761,10 @@ std::string Ui::ellipsize(const std::string& s, float maxW, float scale) const {
         for (int k = 1; k < n && utf8; ++k) utf8 = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
         i += n ? n : 1;
     }
+    if (utf8 && t.size() > 64) {
+        const auto count = LineEdit::fit(t, maxW, [&](const std::string& prefix) { return textWidth(prefix + "...", scale); });
+        return t.substr(0, count) + "...";
+    }
     while (!t.empty() && textWidth(t + "...", scale) > maxW) {
         if (utf8 && (static_cast<unsigned char>(t.back()) & 0xC0) == 0x80) {
             while (!t.empty() && (static_cast<unsigned char>(t.back()) & 0xC0) == 0x80) t.pop_back();
@@ -697,14 +849,14 @@ bool Ui::button(const SDL_FRect& r, const std::string& label, ButtonStyle style,
     return hit;
 }
 
-bool Ui::hotspot(const SDL_FRect& r, bool* hot) {
+bool Ui::hotspot(const SDL_FRect& r, bool* hot, bool drawRing) {
     const int id = nextId();
     noteFocus(id, r);
     const bool hover = hovered(r);
     bool hit = pressAndRelease(id, hover);
     if (focus_ == id && activate_) { hit = true; activate_ = false; }
     if (hot) *hot = hover || focus_ == id;
-    if (focus_ == id || hover) focusRing(r);
+    if (drawRing && (focus_ == id || hover)) focusRing(r);
     if (hit) ++clicks_;
     return hit;
 }
@@ -715,7 +867,12 @@ bool Ui::toggle(const SDL_FRect& r, const std::string& label, bool& value) {
     const bool hover = hovered(r);
     bool hit = pressAndRelease(id, hover);
     const bool focused = focus_ == id;
-    if (hover || padDesc_) autoDescribe(r, label, r.x + r.w - 54 * textScale - 10 * textScale - std::max(textWidth(modern_ ? render::tr("On") : "On", textScale), textWidth(modern_ ? render::tr("Off") : "Off", textScale)) - 8 * textScale);
+    if (hover || padDesc_ || (inlineHelp_ && focus_ == count_ - 1))
+        autoDescribe(
+            r, label,
+            r.x + r.w - 54 * textScale - 10 * textScale -
+                std::max(textWidth(modern_ ? render::tr("On") : "On", textScale), textWidth(modern_ ? render::tr("Off") : "Off", textScale)) -
+                8 * textScale);
     if (focused && activate_) { hit = true; activate_ = false; }
     if (hover) hoverId_ = id, hoverDir_ = 1;
     if (focused && horiz_) { hit = true; horiz_ = 0; }
@@ -778,7 +935,7 @@ bool Ui::sliderImpl(const SDL_FRect& r, const std::string& label, float& value, 
     const float s = textScale;
     const float valueW = std::max(54 * s, textWidth(valueText, s) + 16 * s);
     const SDL_FRect track{r.x + r.w * 0.48f, r.y + r.h / 2 - 3 * s, std::max(8 * s, r.w * 0.52f - 10 * s - valueW), 6 * s};
-    if (hover || padDesc_) autoDescribe(r, label, track.x - 4 * s);
+    if (hover || padDesc_ || (inlineHelp_ && focus_ == count_ - 1)) autoDescribe(r, label, track.x - 4 * s);
     if (hover && mouseMoved_) focus_ = id;
     if (hover && mousePressed_) { focus_ = id; dragId_ = id; pressId_ = id; }
     const bool focused = focus_ == id;
@@ -832,7 +989,8 @@ bool Ui::choice(const SDL_FRect& r, const std::string& label, int& index, const 
         if (widestAll > valueW) valueW = std::min(widestAll, std::max(valueW, room - labelW - 4 * s));
     }
     const SDL_FRect left{right.x - valueW - bw, r.y + 4, bw, r.h - 8};
-    if (hover || padDesc_) autoDescribe(r, label, left.x - 2 * s);  // (never over the arrows or the value)
+    if (hover || padDesc_ || (inlineHelp_ && focus_ == count_ - 1))
+        autoDescribe(r, label, left.x - 2 * s);  // (never over the arrows or the value)
     int delta = 0;
     if (hover && mouseMoved_) focus_ = id;
     if (hover && mousePressed_) { focus_ = id; pressId_ = id; }
@@ -878,6 +1036,7 @@ int Ui::list(const SDL_FRect& r, const std::vector<ListRow>& rows, int& selected
     if (hover && mousePressed_) { focus_ = id; pressId_ = id; }
     const bool focused = focus_ == id;
     const int visible = std::max(1, int(r.h / rowH));
+    if (scroll == kShowSelected) scroll = std::max(0.f, (selected - visible / 2) * rowH);
     bool keyMoved = false;  // follow the selection only when the keyboard moved it
     if (focused && n > 0) {
         int d = vert_ + page_ * visible;

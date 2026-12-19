@@ -58,6 +58,9 @@ public:
         world_ = nullptr;
     }
     TerrainStyle style() const { return style_; }
+    // Decoration props (render/decor_props.hpp): the cells under a drawn prop - no boulder field there. A change
+    // re-bakes on the next update.
+    void setPropMask(const std::vector<std::uint8_t>* mask);
     // The light the terrain is baked under (time of day / Modern lighting, render/lighting.hpp):
     // the sun's turn / elevation, and the sun / sky colours DIVIDED by the 2D grade the map gets
     // afterwards (MapRenderer), so flat sunlit ground bakes at its own colour and the grade brings
@@ -82,6 +85,8 @@ public:
     // lock), re-bakes the chunks whose cells changed. False while nothing can be drawn.
     bool update(const game::World& w, const render::TileAtlas* atlas);
     void forgetWorld() { world_ = nullptr; }  // a new World (Restart mission): full build at the next update
+    bool drawOverview(SDL_Renderer* r, int pixelsPerCell) const override;
+    std::uint64_t overviewRevision() const override { return overviewRevision_; }
     bool drawTerrain(SDL_Renderer* r, const render::Camera& cam, int viewW, int viewH) override;
     bool cellSource(int cx, int cy, float zoom, SDL_Texture*& tex, SDL_FRect& src) const override;
 
@@ -168,6 +173,7 @@ private:
     Terrain terrain_;
     const game::World* world_ = nullptr;
     const render::TileAtlas* atlas_ = nullptr;
+    std::uint64_t overviewRevision_ = 0;
     int mapW_ = 0, mapH_ = 0;  // cells
     float terrainTop_ = 0;
     int ppc_ = 64;             // texels per cell

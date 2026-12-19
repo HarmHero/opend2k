@@ -110,8 +110,9 @@ Response get(const Request& req, const Callbacks& cb, const std::atomic<bool>& c
     }
     DWORD features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
     WinHttpSetOption(request.h, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof features);
-    if (req.resumeFrom > 0) {
-        const std::wstring range = L"Range: bytes=" + std::to_wstring(req.resumeFrom) + L"-";
+    if (req.resumeFrom > 0 || req.rangeEnd >= 0) {
+        const std::wstring range = L"Range: bytes=" + std::to_wstring(req.resumeFrom) + L"-" +
+                                   (req.rangeEnd >= 0 ? std::to_wstring(req.rangeEnd) : std::wstring());
         WinHttpAddRequestHeaders(request.h, range.c_str(), DWORD(-1), WINHTTP_ADDREQ_FLAG_ADD);
     }
     if (!WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {

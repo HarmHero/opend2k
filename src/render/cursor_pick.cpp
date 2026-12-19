@@ -1,4 +1,5 @@
 #include "render/cursor.hpp"
+#include "render/fog_view.hpp"
 
 #include <cstdint>
 
@@ -84,6 +85,14 @@ Cursor pickCursor(const game::World& w, const CursorQuery& q) {
 
     // The viewer's own plane (multiplayer: Cell::shroud is mySide()'s, not ours).
     if (q.shroud && (w.shroudOf(q.side, tx, ty) & 0xF) == 1) return unitsSelected ? Cursor::Move : Cursor::Arrow;
+    // Fog of war (render/fog_view.hpp): an enemy unit out of sight, or an enemy building never seen as it is, is as
+    // under the shroud (the session's clicks do the same: Session::fogHidesAt).
+    if (const FogOfWar* fog = currentFog()) {
+        int hs = -1, hi = -1;
+        const Unit* hu = w.unitAt(q.worldX, q.worldY, hs, hi);
+        const Building* hb = w.buildingAt(tx, ty, hs, hi);
+        if ((hu && fog->hidesUnit(w, *hu)) || (hb && fog->hidesBuilding(w, *hb))) return unitsSelected ? Cursor::Move : Cursor::Arrow;
+    }
 
     if (!unitsSelected) {
         // Nothing but maybe a building selected: select hints; a selected own turret shows

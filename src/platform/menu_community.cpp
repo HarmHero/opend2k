@@ -3,6 +3,7 @@
 // same through the original widgets (original_community.cpp).
 
 #include "platform/menu.hpp"
+#include "platform/platform_info.hpp"
 #include "platform/ui.hpp"
 #include "render/ui_text.hpp"
 

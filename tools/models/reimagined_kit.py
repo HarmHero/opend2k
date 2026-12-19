@@ -61,13 +61,18 @@ PANEL_KINDS = ("paint",)
 # PNG / glb
 
 
-def write_png(path, arr):
+def write_png(path, arr, *, filter_up=False):
     """arr: uint8 H x W x C (C 3 or 4), row 0 = top."""
     import numpy as np
     arr = np.ascontiguousarray(arr, dtype=np.uint8)
     h, w, c = arr.shape
     raw = np.zeros((h, 1 + w * c), np.uint8)
     raw[:, 1:] = arr.reshape(h, w * c)
+    if filter_up:
+        # PNG Up filter. Dense atlases compress better as byte differences
+        # between adjacent scanlines, including the house mask in alpha.
+        raw[1:, 0] = 2
+        raw[1:, 1:] -= arr[:-1].reshape(h-1, w*c)
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6 if c == 4 else 2, 0, 0, 0))
@@ -506,7 +511,7 @@ def bake_reimagined(objs, size, surface, out_png_dir, det=None, samples=24):
     return body, pngs
 
 
-def preview_material(png_dir):
+def preview_material(png_dir, house_rgb=(.30, .42, .66)):
     """A Principled material with the final maps (review renders in Blender)."""
     m = bpy.data.materials.new("rm_preview")
     m.use_nodes = True
@@ -521,12 +526,12 @@ def preview_material(png_dir):
     tc, to, tn = tex("rm_color.png", True), tex("rm_orm.png", False), tex("rm_normal.png", False)
     sep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(to.outputs["Color"], sep.inputs[0])
-    # house colour preview: Atreides blue over the mask
+    # House colour preview over the mask (Atreides blue by default).
     mix = nt.nodes.new("ShaderNodeMix")
     mix.data_type = "RGBA"
     nt.links.new(to.outputs["Alpha"], mix.inputs["Factor"])
     nt.links.new(tc.outputs["Color"], mix.inputs[6])
-    mix.inputs[7].default_value = (*V3.srgb_to_linear((0.30, 0.42, 0.66)), 1)
+    mix.inputs[7].default_value = (*V3.srgb_to_linear(house_rgb), 1)
     ao = nt.nodes.new("ShaderNodeMix")
     ao.data_type = "RGBA"
     ao.blend_type = "MULTIPLY"
@@ -584,11 +589,22 @@ def export_lod(root, path, ratio, whole=0):
     Decimate modifier every edge is marked sharp by its angle again (LOD_SHARP_DEG, a geometry nodes modifier) and a
     Weighted Normal modifier (keep sharp, weight 60: finish_node's) makes the normals anew; the exporter applies the
     three on the way out. Positions and UVs are the collapse's, as before."""
-    objs = [o for o in V2.meshes_under(root) if not whole or V2.tri_count([o]) >= whole]
+    # The thin well bed spans almost the entire workshop. A collapse on
+    # its bevel can throw a triangle past the front edge of the building.
+    objs = [o for o in V2.meshes_under(root)
+            if o.name != "bay_apron" and (not whole or o.name.startswith("bay_") or V2.tri_count([o]) >= whole)]
     for o in objs:
         m = o.modifiers.new("lod", "DECIMATE")
         m.decimate_type = "COLLAPSE"
-        m.ratio = ratio
+        # Optional fixed points for flush graphics on an otherwise smooth surface.
+        if "lod_pins" in o.vertex_groups:
+            m.vertex_group = "lod_pins"
+            m.invert_vertex_group = True
+            m.vertex_group_factor = 1.
+        # The heavy workshop has a notched rack beside a sliding cover.
+        # Collapsing its inner bevel too far crosses the cover's guide.
+        # Match the reduction on both rails. The main mesh may go lower.
+        m.ratio = max(.13, ratio) if whole and o.name.startswith("bay_rack_") else ratio
         m.use_collapse_triangulate = True
         o.modifiers.new("lod_sharp", "NODES").node_group = _lod_sharp_group()
         m = o.modifiers.new("lod_wn", "WEIGHTED_NORMAL")
@@ -619,9 +635,10 @@ def strip_images(path):
 # Review renders (turntable + close-ups; house colour previewed Atreides blue)
 
 
-def review(root, out_dir, png_dir, prefix, samples=48, dist=2.4, target=(0, 0, 0.2), size=900, closeups=()):
+def review(root, out_dir, png_dir, prefix, samples=48, dist=2.4, target=(0, 0, 0.2), size=900, closeups=(),
+           house_rgb=(.30, .42, .66)):
     os.makedirs(out_dir, exist_ok=True)
-    pm = preview_material(png_dir)
+    pm = preview_material(png_dir, house_rgb)
     saved = {}
     for o in V2.meshes_under(root):
         saved[o.name] = list(o.data.materials)

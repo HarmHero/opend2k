@@ -38,6 +38,8 @@ int pickNeighbour(std::span<const Rect> rects, int from, int dir);
 
 // Ring menu: the slice (0..slices-1, 0 = up, clockwise) a stick points at, or -1 inside the inner dead zone (0.5).
 int ringSlice(float x, float y, int slices);
+// Width of a centred label that clears every portrait, including the diagonals.
+float ringLabelWidth(int slices, float radius, float iconW, float iconH, float labelH, float gap);
 
 // The tap / hold / double-tap timing of one button. Feed press / release with the time; poll() each frame.
 class ButtonTimer {

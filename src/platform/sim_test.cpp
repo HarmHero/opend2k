@@ -303,7 +303,11 @@ bool runSaveTest(const GameData& g) {
     const int side = g.playerSide;
     // (--your-house: the round trip of a game whose houses were changed; -1 = the plain constructor's world)
     const int yourHouse = g.start.skirmish ? -1 : g.start.yourHouse;
-    auto make = [&]() { return std::make_unique<World>(g.map, g.mission, g.tileAtr, g.tileData, rulesOf(g), side, -1, 1, yourHouse); };
+    auto make = [&]() {
+        auto w = std::make_unique<World>(g.map, g.mission, g.tileAtr, g.tileData, rulesOf(g), side, -1, 1, yourHouse);
+        w->setFactoryQueues(g.start.factoryQueues());
+        return w;
+    };
     if (yourHouse >= 0) {
         const auto w = make();
         std::string houses;
@@ -1067,6 +1071,64 @@ int demoAddBuilding(game::World& w, int side, int type, int x, int y, bool concr
     }
     if (px != x || py != y) SDL_Log("demo: WARNING %s at %d,%d is not on free buildable ground: moved to %d,%d", name, x, y, px, py);
     return w.addBuilding(side, type, px, py, concrete, noFreeHarvester, noConyardAnim);
+}
+
+// A pair of factories on the H5V1 plateau. Use the actual build list,
+// primary order and production ticks in the option previews.
+void demoFactories(game::World& w, int side) {
+    if (w.multiplayer()) return;
+    auto& owner = w.sides()[side];
+    const auto& t = w.rules().templates->bin;
+    auto spawn = [&](int id, int x, int y) {
+        for (int i = 0; i < t.buildingCount; ++i) {
+            const auto& b = t.buildings[i];
+            if (b.buildingGroup == t.groupIds[id] && (b.ownerHouse & (1 << owner.house)))
+                return demoAddBuilding(w, side, i, x, y, true, true, true);
+        }
+        return -1;
+    };
+    using namespace game::group_ids;
+    const int first = spawn(kHeavyFactoryQueue, 2, 12);
+    const int second = spawn(kHeavyFactoryQueue, 7, 12);
+    if (first < 0 || second < 0) return;
+    spawn(kBarracksQueue, 5, 8);
+    spawn(kRefinery, 0, 24);
+    // The layout clip also shows the radar and the powers below credits.
+    spawn(kAtreidesPalace, 0, 7);
+    if (spawn(kAtHiTechQueue, 7, 8) >= 0) {
+        const int group = t.groupIds[kAtHiTechQueue];
+        if (group >= 0 && group < formats::kMaxBuildingTypes) owner.upgrades[group] = 1;
+    }
+    int power = -1, radar = -1;
+    for (int i = 0; i < t.buildingCount; ++i) {
+        const auto& b = t.buildings[i];
+        if (!(b.ownerHouse & (1 << owner.house))) continue;
+        if (b.specialBehavior == game::building_behaviour::kOutpost && radar < 0) radar = i;
+        if (b.powerConsumption < 0 && (power < 0 || b.powerConsumption < t.buildings[power].powerConsumption)) power = i;
+    }
+    demoAddBuilding(w, side, radar, 0, 10, true);
+    // Keep the radar powered and the production speed comparison unambiguous.
+    w.tick();
+    if (power >= 0)
+        for (int y = 19; y < 44 && w.economy(side).powerPercent < 100; ++y)
+            for (int x = 0; x < 15 && w.economy(side).powerPercent < 100; ++x)
+                if (demoBuildingFits(w, power, x, y)) {
+                    demoAddBuilding(w, side, power, x, y, true);
+                    w.tick();
+                }
+    w.orderCheatSetCredits(side, 20000);
+    w.orderCheatTechLevel(side, 9);
+    w.tick();
+    w.orderSetPrimary(side, first);
+    w.tick();
+    std::vector<int> units;
+    for (const auto& it : w.buildableUnits(side))
+        if (w.canProduceAt(side, it.type, first)) units.push_back(it.type);
+    if (units.empty()) return;
+    w.orderBuildUnit(side, units.back(), w.factoryQueues() ? first : game::kNoIndex);
+    if (w.factoryQueues()) w.orderBuildUnit(side, units.front(), second);
+    for (int i = 0; i < 430; ++i) w.tick();
+    owner.buildings[second].selected = true;
 }
 
 int demoAddUnit(game::World& w, int side, int type, int x, int y) {
@@ -2776,6 +2838,16 @@ int runMpSelfTest(const GameData& g) {
     const MpStart& base = *g.start.mp;
     auto own = [](World& w, int side, int, std::uint32_t step) { mpScriptedOrders(w, side, step); };
     run("2 humans + AI", base, {0, 1}, own, 0, false);
+    {
+        MpStart ranked = base;
+        ranked.rules |= mp_rules::kVeterancy;
+        run("veterancy + AI", ranked, {0, 1}, own, 0, false);
+    }
+    {
+        MpStart factories = base;
+        factories.rules |= mp_rules::kFactoryQueues | mp_rules::kExtendedQueue;
+        run("independent factories + AI", factories, {0, 1}, own, 0, false);
+    }
     // Co-op shared command: players 0 and 1 both command side 0 (different orders, interleaved).
     {
         MpStart coop = base;
@@ -2791,6 +2863,8 @@ int runMpSelfTest(const GameData& g) {
         if (player == 1) {
             w.setModernMovement(!(w.mpRules() & mp_rules::kModernMovement));
             w.setInfantryTurns(!(w.mpRules() & mp_rules::kInfantryTurns));
+            w.setVeterancy(!(w.mpRules() & mp_rules::kVeterancy));
+            w.setFactoryQueues(!(w.mpRules() & mp_rules::kFactoryQueues));
             w.rallyPointsEnabled = !(w.mpRules() & mp_rules::kRallyPoints);
             w.setOrderUnitLimit(w.mpRules() & mp_rules::kUnlimitedOrders ? kOrderUnitsOriginal : 0);
             w.orderCheatAddCredits(side, 100000);  // cheats: dropped by every peer
@@ -2801,25 +2875,148 @@ int runMpSelfTest(const GameData& g) {
     // A graphics preset never opts a player into the rule. Original suppresses the
     // preference for new games, and returning to Enhanced or 3D restores it.
     {
+        std::istringstream prior("graphics=enhanced\ncompactSidebar=1\n");
+        auto layout = Settings::read(prior);
+        bool layoutOk = layout.sidebarLayout == Settings::SidebarLayout::Compact && !layout.fieldOrders();
+        // 0.0.7 new-player defaults (owner and Astra): Field orders, Quick orders below the radar, the production
+        // menu on; an existing file without those keys keeps Full / Off / Auto, a first start's template does not.
+        {
+            const Settings fresh;
+            layoutOk &= fresh.sidebarLayout == Settings::SidebarLayout::Field &&
+                        fresh.producerDock == Settings::ProducerDock::Services &&
+                        fresh.productionMenu == Settings::ProductionPopup::On && fresh.detailedMinimap &&
+                        !fresh.factoryQueues && !fresh.fieldOrdersHintShown;
+            std::istringstream old("graphics=enhanced\n");
+            const auto kept = Settings::read(old);
+            layoutOk &= kept.sidebarLayout == Settings::SidebarLayout::Full && kept.producerDock == Settings::ProducerDock::Off &&
+                        kept.productionMenu == Settings::ProductionPopup::Auto;
+            std::istringstream portable("graphics=enhanced\n");
+            const auto first = Settings::read(portable, true);
+            layoutOk &= first.sidebarLayout == Settings::SidebarLayout::Field && first.producerDock == Settings::ProducerDock::Services;
+            std::stringstream again;
+            fresh.write(again);
+            const auto back = Settings::read(again);
+            layoutOk &= back.sidebarLayout == Settings::SidebarLayout::Field && back.producerDock == Settings::ProducerDock::Services &&
+                        back.productionMenu == Settings::ProductionPopup::On && !back.fieldOrdersHintShown;
+            auto shown = fresh;
+            shown.fieldOrdersHintShown = true;
+            std::stringstream hint;
+            shown.write(hint);
+            layoutOk &= Settings::read(hint).fieldOrdersHintShown;
+        }
+        // A missing preference follows the battlefield like older versions.
+        // Explicit front ends survive a preset change and a settings round trip.
+        using Style = Settings::MenuStyle;
+        using Preset = Settings::GraphicsPreset;
+        for (auto style : {Style::Auto, Style::Enhanced, Style::Original}) {
+            auto pref = layout;
+            pref.menuStyle = style;
+            for (auto preset : {Preset::Original, Preset::Enhanced, Preset::ThreeD, Preset::ThreeDClassic}) {
+                pref.applyPreset(preset);
+                const bool modern = style == Style::Enhanced || (style == Style::Auto && preset != Preset::Original);
+                layoutOk &= pref.menuStyle == style && pref.enhancedMenus() == modern;
+                std::stringstream config;
+                pref.write(config);
+                auto back = Settings::read(config);
+                layoutOk &= back.menuStyle == style && back.enhancedMenus() == modern && back.graphics == pref.graphics;
+            }
+        }
+        layoutOk &= layout.menuStyle == Style::Auto && layout.enhancedMenus();
+        layoutOk &= !layout.repairButtons;
+        layout.repairButtons = true;
+        std::stringstream repairs;
+        layout.write(repairs);
+        layoutOk &= Settings::read(repairs).repairButtons;
+        layoutOk &= layout.setupGuideVersion.empty();
+        auto guided = layout;
+        guided.setupGuideVersion = "0.0.7";
+        std::stringstream afterGuide;
+        guided.write(afterGuide);
+        const auto opened = Settings::read(afterGuide);
+        layoutOk &= opened.setupGuideVersion == "0.0.7" && opened.presetValues() == guided.presetValues() && opened.controls == layout.controls;
+        layoutOk &= Settings::speedLabels() == std::vector<std::string>{"40%", "50%", "60%", "75%", "100%", "125%", "300%"};
+        for (int i = 0; i <= 100; ++i) {
+            const int pos = Settings::speedStep(i);
+            layoutOk &= pos >= 0 && pos < int(Settings::speedValues.size()) &&
+                        Settings::gameTicksPerSecond(Settings::speedValues[pos]) == Settings::gameTicksPerSecond(i);
+        }
+        using Popup = Settings::ProductionPopup;
+        layoutOk &= layout.productionMenu == Popup::Auto && !layout.showProductionMenu(false) && layout.showProductionMenu(true);
+        for (auto value : {"0", "1", "auto"}) {
+            std::istringstream input(std::string("productionMenu=") + value + "\n");
+            auto pref = Settings::read(input);
+            std::stringstream saved;
+            pref.write(saved);
+            const auto back = Settings::read(saved);
+            layoutOk &= back.showProductionMenu(false) == (std::string_view(value) == "1") &&
+                        back.showProductionMenu(true) == (std::string_view(value) != "0");
+        }
+        const auto before = lobbyRulesOf(layout);
+        layout.setSidebarLayout("field");
+        layout.productionMenu = Popup::Off;
+        std::stringstream config;
+        layout.write(config);
+        layout = Settings::read(config);
+        layoutOk &= layout.sidebarLayout == Settings::SidebarLayout::Field && layout.productionMenu == Popup::Off &&
+                    layout.showProductionMenu(false) == layout.desktopSidebar() &&
+                    layout.fieldOrders() == layout.desktopSidebar() && lobbyRulesOf(layout) == before;
+        layout.applyPreset(Settings::GraphicsPreset::Original);
+        layoutOk &= !layout.fieldOrders();
+        layout.applyPreset(Settings::GraphicsPreset::ThreeD);
+        layoutOk &= layout.fieldOrders() == layout.desktopSidebar();
+        const auto rules = lobbyRulesOf(layout);
+        layout.setSidebarLayout("columns");
+        std::stringstream paired;
+        layout.write(paired);
+        layout = Settings::read(paired);
+        layoutOk &= layout.sidebarLayout == Settings::SidebarLayout::Columns && !layout.fieldOrders() &&
+                    layout.productionColumns() == layout.desktopSidebar() && lobbyRulesOf(layout) == rules;
+        layout.applyPreset(Settings::GraphicsPreset::Original);
+        layoutOk &= !layout.productionColumns();
+        layout.applyPreset(Settings::GraphicsPreset::Enhanced);
+        layoutOk &= layout.productionColumns() == layout.desktopSidebar();
+        layout.tvMode = Settings::TvMode::On;
+        layoutOk &= !layout.desktopSidebar() && !layout.productionColumns();
+        layout.activePanel() = Settings::PanelTransparency::Light;
+        layoutOk &= layout.panelTransparency == Settings::PanelTransparency::Light &&
+                    layout.compactTransparency == Settings::PanelTransparency::Medium;
+        layout.tvMode = Settings::TvMode::Auto;
+        layout.autoTvActive = true;
+        layoutOk &= !layout.productionColumns() && layout.activePanel() == Settings::PanelTransparency::Light;
+        layout.autoTvActive = false;
+        layoutOk &= layout.productionColumns() == layout.desktopSidebar();
+        for (auto device : {Settings::TouchLayout::Tablet, Settings::TouchLayout::Phone, Settings::TouchLayout::Tv}) {
+            layout.touchLayout = device;
+            layoutOk &= !layout.productionColumns();
+            layout.setSidebarLayout("field");
+            layoutOk &= !layout.fieldOrders();
+            layout.setSidebarLayout("columns");
+        }
+        SDL_Log("mp-selftest: personal sidebar layout and legacy compact preference: %s", layoutOk ? "ok" : "FAILED");
         std::istringstream legacy("graphics=enhanced\nunitMovement=modern\n");
         Settings settings = Settings::read(legacy);
-        bool pass = !settings.infantryTurns && !(lobbyRulesOf(settings) & mp_rules::kInfantryTurns);
+        const auto optional = mp_rules::kInfantryTurns | mp_rules::kVeterancy;
+        bool pass = layoutOk && !settings.infantryTurns && !settings.veterancy && !settings.factoryQueues &&
+                    !(lobbyRulesOf(settings) & (optional | mp_rules::kFactoryQueues));
         for (auto preset : {Settings::GraphicsPreset::Enhanced, Settings::GraphicsPreset::ThreeD,
                             Settings::GraphicsPreset::ThreeDClassic}) {
             settings.applyPreset(preset);
-            pass &= !settings.newGameInfantryTurns();
-            settings.infantryTurns = true;
+            pass &= !settings.newGameInfantryTurns() && !settings.newGameVeterancy();
+            settings.factoryQueues = settings.infantryTurns = settings.veterancy = true;
+            settings.productionMenu = Settings::ProductionPopup::Off;
             std::stringstream file;
             settings.write(file);
             auto copy = Settings::read(file);
-            pass &= copy.newGameInfantryTurns() && (lobbyRulesOf(copy) & mp_rules::kInfantryTurns);
+            pass &= copy.newGameInfantryTurns() && copy.newGameVeterancy() && (lobbyRulesOf(copy) & optional) == optional;
             copy.applyPreset(Settings::GraphicsPreset::Original);
-            pass &= !copy.newGameInfantryTurns() && !(lobbyRulesOf(copy) & mp_rules::kInfantryTurns);
+            pass &= !copy.newGameInfantryTurns() && !copy.newGameVeterancy() && !(lobbyRulesOf(copy) & optional);
+            pass &= copy.productionMenu == Settings::ProductionPopup::Off && copy.factoryQueues &&
+                    (lobbyRulesOf(copy) & mp_rules::kFactoryQueues);
             copy.applyPreset(preset);
-            pass &= copy.newGameInfantryTurns();
-            settings.infantryTurns = false;
+            pass &= copy.newGameInfantryTurns() && copy.newGameVeterancy();
+            settings.factoryQueues = settings.infantryTurns = settings.veterancy = false;
         }
-        SDL_Log("mp-selftest: infantry turns through settings.ini and lobby defaults: %s", pass ? "ok" : "FAILED");
+        SDL_Log("mp-selftest: infantry turns, veterancy and factory queues through settings.ini and lobby defaults: %s", pass ? "ok" : "FAILED");
         if (!pass) ++failures;
     }
     // The host's remembered lobby through settings.ini (docs/multiplayer.md section 15): written by Settings::write, read
@@ -2830,7 +3027,8 @@ int runMpSelfTest(const GameData& g) {
         set.credits = 7000;
         set.techLevel = 6;
         set.worms = 3;
-        set.rules = mp_rules::kModernAi | mp_rules::kAttackMove | mp_rules::kFreeHarvester | mp_rules::kInfantryTurns;
+        set.rules = mp_rules::kModernAi | mp_rules::kAttackMove | mp_rules::kFreeHarvester |
+                    mp_rules::kInfantryTurns | mp_rules::kVeterancy | mp_rules::kFactoryQueues;
         set.dayNight = kDayNightDawn;
         std::vector<net::LobbyPlayer> rows(2);
         rows[0].team = 1;
@@ -2838,7 +3036,8 @@ int runMpSelfTest(const GameData& g) {
         Settings out;
         out.mpMode = 0;
         out.mpLobbyVersus = net::encodeLobbyMemory(set, rows);
-        out.mpLobbyMission = "v=1;mission=A4V1.MAP;coop=1;rules=" + std::to_string((1u << 30) | mp_rules::kRallyPoints);
+        // (Bit 30 used to be unknown here; it is "Start positions: Shared" since 0.0.7, and every bit is a rule now.)
+        out.mpLobbyMission = "v=1;mission=A4V1.MAP;coop=1;rules=" + std::to_string(mp_rules::kSharedStarts | mp_rules::kRallyPoints);
         std::stringstream file;
         out.write(file);
         file << "mpLobbyFuture=whatever\n";
@@ -2849,7 +3048,7 @@ int runMpSelfTest(const GameData& g) {
         const bool pass = in.mpLobbyVersus == out.mpLobbyVersus && in.mpLobbyCoop.empty() && m.map == "4PLAY2.MAP" && got.credits == 7000 &&
                           got.techLevel == 6 && got.worms == 3 && got.rules == set.rules && got.dayNight == kDayNightDawn && m.team == 1 &&
                           m.computers.size() == 1 && m.computers[0] == (net::LobbyMemoryAi{2, 6, 2, 2}) && mm.mission == "A4V1.MAP" &&
-                          mis.coopMode == CoopMode::Ally && mis.rules == mp_rules::kRallyPoints;
+                          mis.coopMode == CoopMode::Ally && mis.rules == (mp_rules::kSharedStarts | mp_rules::kRallyPoints);
         SDL_Log("mp-selftest: remembered lobby through settings.ini: %s (%zu bytes)", pass ? "ok" : "FAILED", out.mpLobbyVersus.size());
         if (!pass) ++failures;
     }

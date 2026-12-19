@@ -1109,13 +1109,18 @@ void Effects::updateWeldSparks(const game::World& w, float dt, const Camera& cam
 // renderers skip the particles, the wormsign and dust sprites): the worm's own sand - a hump of sand
 // heaving along over it, furrows of pushed-aside sand settling behind, ripples, dust and grains -
 // a sand burst for each wormsign, and an eruption of sand, the victim's debris and a sand-coloured
-// shockwave round the maw (whose art stays: it is the worm itself). All timed by the simulation's
-// worm (its position and state) and its explosions; nothing is written back.
+// shockwave round the maw. The 3D breach replaces the mouth and carries the victim and its metal.
+// The worm's position, state and explosions time the effects. Nothing is written back.
 void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW, int viewH,
                           bool showShroud) {
     const float vx0 = cam.x - 96, vy0 = cam.y - 96;
     const float vx1 = cam.x + viewW / cam.zoom + 96, vy1 = cam.y + viewH / cam.zoom + 128;
     for (WormLook& k : worms_) k.seen = false;
+    std::size_t active = 0;
+    // The Epic sandworm switch restores the earlier look in 3D. Enhanced
+    // 2D with Modern effects always uses the new moving sand.
+    const bool relief = cardTilt_ < 0 || epicSandworm_;
+    const float lift = cardTilt_ < 0 ? wormsign::Sand::kLift2D : 1.f;
     for (int s = 0; s < int(w.sides().size()); ++s) {
         const auto& side = w.sides()[std::size_t(s)];
         for (int i = side.firstUnit; i >= 0; i = side.nextObject(i)) {
@@ -1143,12 +1148,29 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
                 const int tx = int(wx) >> 5, ty = int(wy) >> 5;
                 return showShroud && w.inBounds(tx, ty) && (w.cell(tx, ty).shroud & 0xF) == 1;
             };
-            k->visible = x >= vx0 && x <= vx1 && y >= vy0 && y <= vy1 &&
+            // The simulation can already be travelling to its next meal.
+            // Keep following its course, but resume the wake only after the dive.
+            const bool surfaced = epicSandworm_ && anchors_ && anchors_->wormSurfaced(s, i);
+            k->visible = !surfaced && x >= vx0 && x <= vx1 && y >= vy0 && y <= vy1 &&
                          !hidden(path.rawX, path.rawY) && !hidden(x, y);
             const float d = std::hypot(path.rawX - oldX, path.rawY - oldY);
             if (!k->visible || !travel || (moved == 0 && d > 0.01f)) k->wake = false;
+            const bool moving = travel && !surfaced;
+            if (dt > 0) k->moving += ((moving ? 1.0f : 0.0f) - k->moving) * std::min(1.0f, dt * (moving ? 5.0f : 1.6f));
+            const bool heaving = relief && k->visible && travel && active < 8;
+            if (heaving) {
+                k->track.advance(x, y, path.heading, dt);
+                const int step = detail() < 0.7f || cam.zoom < 0.8f ? 4 : cam.zoom >= 4 ? 1 : 2;
+                k->slopes.build(w, showShroud, k->track, k->moving, time_, k->seed, step);
+            } else {
+                k->track = {};
+                if (relief && active < 8 && (k->visible || surfaced))
+                    k->slopes.settle(w, showShroud, dt);
+                else
+                    k->slopes.heights.clear();
+            }
+            if (!k->slopes.heights.empty()) ++active;
             if (dt <= 0) continue;
-            k->moving += ((travel ? 1.0f : 0.0f) - k->moving) * std::min(1.0f, dt * (travel ? 5.0f : 1.6f));
             // A swallow (state 28 with the 50-tick countdown): the sand churns over it for a while.
             if (u.state == game::UnitState::Eating && u.animDelay > 40 && k->churn <= 0) k->churn = 2.6f;
             k->churn = std::max(0.0f, k->churn - dt);
@@ -1180,7 +1202,7 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
                 k->trailAcc += d;
                 while (k->trailAcc >= 6) {
                     k->trailAcc -= 6;
-                    addScorch(k->wakeX, k->wakeY, rnd(22, 28), rnd(4.0f, 5.0f), 5, 1.0f, sand);
+                    addScorch(k->wakeX, k->wakeY, rnd(22, 28), rnd(4.0f, 5.0f), 5, heaving ? 0.54f : 1.0f, sand);
                     if (!scorch_.empty()) scorch_.back().rot = k->wakeAngle;
                     const float t = 1 - k->trailAcc / d;
                     k->wakeX = lastX + (x - lastX) * t;
@@ -1195,6 +1217,45 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
                     addScorch(x + hx * 4, y + hy * 3, rnd(46, 64), 1.3f, 7, 0.25f, sand);
                 }
             }
+            // Break the leading edge into wind-blown fans. Each grain leaves
+            // from the actual slope, then continues independently as the crest
+            // moves on. Keep this randomness separate from the event stream.
+            if (heaving) {
+                k->slide += dt * (98 + 39 * std::sin(2.7f * time_ + float(k->seed & 63))) * ld * k->moving;
+                while (k->slide >= 1) {
+                    k->slide -= 1;
+                    const auto id = k->seed + (++k->spill) * 193u;
+                    auto r = [id](unsigned n) { return hashf(id, n); };
+                    const bool veil = k->spill % 4 == 0;
+                    const float angle = (r(1) - 0.5f) * 3.9f;
+                    const float side = std::sin(angle), forward = std::cos(angle);
+                    const float width = 8 + 10 * r(2);
+                    const float along = 12 * forward - 5 * r(3);
+                    Particle p{};
+                    p.x = x + hx * along - hy * side * width;
+                    p.y = y + hy * along + hx * side * width;
+                    const float h = k->slopes.height(p.x, p.y);
+                    if (h < 0.8f) continue;
+                    p.z = h * lift + 0.69f;
+                    const float speed = (veil ? 7 : 18) + 10 * r(4);
+                    p.vx = (hx * forward - hy * side) * speed + kWindX * 0.52f;
+                    p.vy = (hy * forward + hx * side) * speed;
+                    p.vz = veil ? 4 + 8 * r(5) : 14 + 31 * r(5);
+                    p.gravity = veil ? -13 : -179;
+                    p.rot = angle + r(6) * kPi;
+                    p.vrot = (r(7) - 0.5f) * (veil ? 1.5f : 16);
+                    p.drag = veil ? 0.97f : 0.32f;
+                    p.life = veil ? 0.7f + 0.53f * r(8) : 0.32f + 0.15f * r(8);
+                    p.size0 = veil ? 5 + 6 * r(9) : 0.68f + 1.15f * r(9);
+                    p.size1 = veil ? 16 + 12 * r(10) : 0.52f;
+                    const auto tint = veil ? lerpColour(light, dust, r(11)) : lerpColour(dark, light, r(11));
+                    p.c0 = withAlpha(tint, veil ? int(91 + 62 * r(12)) : 245);
+                    p.c1 = withAlpha(tint, 0);
+                    p.tex = veil ? kSmoke : kDebris;
+                    p.blend = Blend::Alpha;
+                    add(p);
+                }
+            }
             // Dust and grains while it travels (and churning where it ate).
             const float rate = travel ? 1.0f : k->churn > 0 ? 0.7f * std::min(1.0f, k->churn) : 0.0f;
             if (rate <= 0) continue;
@@ -1205,7 +1266,7 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
                 const float a = rnd(0, 2 * kPi), r = rnd(4, 12);
                 p.x = x + std::cos(a) * r - rx * rnd(0, 10);
                 p.y = y + std::sin(a) * r * 0.8f - ry * rnd(0, 8);
-                p.z = rnd(0, 3);
+                p.z = rnd(0, 3) + lift * k->slopes.height(p.x, p.y);
                 p.vx = std::cos(a) * rnd(4, 12) + kWindX * 0.6f;
                 p.vy = std::sin(a) * rnd(3, 8);
                 p.vz = rnd(4, 12);
@@ -1228,7 +1289,7 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
                 const float a = rnd(0, 2 * kPi), sp = rnd(10, 34);
                 g.x = x + std::cos(a) * rnd(2, 9);
                 g.y = y + std::sin(a) * rnd(2, 7);
-                g.z = rnd(1, 4);
+                g.z = rnd(1, 4) + lift * k->slopes.height(g.x, g.y);
                 g.vx = std::cos(a) * sp + hx * 8;
                 g.vy = std::sin(a) * sp * 0.75f + hy * 6;
                 g.vz = rnd(30, 75);
@@ -1248,7 +1309,7 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
     }
     for (std::size_t i = 0; i < worms_.size();) {
         if (!worms_[i].seen) {
-            worms_[i] = worms_.back();
+            if (i + 1 < worms_.size()) worms_[i] = std::move(worms_.back());
             worms_.pop_back();
         } else {
             ++i;
@@ -1256,11 +1317,17 @@ void Effects::updateWorms(const game::World& w, const TileAtlas& atlas, float dt
     }
 }
 
+float Effects::sandLift(float x, float y) const {
+    float h = 0;
+    forWormSand([&](const wormsign::Sand& bank) { h = std::max(h, bank.height(x, y)); });
+    return cardTilt_ < 0 ? wormsign::Sand::kLift2D * h : h;
+}
+
 // Irregular, overlapping crests of sand over the travelling worm. The last part of
 // the bank curls off either side of the wave into the settling furrows.
 void Effects::wormMarks() {
     for (const WormLook& k : worms_) {
-        if (!k.visible || k.moving < 0.02f || !k.sand) continue;
+        if (!k.visible || !k.slopes.heights.empty() || k.moving < 0.02f || !k.sand) continue;
         const auto& path = k.course;
         const float m = k.moving;
         const float swell = 1 + 0.08f * std::sin(time_ * 5.3f + float(k.seed & 255));
@@ -1283,12 +1350,14 @@ void Effects::wormMarks() {
     // The light follows the channel's current. On the sand the contacts persist briefly
     // between pulses, with one much smaller, bright spot exactly where the leader lands.
     for (const auto& a : wormArcs_) {
+        if (a.sparks) continue;
         const float e = wormsign::current(a.age / a.life);
         marks_.push_back({a.x, a.y, 32, 18, a.heading, kGlow, Blend::Alpha, rgba(43, 82, 242, int(95 * e))});
         marks_.push_back({a.x, a.y, 15, 11, a.heading, kGlow, Blend::Add, rgba(34, 117, 230, int(120 * e))});
     }
     for (const auto& c : wormChannels_) {
-        if (c.arrival <= 0) continue;
+        // The small contacts glow on the raised bank itself, in updateWormArcs.
+        if (c.arrival <= 0 || cardTilt_ < 0 || epicSandworm_) continue;
         // Low arcs shed a little light along the furrow. Raised sections stay clear of the sand.
         for (int j = 0; j < c.n; j += 4) {
             const auto& p = c.p[j];
@@ -1312,6 +1381,7 @@ void Effects::spawnWormSign(const game::World& w, const TileAtlas& atlas, float 
     float nearest = 8;
     for (const WormLook& k : worms_) {
         const float d = std::hypot(k.course.rawX - x, k.course.rawY - y);
+        if (d < 8 && epicSandworm_ && anchors_ && anchors_->wormSurfaced(k.side, k.index)) return;
         if (!k.visible || d >= nearest) continue;
         source = &k.course;
         nearest = d;
@@ -1328,7 +1398,7 @@ void Effects::spawnWormSign(const game::World& w, const TileAtlas& atlas, float 
         const float a = rnd(0, 2 * kPi), sp = rnd(8, 30);
         p.x = x + std::cos(a) * 3;
         p.y = y + std::sin(a) * 2;
-        p.z = rnd(0, 4);
+        p.z = rnd(0, 4) + sandLift(p.x, p.y);
         p.vx = std::cos(a) * sp;
         p.vy = std::sin(a) * sp * 0.7f;
         p.vz = rnd(60, 135);
@@ -1350,7 +1420,7 @@ void Effects::spawnWormSign(const game::World& w, const TileAtlas& atlas, float 
         const float a = rnd(0, 2 * kPi), sp = rnd(20, 70);
         g.x = x;
         g.y = y;
-        g.z = rnd(2, 6);
+        g.z = rnd(2, 6) + sandLift(g.x, g.y);
         g.vx = std::cos(a) * sp;
         g.vy = std::sin(a) * sp * 0.75f;
         g.vz = rnd(60, 130);
@@ -1370,7 +1440,7 @@ void Effects::spawnWormSign(const game::World& w, const TileAtlas& atlas, float 
         Particle d{};
         d.x = x + rnd(-8, 8);
         d.y = y + rnd(-6, 6);
-        d.z = rnd(1, 5);
+        d.z = rnd(1, 5) + sandLift(d.x, d.y);
         d.vx = rnd(-8, 8) + kWindX;
         d.vy = rnd(-5, 5);
         d.vz = rnd(4, 12);
@@ -1397,7 +1467,8 @@ void Effects::spawnWormArc(float x, float y) {
     wormsign::Discharge a;
     a.x = x;
     a.y = y;
-    a.life = rnd(0.58f, 0.72f);
+    a.sparks = cardTilt_ < 0 || epicSandworm_;
+    a.life = a.sparks ? rnd(0.46f, 0.56f) : rnd(0.58f, 0.72f);
     a.seed = std::uint32_t(rnd() * 16777215.0f) * 2654435761u + 0x51ED27u;
     a.detail = load() > 0.65f;
     float nearest = 35;
@@ -1408,7 +1479,7 @@ void Effects::spawnWormArc(float x, float y) {
         nearest = d;
     }
     wormArcs_.push_back(a);
-    addFlash(x, y - 4, 4, 90, rgba(45, 122, 255, 130), a.life * 0.85f, 0.058f);
+    if (!a.sparks) addFlash(x, y - 4, 4, 90, rgba(45, 122, 255, 130), a.life * 0.85f, 0.058f);
 }
 
 void Effects::updateWormArcs(float dt) {
@@ -1423,37 +1494,54 @@ void Effects::updateWormArcs(float dt) {
             continue;
         }
         const std::size_t first = wormChannels_.size();
-        wormsign::trace(a, [&](const wormsign::Channel& c) {
-            wormChannels_.push_back(c);
+        wormsign::trace(a, [&](const wormsign::Channel& raw) {
+            auto& c = wormChannels_.emplace_back(raw);
+            if (a.sparks)
+                for (int j = 0; j <= c.n; ++j) c.p[j].z += sandLift(c.p[j].x, c.p[j].y);
             if (c.arrival <= 0) return;
-            if (wormChannels_.size() == first + 1) {
+            if (a.sparks || wormChannels_.size() == first + 1) {
                 // A single hot contact in the dust covers the open ends of the ribbons.
                 const auto& p = c.p[0];
                 Particle core{};
                 core.x = p.x;
                 core.y = p.y;
                 core.z = p.z;
-                core.size0 = core.size1 = 10 + 7 * p.light;
                 core.life = 1;
+                if (a.sparks) {
+                    // A saturated fringe stays blue in full sun. The thin
+                    // additive glint on top can bloom even against dark spice.
+                    core.tex = kGlow;
+                    core.blend = Blend::Glow;
+                    core.c0 = core.c1 = rgba(11, 76, 254, int(195 * p.light));
+                    core.size0 = core.size1 = 6.2f + 3.8f * p.light;
+                    beams_.push_back(core);
+                }
+                core.size0 = core.size1 = a.sparks ? 2.8f + 2.75f * p.light : 10 + 7 * p.light;
                 core.tex = kSpark;
                 core.blend = Blend::Add;
-                core.c0 = core.c1 = rgba(125, 196, 255, int(206 * p.light));
+                core.c0 = core.c1 = a.sparks ? rgba(205, 243, 255, int(240 * p.light))
+                                           : rgba(125, 196, 255, int(206 * p.light));
                 beams_.push_back(core);
             }
             const auto& end = c.p[c.n];
             // Only emit on crossing the arrival time. A pause can rebuild the ribbon
             // but must never add a second shower or another light.
             if (last < c.arrival && a.age >= c.arrival) {
-                addFlash(end.x, end.y - 1, 1, 29, rgba(64, 144, 255, 114), 0.18f, 0.016f);
+                if (a.sparks) {
+                    const auto& root = c.p[0];
+                    addFlash(root.x, root.y - root.z, root.z, 30, rgba(34, 109, 255, 156), 0.142f, 0.015f);
+                } else {
+                    addFlash(end.x, end.y - 1, 1, 29, rgba(64, 144, 255, 114), 0.18f, 0.016f);
+                }
                 // The electrical contact kicks a fine fan of grains along the sand.
                 // Those at the crest trail behind the moving ridge.
                 const float angle = std::atan2(end.y - c.p[0].y, end.x - c.p[0].x);
-                const int grains = int(9 * load());
+                const int grains = int((a.sparks ? 6 : 9) * load());
                 for (int j = 0; j < grains; ++j) {
                     const bool tip = j % 2 == 0;
                     const auto& origin = tip ? end : c.p[0];
                     const float an = (tip ? angle : a.heading + kPi) + rnd(-1.1f, 1.1f);
-                    const float sp = rnd(37, 97);
+                    const float sp = a.sparks ? rnd(21, 64) : rnd(37, 97);
                     Particle s{};
                     s.x = origin.x;
                     s.y = origin.y;
@@ -1466,10 +1554,16 @@ void Effects::updateWormArcs(float dt) {
                     s.life = rnd(0.18f, 0.34f);
                     s.size0 = rnd(1.7f, 2.45f);
                     s.size1 = 0.45f;
-                    s.c0 = j & 2 ? rgba(156, 229, 255, 255) : rgba(250, 252, 255, 255);
+                    if (a.sparks && (j & 2)) {
+                        s.size0 *= 1.43f;
+                        s.c0 = rgba(36, 152, 255, 255);
+                        s.blend = Blend::Glow;
+                    } else {
+                        s.c0 = j & 2 ? rgba(156, 229, 255, 255) : rgba(250, 252, 255, 255);
+                        s.blend = Blend::Add;
+                    }
                     s.c1 = rgba(61, 126, 255, 0);
                     s.tex = kStreak;
-                    s.blend = Blend::Add;
                     s.streak = true;
                     add(s);
                 }
@@ -1533,7 +1627,9 @@ void Effects::spawnWormStrike(const game::World& w, const TileAtlas& atlas, floa
         c.fx = kFxLateFade | (rnd() < 0.3f ? kFxLandDust : 0);
         add(c);
     }
-    for (int i = 0; i < 7; ++i) {  // the victim's metal, torn off and flung
+    // The 3D breach breaks up the victim in the air. Don't also scatter metal
+    // at ground level before it has risen, especially for a swallowed thumper.
+    for (int i = 0; i < (epicSandworm_ ? 0 : 7); ++i) {  // the victim's metal, torn off and flung
         Particle m{};
         const float a = rnd(0, 2 * kPi), sp = rnd(25, 80);
         m.x = x;

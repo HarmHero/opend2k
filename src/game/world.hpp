@@ -29,8 +29,10 @@
 #include "formats/vars.hpp"
 #include "game/ai.hpp"
 #include "game/coop.hpp"
+#include "game/coord_rules.hpp"
 #include "game/pathfind.hpp"
 #include "game/random.hpp"
+#include "game/veterancy.hpp"
 
 #include <array>
 #include <memory>
@@ -214,6 +216,8 @@ constexpr int kBattleFieldWidth = 480, kBattleFieldHeight = 380;
 // Production progress runs 0..kBuildDone (0x5a00) for buildings, units and upgrades.
 constexpr int kBuildDone = 0x5a00;
 
+enum class RepairGroup { Buildings, Vehicles };
+
 enum class UnitState : std::int32_t {
     Dummy = 0, None = 1, Idle = 2, Guarding = 3, AttackingUnit = 4, AttackingBuilding = 5,
     AttackingTile = 6, Moving = 7, LeavingBuilding = 8, MovingAway = 9, AttackingTileOnRoute = 10,
@@ -237,7 +241,7 @@ struct ModernMotion {
     std::int32_t lastX = 0, lastY = 0;  // position after the last modern step (moved by someone else = restart)
     std::int32_t goalX = 0, goalY = 0;  // 16.16 px: end of the current plan (centre of the goal tile)
     std::int16_t goalTileX = -1, goalTileY = -1;  // the target tile the plan was made for (-1 = no plan)
-    std::array<std::uint8_t, kModernWaypoints> wpX{}, wpY{};  // corner tiles of the string-pulled path
+    std::array<std::uint16_t, kModernWaypoints> wpX{}, wpY{};  // corner tiles of the string-pulled path (16 bits: large maps; the save keeps the low bytes in place, the high bytes in the LRGE tail)
     std::uint8_t wpCount = 0, wpIndex = 0;
     std::uint16_t stall = 0;    // ticks stopped short of the goal by another unit
     std::uint16_t repath = 0;   // ticks before a changed target may be re-planned
@@ -296,7 +300,9 @@ struct Unit {
     int facingTurret = 0, facingTurretTarget = 0;  // +0x55/+0x56
     int refineryIndex = kNoIndex;               // +0x58
     int repairPadIndex = kNoIndex;              // +0x5A
-    std::array<std::uint8_t, kRouteLength> routeX{}, routeY{};  // +0x5C/+0x68, stored reversed
+    // +0x5C/+0x68, stored reversed. Bytes in the original; 16 bits here for maps above 255 (the save keeps the low
+    // bytes in place and the high bytes in the large-map tail, docs/large-maps.md).
+    std::array<std::uint16_t, kRouteLength> routeX{}, routeY{};
     int routeSteps = 0;                         // +0x74
     int routeMode = 0;                          // +0x75 0..3
     int routeTotalSteps = 0;                    // +0x76 (u16)
@@ -313,6 +319,8 @@ struct Unit {
     // tail (v12); 0 after loading a single-player save or an older one (nothing in single player reads it).
     std::uint32_t bornTick = 0;
     ModernMotion mm;  // not original: Modern movement only (see ModernMotion)
+    std::uint32_t promotionTick = 0;  // brief local cue, cleared on load
+    std::uint64_t experience = 0;     // value destroyed, only in the optional v27 tail
 
     int tileX() const { return fixToTile(posX); }
     int tileY() const { return fixToTile(posY); }
@@ -375,6 +383,8 @@ struct Bullet {
     int animFrame = 0;             // +0x44 frame of projectile art
     int dir = 0, prevDir = 0;      // +0x45/+0x46 homing direction in projectile-art steps
     std::uint8_t tag = 0;          // community event system Tag (mission_ext.cpp)
+    // Snapshot when launched. Promotion or loss of the source has no effect in flight.
+    std::uint8_t damageBonus = 0, rangeBonus = 0;
 };
 
 // The Explosion object (animation; also muzzle flashes, smoke, debris puffs).
@@ -407,13 +417,24 @@ struct ProductionSlot {
 // Side::autoQueue lists the runs in click order (a type may have several runs: a, b, a builds a, b, a;
 // GitHub issue #24); the runs of one factory group (unit prereq1BuildingGroup, the original's
 // one-unit-per-group rule) form that factory's queue. `remaining` counts units not yet started
-// (the one in the group's ProductionSlot is not included); kAutoInfinite = build forever (then the
-// type's only run).
+// (the one in the group's ProductionSlot is not included). The original extended-queue
+// toggle replaces a type's runs. Each cycle click adds a separate recurring turn.
 inline constexpr int kAutoInfinite = -1;
+inline constexpr int kAutoCycle = -2;
+inline constexpr int kAutoServing = -3;  // this turn's unit is on the factory floor
 inline constexpr int kAutoMaxCount = 99;
 struct AutoBuildEntry {
     int type = -1;
     int remaining = 0;
+    bool repeating() const { return remaining == kAutoInfinite || remaining == kAutoCycle || remaining == kAutoServing; }
+};
+
+// One active line per producing building, sorted by building slot. Only
+// non-empty lines exist. Palaces always retain their own shared slots.
+struct FactoryQueue {
+    int factory = kNoIndex;
+    ProductionSlot head;
+    std::vector<AutoBuildEntry> runs;
 };
 
 // Carryall pickup queue entry (CSide +0x2660c, stride 0x14, 32 entries; CSide__AddToQueue 0x46cd00).
@@ -441,6 +462,7 @@ struct Delivery {
     // Not original (cheat reinforcements): map edge the carryall enters from, 0 north, 1 east,
     // 2 south, 3 west; -1 = the nearest edge to the drop tile (Carryall_GetEntryPoint).
     std::int8_t entryEdge = -1;
+    bool veteranDrop = false;  // the Emperor's palace squad, distinct from scripted reinforcements
 };
 
 // Pool links of one CSide slot (+0x7C next, +0x80 prev, +0x90 kind).
@@ -532,7 +554,7 @@ struct Side {
 // Cells holding an active record have cell_flags::kCrate. Renderer: draw active records at
 // (x, y); `image` is the frame offset of the crate art (spice blooms 4..7 as they grow).
 struct Crate {
-    std::uint8_t x = 0, y = 0;    // +0/+1 tile
+    std::uint16_t x = 0, y = 0;   // +0/+1 tile (bytes in the original; 16 bits for maps above 255)
     std::uint8_t type = 0;        // +2: 0 cash, 1 explosion, 2 reveal map, 3 shroud map, 4 units,
                                   //     5 stealth; 7..10 spice bloom stages (7 = new, 10 = ripe)
     bool active = false;          // +3
@@ -617,6 +639,10 @@ struct Rules {
     const std::vector<std::uint8_t>* circles = nullptr;
     const RulesExt* ext = nullptr;  // null = the defaults (vanilla behaviour)
     bool unlimitedObjects = false;  // "Unit limit: Unlimited" (not original), see kMaxObjectsUnlimited
+    // "Concrete: Not needed" (not original; World::noBuildingDecay): known before the map objects spawn, so the
+    // mission / skirmish start lays no concrete and its buildings start at full health. Not saved (the World's
+    // noBuildingDecay_ is); multiplayer takes the lobby bit instead (setMpRules).
+    bool concreteNotNeeded = false;
 };
 
 // --- Economy / production API types (see production.cpp and re/notes/economy.md) ---
@@ -654,6 +680,7 @@ struct QueueState {
     int cost = 0;         // full cost
     bool onHold = false;
     bool ready = false;   // progress == kBuildDone (buildings: ready to place)
+    int factory = kNoIndex;  // independent producer, or the shared queue
 };
 // Extended unit queue state of one unit type (not original): count = units still to build
 // including the one in production; infinite = repeats forever.
@@ -661,6 +688,7 @@ struct AutoQueueState {
     int count = 0;
     bool infinite = false;
     int position = -1;  // order among the queued types of its factory group (0 = next/current), -1 none
+    int repeats = 0;    // number of turns in each cycle, including the current turn
 };
 
 // A sound the original would play this tick; src/game has no audio, the frontend plays them
@@ -690,6 +718,7 @@ struct SoundEvent {
     // until its factory's whole order is done ("Unit ready announcement: When the order is complete",
     // World::unitOrderComplete). -1 = any other event.
     int unitType = -1;
+    int factory = kNoIndex;  // independent production order, if any
 };
 
 // A shot (render-only output, not part of the model state): every bullet ModelAddBullet
@@ -703,6 +732,15 @@ struct ShotEvent {
     int srcX = 0, srcY = 0, dstX = 0, dstY = 0;  // pixels
 };
 constexpr std::uint32_t kShotEventTicks = 16;
+
+// A swallow is instantaneous. Like ShotEvent this short log bridges frames that straddle several
+// ticks. Keep the pose by value before the unit changes state or its pool slot is reused.
+struct WormMeal {
+    std::uint32_t tick;
+    int wormSide, wormIndex, x, y, facing;
+    Unit victim;
+    int maw = -1;  // slot of this meal's original mouth animation, if allocated
+};
 
 // Mission outcome for the local player (gWin / gLose).
 enum class GameEnd { None, Won, Lost };
@@ -747,7 +785,7 @@ namespace mp_rules {
 inline constexpr std::uint32_t kModernMovement = 1u << 0;   // "Unit movement: Modern"
 inline constexpr std::uint32_t kUnlimitedUnits = 1u << 1;   // "Unit limit" (Rules::unlimitedObjects, at construction)
 inline constexpr std::uint32_t kRallyPoints = 1u << 2;      // factory rally points (SetRallyPoint orders)
-inline constexpr std::uint32_t kExtendedQueue = 1u << 3;    // extended unit queue (AutoAdd / AutoInfinite / AutoRemove)
+inline constexpr std::uint32_t kExtendedQueue = 1u << 3;    // unit orders and Construction Yard backlog
 inline constexpr std::uint32_t kAttackMove = 1u << 4;       // attack-move orders
 inline constexpr std::uint32_t kUnlimitedOrders = 1u << 5;  // "Order limit": all selected units (else 64 as the original)
 inline constexpr std::uint32_t kTacticalPause = 1u << 6;    // pause requests (frontend / network layer)
@@ -759,16 +797,21 @@ inline constexpr std::uint32_t kWallRepair = 1u << 10;      // "Wall repair" (Wo
 // kStarportLimits (0 = 6, the original, so a lobby without the rule keeps rules == 0 there).
 inline constexpr int kStarportLimitShift = 11;
 inline constexpr std::uint32_t kStarportLimitMask = 7u << kStarportLimitShift;
-inline constexpr int kStarportLimits[5] = {6, 10, 15, 20, 0};  // 0 = Unlimited (World::starportOrderCap)
-// The limit a rules word carries (6 / 10 / 15 / 20 / 0 = Unlimited; an unknown index reads as the original 6).
+// "6 per starport" (0.0.7; builds on Duke Falcon's request, forum.dune2k.com; World::starportOrderCap(side)): index 5,
+// the limit value kStarportPerStarport (255: one byte in the saves).
+inline constexpr int kStarportPerStarport = 255;
+inline constexpr int kStarportLimitCount = 6;
+inline constexpr int kStarportLimits[kStarportLimitCount] = {6, 10, 15, 20, 0, kStarportPerStarport};  // 0 = Unlimited
+// The limit a rules word carries (6 / 10 / 15 / 20 / 0 = Unlimited / 255 = 6 per starport; an unknown index reads as
+// the original 6).
 constexpr int starportLimitOf(std::uint32_t rules) {
     const std::uint32_t i = (rules & kStarportLimitMask) >> kStarportLimitShift;
-    return i < 5 ? kStarportLimits[i] : 6;
+    return i < kStarportLimitCount ? kStarportLimits[i] : 6;
 }
 // The rules word with that limit (any other value -> 6).
 constexpr std::uint32_t withStarportLimit(std::uint32_t rules, int limit) {
     std::uint32_t i = 0;
-    for (std::uint32_t k = 0; k < 5; ++k)
+    for (std::uint32_t k = 0; k < kStarportLimitCount; ++k)
         if (kStarportLimits[k] == limit) i = k;
     return (rules & ~kStarportLimitMask) | (i << kStarportLimitShift);
 }
@@ -807,12 +850,55 @@ constexpr std::uint32_t withTransfers(std::uint32_t rules, int level) {
     return (rules & ~kTransfersMask) | (v << kTransfersShift);
 }
 inline constexpr std::uint32_t kInfantryTurns = 1u << 21;  // start moving while turning on foot
-// Every bit this build knows (bits 0..21). A rules word from elsewhere (a remembered lobby in settings.ini, written
+inline constexpr std::uint32_t kVeterancy = 1u << 22;
+inline constexpr std::uint32_t kFactoryQueues = 1u << 23;
+// "Concrete: Not needed" (first "Building decay: Off"; Slon, Discord; World::noBuildingDecay): full health without concrete,
+// no decay, no concrete in the build lists, none laid automatically.
+inline constexpr std::uint32_t kNoBuildingDecay = 1u << 24;
+// "Firing on the move: On" (Slon, Discord; World::fireOnTheMove): turreted vehicles fire while driving.
+inline constexpr std::uint32_t kFireOnTheMove = 1u << 25;
+// "Build speed" (DaveKing12345, GitHub #86; World::buildSpeedPercent): a 2-bit value in bits 26..27, the index into
+// kBuildSpeeds (0 = Original 100 %, so a lobby without the rule keeps rules == 0 there).
+inline constexpr int kBuildSpeedShift = 26;
+inline constexpr std::uint32_t kBuildSpeedMask = 3u << kBuildSpeedShift;
+inline constexpr int kBuildSpeeds[4] = {100, 150, 200, 300};  // percent of the original production speed
+constexpr int buildSpeedOf(std::uint32_t rules) { return kBuildSpeeds[(rules & kBuildSpeedMask) >> kBuildSpeedShift]; }
+// The rules word with that build speed (a percent; any other value -> Original 100).
+constexpr std::uint32_t withBuildSpeed(std::uint32_t rules, int percent) {
+    std::uint32_t i = 0;
+    for (std::uint32_t k = 0; k < 4; ++k)
+        if (kBuildSpeeds[k] == percent) i = k;
+    return (rules & ~kBuildSpeedMask) | (i << kBuildSpeedShift);
+}
+// "Multiplayer-only units: Off" (DaveKing12345, GitHub #88; World::noMpOnlyUnits): skirmish / multiplayer sidebars
+// leave out the templates the original only gives outside the campaign (Thumper, Grenadier, Stealth Raider, MP Sardaukar).
+inline constexpr std::uint32_t kNoMpOnlyUnits = 1u << 28;
+// "Idle harvesters: Back to work" (MrChaser and strategyfun, YouTube co-op stream 2026-12-14; World::idleHarvesters).
+inline constexpr std::uint32_t kIdleHarvesters = 1u << 29;
+// "Start positions: Shared" (Pirate667, Discord #suggestions; SkirmishSetup::sharedStarts): several armies may begin on
+// one start position (lobby picks may repeat; every army without a pick begins on one random start).
+inline constexpr std::uint32_t kSharedStarts = 1u << 30;
+// "Fog of war: On" (Mihail, Discord; snowgoos and strategyfun, YouTube co-op stream; game/fog.hpp, docs/fog-of-war.md).
+// Presentation and picking only (the simulation never reads it), but the host sets it for every player. The lobby's
+// default: on in versus, off in co-op.
+inline constexpr std::uint32_t kFogOfWar = 1u << 31;
+// Every bit this build knows (bits 0..31). A rules word from elsewhere (a remembered lobby in settings.ini, written
 // by another build) keeps only these: a bit this build does not know is dropped (knownRules).
-inline constexpr std::uint32_t kKnownRulesMask = (1u << 22) - 1;
+inline constexpr std::uint32_t kKnownRulesMask = 0xFFFFFFFFu;
 constexpr std::uint32_t knownRules(std::uint32_t rules) { return rules & kKnownRulesMask; }
 // (Cheats have no bit: always off in multiplayer - cheat orders are dropped.)
 }  // namespace mp_rules
+
+// The second rules word (not original; MpStart::rules2, net::LobbySettings::rules2): every bit of the first one is in
+// use. A rule here reaches the simulation through GameStart / the World setter like the 0.0.7 rules (World::setMpRules
+// and MpState never see this word), and is saved by its own world tail.
+namespace mp_rules2 {
+// "Building placement: Push infantry" (disorderforever-cmd, GitHub #90; World::pushInfantry).
+inline constexpr std::uint32_t kPushInfantry = 1u << 0;
+// Every bit this build knows; a word from elsewhere (a remembered lobby, another build) keeps only these.
+inline constexpr std::uint32_t kKnownRules2Mask = kPushInfantry;
+constexpr std::uint32_t knownRules2(std::uint32_t rules) { return rules & kKnownRules2Mask; }
+}  // namespace mp_rules2
 
 // The houses a skirmish / multiplayer player (human or computer) may play: the original's three, plus the Emperor
 // (house 3, not original; docs/play-as.md "The Emperor in skirmish"): the Harkonnen tree with the Imperial yard and
@@ -865,6 +951,19 @@ struct SkirmishSetup {
     // "Enemy strength" (mp_rules::enemyStrengthOf(mpRules)) scales the computer players at the start
     // (World::coopScaleEnemies). False = versus / single player: no scaling.
     bool coopSkirmish = false;
+    // "Start positions: Shared" (not original; Pirate667, Discord #suggestions, ROADMAP 0.0.7; also
+    // mp_rules::kSharedStarts in `mpRules`): a start picked in the lobby may hold several armies, and every army
+    // without a pick begins on ONE random start (a brawl from the first second). False = the original: one army per
+    // start, the others as far apart as possible. A setup rule: it only changes the spawn (spawn.cpp).
+    bool sharedStarts = false;
+    // Explicit locations use the row-major order of the map flags. The local
+    // player is separate from humans so a solo match stays single-player.
+    int playerSpawn = -1;
+    std::vector<int> aiSpawns, aiCredits;  // -1 / missing = automatic or the difficulty's starting funds
+    // "Ready bases" (not original; docs/map-generator.md, game/start_kit.hpp; the owner 2026-12-18): 0 none (the MCV), 1 Outpost,
+    // 2 Base, 3 Full base. Every start (human and computer) gets the kit laid out from its start position instead of the MCV;
+    // the starting units still arrive. A setup rule: it only changes the spawn (save meta + protocol when the lobby field lands).
+    int readyBases = 0;
 };
 
 // --- Cheats (cheats.cpp; not original). Per-side build availability override of one
@@ -918,6 +1017,18 @@ struct AttackMove {
     int leashX = 0, leashY = 0;
 };
 
+// Shift-queued order (not original; order_queue.cpp): one step of a unit's order list, run when the unit
+// has finished what it was doing. The steps of one unit keep their order in World::orderQueue_ (the
+// first entry of a unit is its next step). `type` guards against a reused slot; `kind` is a
+// World::Order::Kind (Move, AttackUnit, AttackBuilding, AttackTile, AttackMove, Guard, DockRefinery,
+// RepairUnit, Deploy).
+struct QueuedOrder {
+    int side = 0, unit = kNoIndex, type = 0;
+    int kind = 0;
+    int x = 0, y = 0;
+    int targetSide = 0, targetIndex = kNoIndex;
+};
+
 // "AI: Modern" (not original; ai_modern.cpp, re/notes/ai.md "Modern AI"): the attack army of one computer side.
 // Its units sit in one CAI group (`group`, task 0, skipped by MonitorGroups). Phases: 0 none (no target), 1 gather
 // in rows at the home rally point, 2 march in legs (rally -> staging point outside the target's turret range, where
@@ -942,6 +1053,29 @@ struct ModernAiArmy {
     std::uint8_t ignoreHarvesters = 0;        // this wave walks past harvesters (game RNG at launch)
     std::int32_t wpX = 0, wpY = 0;            // (v16) current march waypoint (tile), phases 2 / 5
     std::uint32_t stageTick = 0;              // (v16) when the staging point last moved (threat avoidance cool-down)
+    // (0.0.7; save version: kModernAi007Version) flank attacks, growing / committed waves, home defence, allied
+    // waves, harvester raids, "AI: Scale to player" (re/notes/ai.md §8).
+    std::int32_t fallbacks = 0;               // waves in a row that fell back (the next grows, then commits)
+    std::uint8_t committed = 0;               // this wave turns back only after losing 70 % (and outweighed)
+    std::uint8_t flanks = 0;                  // 0 = one group; 2 / 3 = flank groups (flank 0 = `group`, the rest `flank`)
+    std::uint8_t flankDone = 0;               // bit per flank: at the end of its march (phase 2: its staging point)
+    std::uint8_t stageReady = 0;              // phase 4: this wave is ready to attack (allied waves wait for each other)
+    std::uint8_t scaleToPlayer = 0;           // "AI: Scale to player" (GitHub #90): wave size / pace from the enemy's
+    std::int32_t ready = 0;                   // phase 1: members on their rally slots (allied waves add theirs up)
+    std::uint32_t launchTick = 0;             // when the current wave launched (allies launch with their leader)
+    std::int32_t resumePhase = 0;             // home defence (phase 6): the phase to go back to (1 or a regroup)
+    std::uint32_t defendTick = 0;             // home defence: when attackers were last seen at the base
+    std::int32_t raidGroup = -1;              // Hard: harvester raid (CAI group), -1 = none
+    std::uint32_t raidTick = 0;               // when the last raid began
+    std::int32_t flankWaves = 0;              // statistics: waves that split into flanks
+    std::int32_t defences = 0;                // statistics: times the army turned back to defend the base
+    struct Flank {                            // flank 1 / 2 (flank 0 uses group / stageX / wpX / legTick above)
+        std::int32_t group = -1;              // CAI group
+        std::int32_t stageX = 0, stageY = 0;  // its staging point
+        std::int32_t wpX = 0, wpY = 0;        // its march waypoint
+        std::uint32_t legTick = 0;
+    };
+    std::array<Flank, 2> flank{};
 };
 
 // What a smart order (World::smartOrder) did.
@@ -982,6 +1116,8 @@ public:
 
     int width() const { return width_; }
     int height() const { return height_; }
+    // Large maps (game/coord_rules.hpp): how coordinate narrowings behave on this map; derived from the size.
+    CoordRules coords() const { return CoordRules{coordModeFor(width_, height_)}; }
     // The original's flat y*width+x index (x = -1 / width still reach the row before / after, as there). An index
     // outside the map array (only from corrupt data: a crafted mission, save or rules file) reaches a scratch cell
     // instead of memory past the array: it reads as an empty cell and absorbs writes.
@@ -1100,7 +1236,7 @@ public:
     // x1.25, the build rate intervals x3/4 and attack strength +15 %; Hard co-op (every mode): credits x1.75, the
     // intervals x1/2, attack strength +30 %. Co-op and Hard co-op also copy the hostile sides' starting units
     // (coopCopyStartingUnits) and scale their scripted waves (coopScaledWave). No RNG; called once at the start.
-    void coopScaleEnemies(int level, bool ownBase);
+    void coopScaleEnemies(int level, bool ownBase, unsigned fixedCreditSides = 0);
     // The extra starting units of `level` (Co-op: one copy of every second unit of each type per side, so a type's N
     // units become ceil(1.5 N); Hard co-op: one copy of each), for every non-human side hostile to a human side, in
     // the fixed order sides 0..7, each side's unit update order; each copy on the nearest free cell around its
@@ -1143,6 +1279,8 @@ public:
     // `side`'s shroud byte of a cell (as Cell::shroud): mySide() reads Cell::shroud, other human
     // sides their plane; a side without a plane sees everything shrouded (0x11).
     std::uint8_t shroudOf(int side, int x, int y) const;
+    // The sight circle of radius r (0..7, CIRCLES.BIN): 0 = inside (the fog of war's sight, game/fog.hpp).
+    std::uint8_t sightCircle(int r, int row, int col) const { return circleMask(r, row, col); }
     // The viewer (presentation only, not saved, never read by rules that change the model):
     // the renderers' "us" (cloaked units, soft shroud). -1 = mySide().
     void setViewSide(int side) { viewSide_ = side; }
@@ -1233,7 +1371,7 @@ public:
     // points are kept but not used.
     // ===================================================================================
     bool rallyPointsEnabled = true;
-    bool canHaveRallyPoint(int side, int buildingIndex) const;  // own factory / starport
+    bool canHaveRallyPoint(int side, int buildingIndex) const;  // own factory, Starport or Repair Pad
     bool orderSetRallyPoint(int side, int buildingIndex, int tileX, int tileY);
     bool orderClearRallyPoint(int side, int buildingIndex);
     bool rallyPoint(int side, int buildingIndex, int& tileX, int& tileY) const;
@@ -1255,6 +1393,21 @@ public:
     bool isAttackMoving(int side, int unitIndex) const;
 
     // ===================================================================================
+    // Shift-queued orders (not original; order_queue.cpp, docs/STATUS.md "Controls"). A unit keeps a list
+    // of orders (at most kMaxQueuedOrders): Order::QueueOrder appends one step (the frontend turns the
+    // unit orders of a Shift + right click into QueueOrder with queueOrdersSince); each tick a unit that is
+    // idle or guarding (and not attack-moving) starts its next step. Any ordinary order to the unit clears
+    // its list. Saved and hashed (a marked tail, only when a list exists: unused = the same bytes).
+    // ===================================================================================
+    static constexpr int kMaxQueuedOrders = 32;
+    static bool queueableOrder(int kind);  // the unit order kinds a list may hold
+    // Turns the queueable unit orders queued since pendingOrderCount() was `from` into QueueOrder steps
+    // (the frontend: Shift held while an order click runs). Returns how many were turned.
+    int queueOrdersSince(std::size_t from);
+    const std::vector<QueuedOrder>& queuedOrders() const { return orderQueue_; }
+    int queuedOrderCount(int side, int unitIndex) const;
+
+    // ===================================================================================
     // "Unit movement: Modern" (not original; modern_move.cpp, docs/modern-movement.md): ground
     // vehicles drive at any angle on string-pulled paths, accelerate / brake, turn while
     // driving, queue and spread out instead of reserving tiles; a group move order gives each
@@ -1266,6 +1419,14 @@ public:
     void setModernMovement(bool on) { modernMovement_ = mp_.active ? (mp_.rules & mp_rules::kModernMovement) != 0 : on; }
     // Optional for infantry, independent of the vehicle movement rule. Chosen at game start.
     bool infantryTurns() const { return infantryTurns_; }
+    // Per-game rule. The host's bit takes precedence over local settings.
+    bool veterancy() const { return veterancy_; }
+    void setVeterancy(bool on);
+    std::uint64_t veteranStep(const Unit& u) const;
+    int veteranRank(const Unit& u) const;
+    veterancy::Bonuses veteranBonuses(const Unit& u) const {
+        return u.experience && veterancy_ ? veterancy::bonuses(sides_[u.side].house, veteranRank(u)) : veterancy::Bonuses{};
+    }
     void setInfantryTurns(bool on) { infantryTurns_ = mp_.active ? (mp_.rules & mp_rules::kInfantryTurns) != 0 : on; }
     // "Starport: retry blocked deliveries" (not original; economy.cpp, PR #44 by morfidon): a frigate keeps the
     // paid cargo and retries when the drop tile is blocked or the unit pool is full (the original gives up after
@@ -1290,11 +1451,68 @@ public:
     // allows 10 / 15 / 20 or Unlimited (0), which stops at kStarportUnlimitedCap = 40: one frigate's cargo
     // (Delivery::units) and also every unit the 8 starport types can hold (5 each). 6 = the original rules,
     // bit-exact. Saved in the rules tail (v21) only when it is not 6.
+    // "6 per starport" (kStarportPerStarport, 0.0.7, ROADMAP "starport limit per starport"): the cap is 6 x the
+    // starports the side owns (at most 40); a purchase is split into frigate loads of 6, the first to the primary
+    // starport and the next ones to the side's other starports, each with its own frigate (economy.cpp).
     static constexpr int kStarportUnlimitedCap = 40;
+    static constexpr int kStarportPerStarport = mp_rules::kStarportPerStarport;
     int starportOrderLimit() const { return starportOrderLimit_; }
-    int starportOrderCap() const { return starportOrderLimit_ <= 0 ? kStarportUnlimitedCap : std::min(starportOrderLimit_, kStarportUnlimitedCap); }
+    bool starportPerStarport() const { return starportOrderLimit_ == kStarportPerStarport; }
+    int starportOrderCap(int side) const;  // economy.cpp
+    int starportCount(int side) const;     // the side's starports (economy.cpp)
     void setStarportOrderLimit(int limit) { starportOrderLimit_ = mp_.active ? mp_rules::starportLimitOf(mp_.rules) : validStarportLimit(limit); }
-    static constexpr int validStarportLimit(int v) { return v == 10 || v == 15 || v == 20 || v == 0 ? v : 6; }
+    static constexpr int validStarportLimit(int v) { return v == 10 || v == 15 || v == 20 || v == 0 || v == kStarportPerStarport ? v : 6; }
+    // "Build speed" (not original; DaveKing12345, GitHub #86, ROADMAP 0.0.7): Original (100) / 150 / 200 / 300 percent
+    // of the original production speed for buildings, upgrades and units of every side (ruleBuildStep scales the
+    // per-tick progress step after the original's percent rules, production.cpp). 100 = bit-exact. Saved in the 0.0.7
+    // rules tail when not 100.
+    int buildSpeedPercent() const { return buildSpeedPercent_; }
+    void setBuildSpeedPercent(int percent) {
+        buildSpeedPercent_ = mp_rules::buildSpeedOf(mp_.active ? mp_.rules : mp_rules::withBuildSpeed(0, percent));
+    }
+    // "Multiplayer-only units" (not original option; DaveKing12345, GitHub #88, ROADMAP 0.0.7): On (Original) / Off.
+    // The original lists the templates flagged multiplayerOnly (Thumper, Grenadier, Stealth Raider, MP Sardaukar)
+    // outside the campaign (UpdateIcons 0x46c0b0). Off: skirmish / multiplayer sidebars leave them out too (also for
+    // the computer players, who build from the same icons). Saved in the 0.0.7 rules tail when Off.
+    bool noMpOnlyUnits() const { return noMpOnlyUnits_; }
+    void setNoMpOnlyUnits(bool off);  // production.cpp (refreshes the sidebars)
+    // "Idle harvesters" (not original; MrChaser and strategyfun, YouTube co-op stream 2026-12-14, ROADMAP 0.0.7):
+    // Original / Back to work. The original leaves a harvester the player moved somewhere idle for ever. With the rule a
+    // harvester of any side that stays idle for kIdleHarvesterTicks goes back to harvesting the nearest spice (as after a
+    // delivery; economy.cpp updateIdleHarvesters). Original = bit-exact. Saved in the 0.0.7 rules tail when on.
+    static constexpr std::uint32_t kIdleHarvesterTicks = 1200;  // one minute at the default game speed (20 ticks/s)
+    static constexpr std::uint32_t kIdleHarvesterPeriod = 16;   // how often idle harvesters are looked at
+    bool idleHarvesters() const { return idleHarvesters_; }
+    void setIdleHarvesters(bool on) { idleHarvesters_ = mp_.active ? (mp_.rules & mp_rules::kIdleHarvesters) != 0 : on; }
+    // "Building placement" (not original; disorderforever-cmd, GitHub #90, ROADMAP 0.0.7): Original / Push infantry.
+    // The original refuses a building over any unit. With the rule a human side may place a building over its own
+    // infantry (production.cpp): canPlaceBuilding accepts footprint cells that hold only its own infantry when every one
+    // of those soldiers gets a free walkable cell within kPushRadius of the footprint (pushPlan; else refused as
+    // before). Placing sends them there (Move orders) and leaves a pending placement: the building goes up on the first
+    // tick the footprint is free (the build-up sound, as when placed at once); the soldiers that stand still on it are
+    // sent again every kPushRecheckTicks; it is dropped (the building stays ready to place) after kPushTimeoutTicks,
+    // when the spot can no longer be built on, or when the side places / cancels / loses the ready building. Computer
+    // players and concrete keep the original rule. Off = bit-exact. The rule comes from the setup (multiplayer:
+    // mp_rules2::kPushInfantry), not from MpState; saved with the pending placements in the PUSH world tail.
+    struct PendingPlacement {
+        std::int32_t type = -1;  // building type waiting to go up (-1 none)
+        std::int32_t x = 0, y = 0;
+        std::uint32_t since = 0;  // gameTicks when it was placed
+    };
+    struct PushMove {
+        int unit = kNoIndex;  // slot of the soldier
+        int x = 0, y = 0;     // the cell it walks to
+    };
+    static constexpr int kPushRadius = 3;
+    static constexpr std::uint32_t kPushRecheckTicks = 16;
+    static constexpr std::uint32_t kPushTimeoutTicks = 300;
+    bool pushInfantry() const { return pushInfantry_; }
+    void setPushInfantry(bool on) { pushInfantry_ = on; }
+    const PendingPlacement& pendingPlacement(int side) const { return pendingPlacement_[static_cast<std::size_t>(side & 7)]; }
+    // The soldiers of `side` on the footprint of `type` at x, y and a cell for each (in slot list order, each to the
+    // nearest free cell, ties in ring / row-major order). False when the rule does not apply to the side / type or a
+    // soldier has nowhere to go. No soldier there: true, no moves.
+    bool pushPlan(int side, int type, int x, int y, std::vector<PushMove>* moves) const;
     // "Last enemy units" (not original; mission.cpp evaluateExists; strategyfun and MrChaser, YouTube co-op stream, and the owner, 2026-12-09): Original / Ignore harvesters.
     // With the rule on, a computer side with no buildings left no longer "exists" through its unarmed ground
     // vehicles (primaryWeapon -1, not infantry, not the MCV): a hidden last harvester stops holding the mission
@@ -1316,6 +1534,26 @@ public:
     static constexpr int kWormWaitMark = 0x1000;  // the waiting worm's rememberX / Y: mark + thumper index / side
     bool wormsEatThumpers() const { return wormsEatThumpers_; }
     void setWormsEatThumpers(bool on) { wormsEatThumpers_ = mp_.active ? (mp_.rules & mp_rules::kWormsEatThumpers) != 0 : on; }
+    // "Concrete: Original / Not needed" (not original option; Slon, Discord, ROADMAP 0.0.7, completed by the owner
+    // 2026-12-19; the code names keep the first label "Building decay: Off"). The original places a building off
+    // concrete at reduced health (ModelAddBuilding 0x4563b0: hp/2 + hp/2 * onConcrete / total) and slowly decays it
+    // (building flag kDecays: -1 HP every 16 ticks down to half health, UpdateBuilding 0x49b7f0, buildings.cpp).
+    // Not needed: every building starts at full health, nothing decays, concrete slabs leave the build lists (every
+    // side, the AI too) and no concrete is laid automatically (start / mission buildings, the refinery's free
+    // placement, ready bases). Concrete painted into the map stays. Original = bit-exact. Saved in the Slon rules tail.
+    // The setter refreshes the build lists; for the map objects of a new game set Rules::concreteNotNeeded.
+    bool noBuildingDecay() const { return noBuildingDecay_; }
+    bool concreteNotNeeded() const { return noBuildingDecay_; }
+    void setNoBuildingDecay(bool off);  // production.cpp (refreshes the sidebars)
+    // "Firing on the move" (not original; Slon, Discord, ROADMAP 0.0.7): Original / On. The original fires in the attack
+    // states (AttackUnit 0x496b00, AttackBuilding 0x496d10) only from a tile centre (posSteps == 0), so a chasing
+    // vehicle first drives to the next centre. On: a vehicle whose weapon uses the turret (primaryWeaponUseBarrel, not
+    // a fixed barrel; never infantry) also fires between tile centres when the target is in range, and drives on as the
+    // original does (the turret aims on its own). Original = bit-exact. Saved in the Slon rules tail.
+    bool fireOnTheMove() const { return fireOnTheMove_; }
+    void setFireOnTheMove(bool on) { fireOnTheMove_ = mp_.active ? (mp_.rules & mp_rules::kFireOnTheMove) != 0 : on; }
+    bool canFireOnTheMove(const Unit& u) const;  // the rule is on and this unit qualifies (combat.cpp)
+    void aimOnTheMove(Unit& u);  // "Firing on the move" between tile centres (combat.cpp)
     // "Free harvester when none left" (not original; Module and TAK02, Discord #suggestions 2026-12-09): Original / On.
     // The original gives a free harvester only with a new refinery (ModelAddBuilding 0x4563b0) and some missions
     // script a replacement. With the rule on, every side (human or computer) that still owns a refinery but has no
@@ -1335,10 +1573,20 @@ public:
     // a wave size per difficulty, then attack together with attack-move; survivors regroup. Base building, economy
     // and defence stay the original AI. Off = the original AI, bit-exact. Saved in the rules tail (v14).
     bool modernAi() const { return modernAi_; }
-    void setModernAi(bool on) { modernAi_ = mp_.active ? (mp_.rules & mp_rules::kModernAi) != 0 : on; }
+    // Maps above 255 (docs/large-maps.md): the Modern AI always plays them.
+    void setModernAi(bool on) { modernAi_ = coords().large() || (mp_.active ? (mp_.rules & mp_rules::kModernAi) != 0 : on); }
     const ModernAiArmy& modernArmy(int side) const { return modernArmies_[side & 7]; }
-    int modernArmySize(int side) const;  // living units in the side's army group
+    int modernArmySize(int side) const;  // living units in the side's army group (all its flanks)
+    bool modernArmyOwnsGroup(int side, int group) const;  // a CAI group of the side's army (main, flank or raid)
+    // "AI: Scale to player" (not original, GitHub #90; needs "AI: Modern"): the waves follow the enemy's strength
+    // (armed units, buildings and money) instead of a fixed size per difficulty. Saved with the armies; off in
+    // multiplayer (no lobby rule yet).
+    bool modernAiScaling() const { return modernArmies_[0].scaleToPlayer != 0; }
+    void setModernAiScaling(bool on) {
+        for (ModernAiArmy& a : modernArmies_) a.scaleToPlayer = (on && !mp_.active) ? 1 : 0;
+    }
     static int modernWaveSize(int difficulty);  // Easy 15, Normal 30, Hard 50
+    int modernWaveWant(int side) const;  // the size the side's next wave waits for (scaling, fallbacks; ai_modern.cpp)
     bool isModernVehicle(const Unit& u) const;  // a unit the modern mover drives (Modern only)
     // The body heading in 65536ths of a turn (0 = north, clockwise): the modern heading, else
     // the 32-step facing. The modern heading only follows the facing while the modern mover
@@ -1383,6 +1631,7 @@ public:
     const std::vector<SoundEvent>& soundEvents() const { return sounds_; }
     // Bullets created during the last kShotEventTicks ticks (ShotEvent; render only).
     const std::vector<ShotEvent>& shotEvents() const { return shots_; }
+    const std::vector<WormMeal>& wormMeals() const { return wormMeals_; }
     // _ScreenShakes: set to 10 by DestroyBuilding, counted down by the model every tick
     // (FUN_00446690, which draws a random offset: see screenShakeOffset()).
     int screenShakes() const { return screenShakes_; }
@@ -1413,6 +1662,12 @@ public:
     int addUnit(int side, int type, int x, int y, int targetX, int targetY, int pxOffX = 0, int pxOffY = 0);
     int addBuilding(int side, int type, int x, int y, bool placeConcrete, bool noFreeHarvester = false,
                     bool noConyardAnim = false);
+    // Ready bases (start_kit.cpp): the kit of `level` for `side` around its start; true when a construction yard was placed.
+    bool placeStartKit(int side, int startX, int startY, int level, int techLevel);
+    int myVersionOfBuildingFor(int group, int house) const {
+        if (!rules_.templates || group < 0 || group >= formats::kMaxBuildingTypes || house < 0 || house >= 8) return -1;
+        return rules_.templates->buildingHouseVersion[group][house];
+    }
     void addConcrete(int side, int type, int x, int y, std::uint32_t mask4x4);
 
     // Movement queries (movement.cpp).
@@ -1435,7 +1690,8 @@ public:
     int addExplosion(int side, int type, int x, int y, std::int32_t z, std::uint32_t flags = 0, int delay = 0,
                      std::int32_t driftX = 0, std::int32_t driftY = 0);
     // DamageTiles 0x49d2e0 (pixel position, height 16.16, weapon, attacker side/index).
-    void damageTiles(int px, int py, std::int32_t z, int weapon, int side, int firer, bool deviate);
+    void damageTiles(int px, int py, std::int32_t z, int weapon, int side, int firer, bool deviate,
+                     int damageBonus = -1);
     void destroyUnit(Unit& u);                           // DestroyUnit 0x49cde0
     void destroyBuilding(Building& b, bool noSurvivors); // DestroyBuilding 0x49ca10
 
@@ -1453,32 +1709,50 @@ public:
     std::vector<BuildOption> buildableBuildings(int side) const;
     std::vector<BuildOption> buildableUnits(int side) const;
     std::vector<BuildOption> upgradableBuildings(int side) const;  // CanSideUpgradeBuildingGroup
-    // Queue state. Units have one slot per factory kind (10 slots); unitQueueFor finds the slot
-    // holding `type` (inactive state when none).
+    // Optional rule for new games. A missing target means the primary
+    // building. The UI sends a concrete index when a producer is selected.
+    bool factoryQueues() const { return factoryQueues_; }
+    void setFactoryQueues(bool on);
+    bool productionBuilding(int side, int index) const;
+    bool canProduceAt(int side, int type, int factory) const;
+    int primaryProducer(int side, int type) const;
+    int selectedProducer(int side, int type) const;  // UI only, never read by the simulation
+    const std::vector<FactoryQueue>& factoryLines(int side) const { return factoryLines_[side & 7]; }
+    // Shared queues have slots 0..9. Independent queues carry a building index.
     QueueState buildingQueue(int side) const;
     std::vector<QueueState> unitQueues(int side) const;  // active slots only
-    QueueState unitQueueFor(int side, int unitType) const;
+    QueueState unitQueueFor(int side, int unitType, int factory = kNoIndex) const;
     QueueState upgradeQueue(int side) const;
     // Production orders. Pick starts production or resumes it when on hold; cancel puts a
     // running item on hold first and cancels it (refunding what was paid) the second time.
     bool orderBuildBuilding(int side, int type);           // 0x24
     bool orderCancelBuilding(int side, int type);          // 0x25
-    bool orderBuildUnit(int side, int type);               // 0x27
-    bool orderCancelUnit(int side, int type);              // 0x28
+    // Extended queue. The original slot holds the current building, even
+    // when ready. Its unpaid successors are listed in click order.
+    bool orderQueueBuilding(int side, int type, int count = 1);
+    bool orderUnqueueBuilding(int side, int type, bool allowHead = false);
+    const std::vector<std::uint8_t>& pendingBuildings(int side) const { return construction_[side & 7]; }
+    int buildingCountQueued(int side, int type) const;
+    // The outlet a completed order would use, or its producer if every exit is blocked. Read-only.
+    const Building* unitProducer(int side, int type) const;
+    bool orderBuildUnit(int side, int type, int factory = kNoIndex);               // 0x27
+    bool orderCancelUnit(int side, int type, int factory = kNoIndex);              // 0x28
     // Extended unit queue (NOT ORIGINAL, re/notes/economy.md §10; the AI never uses it).
     // orderAutoAdd: +n units of `type` (n >= 1; capped at kAutoMaxCount; no-op on an infinite type).
     // orderAutoInfinite: make `type` infinite, or, when it already is, cancel it entirely (refund
     // of the unit in production as the original cancel). orderAutoRemove: one fewer (infinite:
     // finish the current unit, then stop); reaching 0 cancels the unit in production (refund).
     // Special weapons (palace units) are rejected (they are auto-picked by the original rules).
-    bool orderAutoAdd(int side, int type, int n = 1);
-    bool orderAutoInfinite(int side, int type);
-    bool orderAutoRemove(int side, int type);
-    AutoQueueState autoQueueFor(int side, int unitType) const;
+    bool orderAutoAdd(int side, int type, int n = 1, int factory = kNoIndex);
+    bool orderAutoInfinite(int side, int type, int factory = kNoIndex);
+    bool orderAutoCycle(int side, int type, int factory = kNoIndex);
+    bool orderAutoRemove(int side, int type, int factory = kNoIndex);
+    bool orderAutoCancel(int side, int type, int factory = kNoIndex);
+    AutoQueueState autoQueueFor(int side, int unitType, int factory = kNoIndex) const;
     // Not original (presentation; Slovnoslon, YouTube): true when nothing more of `unitType`'s factory kind is waiting -
     // no production slot of that factory group holds a unit and no extended-queue run of the group is left (an infinite
     // run never completes). Without the extended queue every unit completes its order.
-    bool unitOrderComplete(int side, int unitType) const;
+    bool unitOrderComplete(int side, int unitType, int factory = kNoIndex) const;
     bool orderUpgrade(int side, int buildingGroup);        // 0x2d
     bool orderCancelUpgrade(int side, int buildingType);   // 0x2e (template being upgraded)
     // Place the finished building (top-left of its 4x4 footprint at tileX/tileY).
@@ -1489,6 +1763,9 @@ public:
     bool orderSetPrimary(int side, int buildingIndex);     // 0x20
     bool orderPrimaryClick(int side, int tileX, int tileY);  // click on an already selected own building -> SetPrimary
     bool orderRepairBuilding(int side, int buildingIndex); // 0x22 toggles repairing
+    // Input convenience. Issue ordinary individual orders, skipping objects
+    // outside a repair box or already targeted by an incoming repair order.
+    int orderRepairs(int side, RepairGroup group, const std::vector<int>& skip = {});
     bool orderSellBuilding(int side, int buildingIndex);   // 0x23
     bool orderDeploy(int side, int unitIndex);             // 0x2f (MCV deploy, also other deployers)
     bool canDeployMcv(int side, int unitIndex) const;      // CheckIfMCVCanBeDeployedOn 0x443250
@@ -1528,6 +1805,8 @@ public:
     // `side` (at most 64, in list order). False when nothing was queued.
     bool orderGuardSelected(int side);    // GenerateUnitGuardOrder 0x459980 (0x18): alive, armed
     bool orderRetreatSelected(int side);  // GenerateUnitRetreatOrder 0x459ab0 (0x1a -> ProcessOrder case 7)
+    bool orderRecallHarvesters(int side);  // whole side, nearest working refinery for each vehicle
+    bool orderRetreatArmed(int side);      // whole side, armed ground units only
     bool orderScatterSelected(int side);  // X key: GenerateUnitScatterOrder 0x459a20 (0x19), the selected live units (max 64)
     bool orderSetPrimarySelected(int side);  // P key: GenerateBuildingSetPrimaryOrder 0x459ea0 for the selected buildings (silent)
     // CSide__FindBestBasePosition 0x46e3f0: centre of the buildings within 10 tiles of the
@@ -1540,6 +1819,9 @@ public:
     std::uint32_t buildingCost(int type, int upgradeLevel, int side) const; // GetBuildingCost 0x442be0
     std::uint32_t unitBuildSpeedPercent(int type, int side) const;          // 0x442a00
     std::uint32_t buildingBuildSpeedPercent(int side) const;                // 0x442b10
+    // A fresh job at current power and difficulty. Excludes waiting for credits,
+    // a free exit or earlier orders. Zero means no production rate is available.
+    int buildDurationTicks(int side, int type, bool building) const;
     bool spend(int side, std::int32_t amount);  // FUN_0046c720 (checks cash+spice incl. pending)
     void addCash(int side, std::int32_t amount) { sides_[side].cashDrip += amount; }  // CSide__AddCash 0x46c7b0
     void addSpice(int side, std::int32_t amount) { sides_[side].spiceDrip += amount; } // FUN_0046c790
@@ -1659,8 +1941,8 @@ public:
             Scatter,          // 0x19 GenerateUnitScatterOrder 0x459a20 (ExecScatterOrder 0x457580)
             // Extended unit queue (not original; production.cpp). x = type, y = count / mode.
             AutoAdd,          // y = units to add
-            AutoInfinite,
-            AutoRemove,
+            AutoInfinite,     // y = 0 toggle one type, 1 append a recurring turn
+            AutoRemove,       // y = 0 remove one, 1 cancel the whole type
             // Cheats (not original; cheats.cpp). x/y/unitIndex/targetIndex carry the arguments.
             CheatSetCredits,  // x = credits
             CheatAddCredits,  // x = delta
@@ -1684,6 +1966,14 @@ public:
             // Transfers to allies (not original; transfer.cpp; lobby rule mp_rules::transfersOf).
             GiveUnits,    // targetSide = the receiving side, payload = the unit indices (u16, little endian)
             SendCredits,  // targetSide = the receiving side, x = the amount
+            // Extended queue. Append new codes so older orders retain their wire values.
+            QueueBuilding,    // x = building type, y = count
+            UnqueueBuilding,  // x = type, y = 1 also permits holding/cancelling the head if none are waiting
+            // Side-wide commands expand at execution. Their wire size is independent of the unit limit.
+            RecallHarvesters, RetreatArmed,
+            // Shift-queued orders (not original; order_queue.cpp): appends a step to the unit's order list.
+            // unitIndex / x / y / targetSide / targetIndex: the step's; payload[0] = the step's Order::Kind.
+            QueueOrder,
         } kind;
         int side, unitIndex, x, y;
         int targetSide = 0, targetIndex = kNoIndex;
@@ -1703,6 +1993,7 @@ public:
 
 private:
     friend struct WorldTestAccess;
+    friend struct LargeMapTestAccess;  // tests/large_maps_test.cpp
     friend struct SaveAccess;  // savegame.cpp: every mutable member must be listed there
 
     void initSides(const formats::MisFile* mission);
@@ -1715,6 +2006,7 @@ private:
     std::uint32_t* linearCellFlags(int x, int y);  // original's unchecked y*width+x indexing
 
     void processOrder(const Order& o);
+    bool dispatchBaseOrders(int side, Order::Kind kind, bool execute);
     void processBuildingAttackOrder(const Order& o);  // ProcessOrder cases 0xb / 0xc
     void modelUpdate();
     bool updateUnit(Unit& u);
@@ -1797,11 +2089,11 @@ private:
     bool isBuildingInRange(const Building& b, const Building& target, int& ox, int& oy) const;  // 0x497490
     bool findNearestEnemy(int px, int py, int side, std::uint32_t fixedRange, int& ox, int& oy, int& oSide,
                           int& oIndex, int primary, int secondary, bool includeCloaked, bool air,
-                          bool worms) const;                                                    // 0x4a4900
+                          bool worms, int rangeBonus = 0) const;                                                    // 0x4a4900
     bool findNearestEnemyBuilding(int px, int py, int side, int& ox, int& oy, int& oSide, int& oIndex,
-                                  int primary, int secondary, bool turretsOnly) const;         // 0x4a4fd0
+                                  int primary, int secondary, bool turretsOnly, int rangeBonus = 0) const;         // 0x4a4fd0
     int newBestBullet(int primary, int secondary, std::uint32_t dist2, int targetSide, int targetIndex,
-                      int targetKind) const;                                                    // 0x49e9d0
+                      int targetKind, int rangeBonus = 0) const;                                                    // 0x49e9d0
     bool unitDecloak(Unit& u);                                                                  // 0x49f5c0
     bool unitCloak(Unit& u);                                                                    // 0x49f580
     bool enemyNearStealth(int x, int y, int side, int r) const;                                 // 0x49f750
@@ -1848,6 +2140,7 @@ private:
     bool modernStaticPass(int x, int y, const Unit& u) const;
     int modernUnitCellCost(int x, int y, const Unit& u) const;  // not original: A* cost of a unit's cell
     bool modernAttackApproach(const Unit& u, int ex, int ey, int& ax, int& ay) const;  // not original: group attack fan
+    bool modernGuardCanReach(const Unit& u, int epx, int epy) const;  // not original: guard chase stays in its leash
     bool modernLineClear(const Unit& u, std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by) const;
     bool modernPlan(Unit& u);
     bool modernWantsStop(const Unit& u) const;
@@ -1877,7 +2170,8 @@ private:
     void makeUnitsStealthInRange(int x, int y, int side);  // MakeUnitsStealthInRange
     // Game__MainLoopFrame 0x44a54e colour loop: slots 0..nFixed-1 take `fixed` (the human
     // players; the original: one, gNetPlayerColor), the rest random unused colours.
-    void assignSkirmishColours(const std::array<int, kMaxSides>& fixed, int nFixed);
+    // `sides`: humans + computer players (the 7th / 8th side take the colours the original's 6 slots never draw).
+    void assignSkirmishColours(const std::array<int, kMaxSides>& fixed, int nFixed, int sides);
     void applyTeams(const SkirmishSetup& setup, int humans);  // lobby teams -> diplomacy (multiplayer)
     bool rotateBody(Unit& u, int want);  // true while still turning
     void rotateTurret(Unit& u, int want);
@@ -1906,11 +2200,13 @@ private:
     void powerSpeech(int side);                                                   // its MySideID speech block
     void updateBuildingRepair();                                                  // 0x44a9f0
     int getRefineryIndex(int side);                                               // 0x4a5e80
-    Building* nearestBuildingWithBehaviour(int x, int y, int side, int beh, int& ox, int& oy);  // 0x4a5f80
+    Building* nearestBuildingWithBehaviour(int x, int y, int side, int beh, int& ox, int& oy,
+                                           bool operationalOnly = false);  // 0x4a5f80
     bool betterSpiceNearby(int& x, int& y) const;                                 // 0x44d970
     bool findNearestSpice(const Unit& u, int& x, int& y);                         // 0x44d760
     bool findDriveOnTileNear(int side, int& x, int& y) const;                     // 0x49e290
     bool nearestFreeTile(int& x, int& y, int radius) const;                       // GetNearestFreeTileForUnit 0x4a60e0
+    void carryallFreeTile(int& x, int& y) const;  // radius 8; "Delivery retries": then 16 and 32 (economy.cpp)
     void refineryDock(const Building& b, int& x, int& y) const;
     void updateMovingToHarvest(Unit& u);                                          // UpdateUnit case 9
     void updateHarvesting(Unit& u);                                               // case 10
@@ -1930,6 +2226,11 @@ private:
     bool carryallDrop(Unit& u);                                                   // FUN_0049e3e0
     int carryallEntryPoint(int& x, int& y, int extra) const;                      // Carryall_GetEntryPoint 0x49e6b0
     int edgeEntryPoint(int& x, int& y, int edge) const;                           // not original (cheat reinforcements)
+    // Maps above 255 (docs/large-maps.md "Flights on large maps"): how far from the drop / target tile flights start and end.
+    static constexpr int kLargeFlightDistance = 40;
+    static constexpr int kLargeDeathHandClimb = 40;  // ticks of the Death Hand's climb out of the palace on large maps
+    int ornithopterEntryLarge(int& x, int& y, int tx, int ty, int k) const;     // not original (large maps)
+    bool largeOrnithopterGone(const Unit& u) const;                               // not original (large maps)
     bool flyUnit(Unit& u, bool hover);                                            // FlyUnit 0x494fd0
     void updateCarryallIdle(Unit& u);                                             // UpdateUnit case 0 (beh 2/8)
     void updateFlyingDown(Unit& u);                                               // case 0x13
@@ -1964,7 +2265,16 @@ private:
     void processAttackMoveOrder(const Order& o);
     void cancelAttackMove(int side, int unitIndex);
     void updateAttackMoves();  // before ModelUpdate: engage / resume / guard at the destination
+    // "Building placement: Push infantry" (production.cpp).
+    bool pushesInfantry(int side) const { return pushInfantry_ && isHuman(side); }
+    bool startPush(int side, int type, int x, int y);
+    void updatePendingPlacements();
     bool attackMoveAcquire(Unit& u, AttackMove& r);
+    bool attackMoveFindShooter(const Unit& u, int& oSide, int& oIndex, bool& isBuilding);
+    // order_queue.cpp
+    void processQueueOrder(const Order& o);
+    void cancelQueuedOrders(int side, int unitIndex);
+    void updateOrderQueues();  // after the tick's orders: idle units start their next queued step
     void applyBuildOverrides(int side);        // end of updateIcons
     bool cheatProductionNoFactory(int side, ProductionSlot& q);  // allowed unit without a factory
     bool cheatDeliveryTarget(int side, int& x, int& y) const;
@@ -1974,20 +2284,30 @@ private:
     int sideVersionOfBuilding(const Side& s, int group, bool onlyIfNotListed) const; // 0x46c450
     std::uint32_t difficultyCostPercent(int side) const;                          // 0x4429b0
     std::uint32_t difficultySpeedPercent(int side) const;                         // 0x442960
+    bool separateUnit(int type) const;
+    int idleProducer(int side, int type) const;
+    int producerForOrder(int side, int type, int factory) const;
+    const FactoryQueue* lineFor(int side, int factory) const;
+    void dropFactory(int side, int factory);
+    void processProductionOrder(const Order& o);
     bool canUnitBeBuilt(int side, int type, bool specialOk) const;                // w_CanUnitBeBuilt 0x4430d0
     bool canSideUpgradeGroup(int side, int group) const;                          // 0x4431d0
-    Building* findUnitExitBuilding(int type, int side, int& sx, int& sy, int& tx, int& ty, bool needFree);  // 0x442c20
+    const Building* findUnitExitBuilding(int type, int side, int& sx, int& sy, int& tx, int& ty, bool needFree, int factory = kNoIndex) const;  // 0x442c20
+    Building* findUnitExitBuilding(int type, int side, int& sx, int& sy, int& tx, int& ty, bool needFree, int factory = kNoIndex);
     bool footprintFree(int type, int x, int y) const;                             // FUN_00457740
     void buildingPick(int side, int type);                                        // ModelBuildBuildingPick 0x455fc0
+    void constructionOrder(const Order& o);
+    void advanceConstruction(int side);
     void buildingCancel(int side, int type);                                      // FUN_004560f0
     void placeBuilding(int side, int type, int x, int y);                         // ProcessOrder 0x26
-    void unitPick(int side, int type);                                            // ModelBuildUnitPick 0x455510
-    void unitCancel(int side, int type);                                          // FUN_00455750
-    void autoAdd(int side, int type, int n);                                      // not original
-    void autoInfinite(int side, int type);                                        // not original
-    void autoRemove(int side, int type);                                          // not original
-    void autoCancelSlot(int side, int type);                                      // not original
-    void updateAutoQueue(int side);                                               // not original
+    void unitPick(int side, int type, FactoryQueue* line = nullptr);                                            // ModelBuildUnitPick 0x455510
+    void unitCancel(int side, int type, FactoryQueue* line = nullptr);                                          // FUN_00455750
+    void autoAdd(int side, int type, int n, FactoryQueue* line = nullptr);                                      // not original
+    bool queueUnitAction(Order::Kind kind, int side, int type, int factory, int mode);
+    void autoInfinite(int side, int type, FactoryQueue* line, bool cycle);
+    void autoRemove(int side, int type, FactoryQueue* line, bool all);
+    void autoCancelSlot(int side, int type, FactoryQueue* line = nullptr);                                      // not original
+    void updateAutoQueue(int side, FactoryQueue* line = nullptr);                                               // not original
     void upgradePick(int side, int group);                                        // FUN_00457350
     void upgradeCancel(int side, int type);                                       // FUN_00457490
     void setBuildingAsPrimary(int side, int index);                               // 0x44b1f0
@@ -1995,6 +2315,7 @@ private:
     void autoPickSpecialWeapons();                                                // FUN_004466e0
     void updateProduction();                                                      // FUN_004467e0
     void productionAdvisories(int side);                                          // its MySideID advisory block
+    std::uint32_t buildIncrement(int side, int type, bool building) const;
     bool productionStep(int side, ProductionSlot& q, std::uint32_t step, std::int32_t cost, bool paidMask16);
     void updateDeploying(Unit& u);                                                // UpdateUnit case 0x1c
     // PlayMentatSound 0x46f900 for `side` == the local player (the callers' MySideID checks):
@@ -2005,10 +2326,13 @@ private:
         sounds_.back().side = side;
     }
     // UNITREADY for a unit of `unitType` (tagged SoundEvent::unitType; not part of the model state).
-    void unitReadyMentat(int side, int unitType) {
+    void unitReadyMentat(int side, int unitType, int factory = kNoIndex) {
         const std::size_t n = sounds_.size();
         mentat(side, "UNITREADY", true);
-        if (sounds_.size() > n) sounds_.back().unitType = unitType;
+        if (sounds_.size() > n) {
+            sounds_.back().unitType = unitType;
+            sounds_.back().factory = factory;
+        }
     }
     static SoundEvent mentatEvent(const char* name, bool queue, int throttle = 0, int priority = 0) {
         SoundEvent e{-1, name};
@@ -2063,6 +2387,12 @@ private:
     void loadMissionEvents(const formats::MisFile& mission);  // Mission__LoadObjectives (events part)
     void coopHarvesterReplacement();                          // coop.cpp: the player's harvester replacement for the other humans
     void freeHarvesterCheck();                                // coop.cpp: "Free harvester when none left"
+    void updateIdleHarvesters();                              // economy.cpp: "Idle harvesters: Back to work"
+    int frigateStarport(const Side& s, const Delivery& d) const;  // economy.cpp: the starport a frigate flies to
+    void splitStarportPurchase(Side& s, int first, int n);        // economy.cpp: "6 per starport" frigate loads
+    std::uint32_t ruleBuildStep(std::uint32_t step) const {   // "Build speed" (production.cpp)
+        return buildSpeedPercent_ == 100 ? step : step * static_cast<std::uint32_t>(buildSpeedPercent_) / 100u;
+    }
     // coop.cpp: the timer period of the mission script's harvester replacement event for `side` (0 = none).
     std::uint32_t scriptedHarvesterPeriod(int side) const;
     bool harvesterOnItsWay(const Side& S) const;              // a harvester alive or in an active delivery
@@ -2123,6 +2453,7 @@ private:
     PathFinder pathFinder_;
     std::vector<SoundEvent> sounds_;
     std::vector<SoundEvent> uiSounds_;
+    std::vector<WormMeal> wormMeals_;  // presentation only, like shots_
     std::vector<ShotEvent> shots_;  // render-only output (not saved, never read by the model)
     std::vector<TransferEvent> transfers_;  // render-only output of the last tick (transfer.cpp; not saved)
     void processGiveUnits(const Order& o);     // transfer.cpp
@@ -2171,6 +2502,10 @@ private:
     // The mission's existence conditions with the co-op partner merged into the script side.
     bool buildingsExistFor(int side) const;
     bool unitsExistFor(int side) const;
+    // Building / unit of `type` exists for `side`; co-op own base: the partner's side counts as the script side's
+    // (MrChaser and strategyfun's co-op stream, E6V1: the partner captured the starport and the mission was lost).
+    bool buildingTypeExistsFor(int side, int type) const;
+    bool unitTypeExistsFor(int side, int type) const;
     void applyMpRules();
     bool orderAllowed(const Order& o) const;  // multiplayer: the lobby rules allow this order
     MpState mp_;
@@ -2196,18 +2531,43 @@ private:
     std::vector<RallyPoint> rallyPoints_;    // not original (rally.cpp)
     std::vector<RallyPending> rallyPending_;
     std::vector<AttackMove> attackMoves_;    // not original (attack_move.cpp); saved from v9
+    std::vector<QueuedOrder> orderQueue_;    // not original (order_queue.cpp); saved in a marked tail
+    bool dispatchingQueue_ = false;          // processOrder runs a queued step (keeps the list); never set between ticks
     // Modern movement (not original; modern_move.cpp): the switch is saved (v10: the world
     // section's modern tail); the rest is scratch rebuilt every tick, not saved.
     bool modernMovement_ = false;
+    std::array<std::vector<FactoryQueue>, kMaxSides> factoryLines_;  // optional v28 tail
+    std::array<std::vector<std::uint8_t>, kMaxSides> construction_;  // pending types, optional v28 tail
+    bool factoryQueues_ = false;
+    bool veterancy_ = false;
+    void grantImperialRank(int side, int index);
+    struct VeteranSource {
+        int side = -1, index = -1;
+        unsigned enemies = 0;
+    };
+    VeteranSource veteranSource(int side, int index);
+    void creditDestruction(VeteranSource source, int victim, std::uint32_t value, const Unit* lost = nullptr);
     bool infantryTurns_ = false;           // "Infantry turns: On the move", optional world tail (v26)
     bool buildTopRow_ = false;               // not original (production.cpp); saved from v13 in the rules tail
     bool wallRepair_ = false;                // not original (production.cpp); saved from v20 in the rules tail
     bool ignoreLastHarvesters_ = false;      // "Last enemy units: Ignore harvesters"; saved from v22 in the rules tail
     bool wormsEatThumpers_ = false;          // "Worms eat thumpers"; saved from v23 in the rules tail
     bool freeHarvester_ = false;             // "Free harvester when none left"; saved from v24 in the rules tail
+    bool noBuildingDecay_ = false;           // "Concrete: Not needed" (first "Building decay: Off"); saved in the Slon rules tail (save v29+ after integration)
+    bool fireOnTheMove_ = false;             // "Firing on the move: On"; saved in the Slon rules tail
+    // 0.0.7 rules (savegame.cpp kRules007Version tail, only when one is not Original):
+    int buildSpeedPercent_ = 100;            // "Build speed" 100 / 150 / 200 / 300
+    bool noMpOnlyUnits_ = false;             // "Multiplayer-only units: Off"
+    bool idleHarvesters_ = false;            // "Idle harvesters: Back to work"
+    bool pushInfantry_ = false;              // "Building placement: Push infantry" (PUSH world tail; fits the padding)
+    // "Idle harvesters": the idle harvesters seen so far, two words each: side << 16 | slot index, then the tick it was
+    // first seen idle (economy.cpp updateIdleHarvesters; ordered by side and slot). Saved with the rule.
+    std::vector<std::uint32_t> idleHarvesterSince_;
     // "Free harvester when none left": per side the tick it was first seen with a refinery and no harvester (0 = not
     // waiting); saved with the rule (v24).
     std::array<std::uint32_t, kMaxSides> freeHarvesterSince_{};
+    // "Building placement: Push infantry": per side the building waiting for the soldiers to leave (saved with the rule).
+    std::array<PendingPlacement, kMaxSides> pendingPlacement_{};
     int starportOrderLimit_ = 6;             // "Starport order limit": 6 original, 10/15/20, 0 Unlimited; saved from v21
     bool starportRetry_ = false;             // not original (economy.cpp); saved from v13 in its own tail
     bool modernAi_ = false;                  // not original (ai_modern.cpp); saved from v14 in the rules tail

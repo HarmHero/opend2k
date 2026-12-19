@@ -7,8 +7,10 @@
 // formats/language.hpp "per-source code pages").
 
 #include "formats/community.hpp"
+#include "formats/map.hpp"
 #include "formats/uib.hpp"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,7 @@ struct MissionInfo {
     bool standardName = false;  // a stock original-campaign label, including the Gruntmods form
     std::string author;
     std::string briefing;   // plain text, '\n' separated paragraphs
+    std::string coopBriefing;  // CoopBriefing= (0.0.7): the extra co-op note, plain text (empty: none)
     bool briefingNeedsUnverifiedUib = false;  // requested custom table is outside the fingerprinted mods folder
     int side = 0;           // SideId
     int house = 0;          // 0 Atreides, 1 Harkonnen, 2 Ordos (campaign); SideId-derived otherwise
@@ -46,6 +49,7 @@ struct SkirmishMap {
     int maxPlayers = 8;
     bool localizedName = false;  // stock name from the text table, which may include a size/player annotation
     std::string stockName;  // canonical label from the English Text.UIB, empty for an authored name
+    formats::MapInfo info;  // checked header, plus actual start count on larger maps
 };
 
 struct Catalog {
@@ -58,6 +62,27 @@ struct Catalog {
 
     static Catalog load(const std::string& dataDir);
 };
+
+// A user map (docs/map-editor.md "Playing user maps"): a package of the map editor in the user maps folder. Drafts
+// (Playable=No) are not listed. Rows for the Skirmish page and the multiplayer host lists (the groups are Astra's).
+struct UserMap {
+    std::string stem, name, author, description;
+    std::string dir;   // the package folder: GameStart::contentOverlay
+    int width = 0, height = 0, players = 0;
+    bool mission = false;
+    int starts = 0, side = 0, house = -1;
+    std::string mapPath, tileset;
+    std::uint64_t checkedMapHash = 0;  // the bytes checked by the sharing rule
+    // Sharing (owner 2026-12-18): false when the map is (nearly) an original map - more than 95 % of its cells unchanged
+    // (editor/share_rule.hpp): it is played locally but never offered in a lobby. `shareNote` says why (translated).
+    bool shareable = true;
+    std::string shareNote;
+};
+// The playable user maps in `userMapsDir` (sorted by stem), each checked against the originals in `dataDir`.
+std::vector<UserMap> loadUserMaps(const std::string& userMapsDir, const std::string& dataDir);
+// The GameStart of a user map: the map by its name, the package as the overlay (its own tileset in a skirmish).
+struct GameStart;
+GameStart userMapStart(const UserMap& m);
 
 extern const char* const kHouseNames[3];
 // A skirmish / multiplayer house for the lobbies (English key for tr()): the three, or "Emperor (OpenD2K)" for house 3

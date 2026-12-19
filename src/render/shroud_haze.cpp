@@ -164,7 +164,7 @@ HazeLook hazeLook(const SceneLight* l, double clock, float mapW, float mapH, con
 ShroudHaze2D::ShroudHaze2D(SDL_Renderer* r) : r_(r) {}
 
 ShroudHaze2D::~ShroudHaze2D() {
-    for (SDL_Texture* t : {bigPos_, bigNeg_, cloudTone_, patch_, gust_, glow_, clump_, blob_, target_, scratch_})
+    for (SDL_Texture* t : {bigPos_, bigNeg_, cloudTone_, patch_, gust_, glow_, clump_, blob_, target_, scratch_, explored_})
         if (t) SDL_DestroyTexture(t);
     for (Mips* m : {&stria_, &grain_, &veilStreak_}) freeMips(*m);
     if (state_) SDL_DestroyGPURenderState(state_);
@@ -233,6 +233,71 @@ bool ShroudHaze2D::draw(SDL_Texture* mask, const SDL_FRect& dst, const SDL_FRect
 }
 
 // ---- The shader-free twin of haze2d_fs (render/shroud_haze.hpp). ----
+
+// The same low moving sheets as hzExplored. Evaluate one sample per
+// visible mask texel, never over the whole map or the full output image.
+bool ShroudHaze2D::drawExplored(const std::vector<std::uint32_t>& pixels, int tw, int th, const SDL_FRect& dst, const SDL_FRect& view,
+                                const HazeLook& look) {
+    if (tw <= 0 || th <= 0 || dst.w <= 0 || dst.h <= 0) return false;
+    const float sx = dst.w / tw, sy = dst.h / th;
+    const int x0 = std::max(0, int(std::floor((view.x - dst.x) / sx)) - 1);
+    const int y0 = std::max(0, int(std::floor((view.y - dst.y) / sy)) - 1);
+    const int w = std::min(tw, int(std::ceil((view.x + view.w - dst.x) / sx)) + 1) - x0;
+    const int h = std::min(th, int(std::ceil((view.y + view.h - dst.y) / sy)) + 1) - y0;
+    if (w <= 0 || h <= 0) return true;
+    const auto& noise = hazeNoise();
+    const float wx = look.wind[0], wy = look.wind[1], t = look.wind[2] / 3600.f;
+    const float dx = look.map[0] / tw, dy = look.map[1] / th;
+    const float glow[3] = {look.hi[0] * std::lerp(1.04f, 1.41f, look.sun[2]), look.hi[1] * std::lerp(1.06f, 1.69f, look.sun[2]),
+                           look.hi[2] * std::lerp(1.08f, 1.82f, look.sun[2])};
+    exploredPixels_.resize(std::size_t(w) * h);
+    bool drawn = false;
+    for (int j = 0; j < h; ++j) {
+        const float y = (y0 + j + .5f) * dy;
+        for (int i = 0; i < w; ++i) {
+            const float g = float(pixels[std::size_t(y0 + j) * tw + x0 + i] & 255) / 255.f;
+            auto& out = exploredPixels_[std::size_t(j) * w + i];
+            if (g <= 0.f) {
+                out = 0;
+                continue;
+            }
+            drawn = true;
+            const float x = (x0 + i + .5f) * dx;
+            const float u = wx * x + wy * y, v = wx * y - wy * x;
+            const float cloud = noiseAt(noise.cloud, HazeNoise::kCloudSize, u / 640 - 82 * t, v / 352 - 4 * t, 0);
+            const float billow = noiseAt(noise.cloud, HazeNoise::kCloudSize, u / 640 - 82 * t, v / 352 - 4 * t, 3);
+            const float veil =
+                noiseAt(noise.cloud, HazeNoise::kCloudSize, u / 492 - 149 * t + billow * .18f, v / 285 - 9 * t + cloud * .18f, 3);
+            const float wisp = noiseAt(noise.wisp, HazeNoise::kWispSize, u / 612 - 207 * t + cloud * .29f, v / 258 - 11 * t + veil * .29f, 0);
+            const auto ease = [](float k) {
+                k = std::clamp(k, 0.f, 1.f);
+                return k * k * (3 - 2 * k);
+            };
+            const float body = std::clamp(.5f + (billow + veil - 1.f) * 1.1f + (cloud - .5f) * .61f, 0.f, 1.f);
+            const float wisps = ease((wisp - .19f) / .63f);
+            const float rim = g + g * (1 - g) * (cloud - .5f) * 1.6f;
+            const float light = std::min(1.f, .06f + .55f * body + .43f * wisps);
+            const float alpha = ease(rim) * (.36f + .16f * body + .09f * wisps);
+            const auto channel = [&](int k) { return std::lerp(look.lo[k] * .42f, glow[k], light * light) * alpha; };
+            out = rgba(channel(0), channel(1), channel(2), alpha);
+        }
+    }
+    if (!drawn) return true;
+    if (!explored_ || explored_->w < w || explored_->h < h) {
+        if (explored_) SDL_DestroyTexture(explored_);
+        explored_ = SDL_CreateTexture(r_, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, (w + 31) & ~31, (h + 31) & ~31);
+        if (!explored_) return false;
+        SDL_SetTextureScaleMode(explored_, SDL_SCALEMODE_LINEAR);
+        if (!SDL_SetTextureBlendMode(explored_, SDL_BLENDMODE_BLEND_PREMULTIPLIED)) {
+            SDL_DestroyTexture(explored_);
+            explored_ = nullptr;
+            return false;
+        }
+    }
+    const SDL_Rect region{0, 0, w, h};
+    const SDL_FRect src{0, 0, float(w), float(h)}, area{dst.x + sx * x0, dst.y + sy * y0, sx * w, sy * h};
+    return SDL_UpdateTexture(explored_, &region, exploredPixels_.data(), w * 4) && SDL_RenderTexture(r_, explored_, &src, &area);
+}
 
 void ShroudHaze2D::freeMips(Mips& m) {
     for (SDL_Texture*& t : m.t) {

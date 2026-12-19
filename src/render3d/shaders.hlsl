@@ -666,6 +666,19 @@ cbuffer ModelFU : register(b0, space3) {
                        // zw: vehicle wrecks (wreckChar; 0, 0 = a live model)
     float4 mPs1Amb;    // PS1 disc models: rgb = the house ambient (GTE back colour / 4096), w = 1 on
 };
+// Look through the opening at a part underneath the workshop floor. The
+// projection retains parallax. Only rays crossing the well can see the part.
+// frame.xy is the centre, zw the lane direction times the half-width.
+float wellLight(float3 p, float3 eye, float4 frame, float4 cut) {
+    const float h = cut.y - p.y;
+    if (h <= 0.0 || h >= -cut.w) discard;
+    const float2 hit = p.xz + (eye.xz - p.xz) * (h / max(eye.y - p.y, 0.001)) - frame.xy;
+    const float width = length(frame.zw);
+    const float2 axis = frame.zw / width;
+    if (abs(dot(hit, axis)) > -cut.z || abs(dot(hit, float2(axis.y, -axis.x))) > width) discard;
+    return 1.0 - smoothstep(0.0, -cut.w, h);
+}
+
 // A building's part above one of its walkable cells (higher than its floor)?
 bool WalkPart(float3 wpos) {
     const float2 c = floor((wpos.xz - mWalk.xy) / 32.0);
@@ -685,8 +698,10 @@ float4 model_fs(MVOut i, bool front : SV_IsFrontFace) : SV_Target0 {
         if (mMap.w > 0.0) emit = saturate((1.0 - t.a) * 2.0) * mMap.w;
     }
     // Build-up / selling: the part above the cut is a hologram of cyan scan lines, a warm band glows below it.
-    float band = 0.0, rockK = 0.0;
-    if (mWalkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
+    float band = 0.0, rockK = 0.0, liftLight = 1.0;
+    if (mWalkMode.w < 0.0 && mWalkMode.z < 0.0) {
+        liftLight = wellLight(i.wpos, mFog.xyz, mWalk, mWalkMode);
+    } else if (mWalkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
         const float h = i.wpos.y - mWalkMode.y;
         if (h < 0.0) discard;  // still below the ground
         const float jag = frac(sin(dot(floor(i.wpos.xz * 0.45), float2(12.9898, 78.233))) * 43758.5453);
@@ -769,6 +784,8 @@ float4 model_fs(MVOut i, bool front : SV_IsFrontFace) : SV_Target0 {
     c.rgb += glow * emit;  // may exceed 1 (HDR: blooms)
     if (ember > 0.0) c.rgb += float3(2.6, 0.7, 0.12) * ember;
     c.rgb += float3(1.0, 0.55, 0.2) * (band * band * 1.6) + float3(1.0, 0.95, 0.85) * pow(band, 12.0);
+    // Let the shaft bed show through in deep shadow before the part rises into the light.
+    c.rgb *= 0.08 + 0.92 * liftLight;
     const float f = smoothstep(mFogColor.a, mFog.w, distance(i.wpos, mFog.xyz)) * aerialK();
     c.rgb = lerp(c.rgb, mFogColor.rgb, f);
     // The shroud after the haze (model_fs in models_msl.hpp; light.w 2: a flyer, along the view ray).
@@ -780,11 +797,24 @@ float4 model_fs(MVOut i, bool front : SV_IsFrontFace) : SV_Target0 {
         SHROUD_AT(ModelShroud, ModelShroudSamp, sp, mMap.xy, shroudK);
         c.rgb *= 1.0 - shroudK;
     }
-    return float4(c.rgb, mSunDir.w);
+    return float4(c.rgb, mSunDir.w * saturate(2.2 * liftLight));
 }
 
 float4 shadow_fs(MVOut i) : SV_Target0 {
     return float4(0.0, 0.0, 0.0, mMap.z);
+}
+
+// silhouette_fs (MSL twin in models_msl.hpp): an own unit's model where something nearer hides it (drawn depth-tested
+// GREATER, no depth write; Settings::unitSilhouettes) - a thin outline in the house colour (mHouse.rgb): where the
+// surface turns away from the eye (mFog.xyz), a band ~mHouse.w px wide through the screen derivative of n.v, plus the
+// faces seen edge-on (flat-shaded hulls); the faces turned away are dropped; inside it a faint fill (alpha mSunDir.w), the outline alpha mMap.w.
+float4 silhouette_fs(MVOut i) : SV_Target0 {
+    const float nv = dot(normalize(i.nrm), normalize(mFog.xyz - i.wpos));
+    if (nv < -0.05) discard;  // (the far side: the hidden layers would pile up)
+    const float ndv = abs(nv);
+    const float band = max(fwidth(ndv), 1e-4) * mHouse.w;
+    const float edge = max(1.0 - smoothstep(0.0, band, ndv), 1.0 - smoothstep(0.06, 0.18, ndv));
+    return float4(mHouse.rgb, lerp(mSunDir.w, mMap.w, edge));
 }
 
 // ================================================================================== Reimagined models (PBR)
@@ -832,8 +862,10 @@ float4 model_pbr_fs(MVOut i, bool front : SV_IsFrontFace) : SV_Target0 {
         const float2 nxy = ModelNrmMap.Sample(ModelNrmSamp, i.uv).xy * 2.0 - 1.0;
         tn = float3(nxy, sqrt(saturate(1.0 - dot(nxy, nxy))));
     }
-    float band = 0.0, rockK = 0.0;
-    if (mWalkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
+    float band = 0.0, rockK = 0.0, liftLight = 1.0;
+    if (mWalkMode.w < 0.0 && mWalkMode.z < 0.0) {
+        liftLight = wellLight(i.wpos, mFog.xyz, mWalk, mWalkMode);
+    } else if (mWalkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
         const float h = i.wpos.y - mWalkMode.y;
         if (h < 0.0) discard;  // still below the ground
         const float jag = frac(sin(dot(floor(i.wpos.xz * 0.45), float2(12.9898, 78.233))) * 43758.5453);
@@ -924,6 +956,8 @@ float4 model_pbr_fs(MVOut i, bool front : SV_IsFrontFace) : SV_Target0 {
     c.rgb += glow * emit;
     if (ember > 0.0) c.rgb += float3(2.6, 0.7, 0.12) * ember;
     c.rgb += float3(1.0, 0.55, 0.2) * (band * band * 1.6) + float3(1.0, 0.95, 0.85) * pow(band, 12.0);
+    // Let the shaft bed show through in deep shadow before the part rises into the light.
+    c.rgb *= 0.08 + 0.92 * liftLight;
     const float fo = smoothstep(mFogColor.a, mFog.w, distance(i.wpos, mFog.xyz)) * aerialK();
     c.rgb = lerp(c.rgb, mFogColor.rgb, fo);
     // The shroud after the haze (model_fs in models_msl.hpp; light.w 2: a flyer, along the view ray).
@@ -935,7 +969,7 @@ float4 model_pbr_fs(MVOut i, bool front : SV_IsFrontFace) : SV_Target0 {
         SHROUD_AT(ModelShroud, ModelShroudSamp, sp, mMap.xy, shroudK);
         c.rgb *= 1.0 - shroudK;
     }
-    return float4(c.rgb, mSunDir.w);
+    return float4(c.rgb, mSunDir.w * saturate(2.2 * liftLight));
 }
 
 // ================================================================================== designed terrain
@@ -2569,6 +2603,29 @@ float4 fx_fs(FxOut i) : SV_Target0 {
             k = exp(-q.y * q.y * 6.0) * along * along * smoothstep(1.0, 0.85, q.x);
         } else {
             const float rf = sqrt(r2);
+            if (i.aux.w > 0.5 && i.aux.w < 1.5) {
+                // Model-mounted flash. q = 0 is the animated tip, +x follows its projected axis.
+                const float along = q.x / max(0.24, i.aux.y);
+                const float run = saturate(along);
+                const float4 n = FxNoise.Sample(FxNoiseSamp, float3(along * 0.58 - t * 0.26, q.y * 1.85, seed * 5.2 + t * 0.1));
+                const float breakup = n.r + 0.45 * n.g - 0.725;
+                const float y = q.y + (breakup * 0.17 + (seed - 0.5) * 0.085) * run;
+                const float w = y / (0.034 + run * (0.163 - 0.12 * run));
+                const float lengthK = 0.77 + breakup * 0.52 - t * 0.31;
+                const float start = smoothstep(-0.02, 0.066, along);
+                const float jet = exp(-w * w * 1.8) * start * (1.0 - smoothstep(0.08, max(0.2, lengthK), along));
+                const float wing = abs(y) - run * (0.63 + seed * 0.2);
+                const float fork = exp(-wing * wing * 890.0) * smoothstep(0.015, 0.13, along)
+                                 * (1.0 - smoothstep(0.14, 0.42, along - breakup * 0.24)) * (1.0 - t);
+                const float root = exp(-r2 * 245.0);
+                const float halo = exp(-r2 * 10.0) * 0.032;
+                const float mist = exp(-y * y * 31.0 - (along - 0.25) * (along - 0.25) * 8.0)
+                                * saturate(0.21 + breakup * 1.22) * start;
+                const float3 rgb = i.emit.rgb * (jet * 0.92 + fork * 0.29 + root + halo)
+                                 + float3(0.91, 1.55, 2.45) * (root + jet * jet)
+                                 + float3(1.45, 0.51, 0.064) * mist;
+                return float4(rgb * i.albedo.a * (1.0 - f) * saturate(1.0 - r2), 0.0);
+            }
             if (i.aux.w < -0.5) {
                 // glint (rays < 0: a gem catching the light): a tight white-hot core, a faint halo, -rays thin
                 // straight rays (no muzzle tongue)
@@ -2599,7 +2656,7 @@ float4 fx_fs(FxOut i) : SV_Target0 {
         const float n = n1.r * 0.6 + n2.r * 0.4;
         if (mode > 5.5) {
             // ground dust shadow (MSL twin: cinematic_msl.hpp)
-            const float d = exp(-r2 * 2.6) * saturate(0.6 + (n - 0.5) * 1.6) * smoothstep(1.0, 0.6, r);
+            const float d = exp(-r2 * 3.0) * saturate(0.8 + (n - 0.5) * 0.6) * smoothstep(1.0, 0.5, r);
             const float a = d * i.albedo.a * (1.0 - f);
             if (a < 0.002) discard;
             return float4(0.0, 0.0, 0.0, a);
@@ -3098,6 +3155,41 @@ HzOver hazeClearOver(HzOver o, float k, float lowest) {
     return o;
 }
 
+// Previously explored ground gets two low sheets moving at different
+// speeds. They sample world coordinates, so the camera never drags them.
+// Neither layer contributes to the opaque storm or the raised dust.
+float4 hzExplored(float2 p, float fp, Texture2D<float4> mask, SamplerState ms) {
+    if (hzMap.w < 0.5 || any(p < 0.0) || any(p > hzMap.xy)) return float4(0.0, 0.0, 0.0, 0.0);
+    const float fog = mask.SampleLevel(ms, p / hzMap.xy, 0.0).r;
+    if (fog < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    const float2 wind = hzWind.xy;
+    const float2 q = float2(dot(p, wind), dot(p, float2(-wind.y, wind.x)));
+    const float t = hzWind.z / 3600.0;
+    const float lf = log2(max(fp, 0.5));
+    const float2 uv = q / float2(640.0, 352.0) - float2(82.0, 4.0) * t;
+    const float4 cloud = HzCloud.SampleLevel(HzCloudSamp, uv, max(0.0, lf - 0.5));
+    const float2 eddy = q / float2(492.0, 285.0) - float2(149.0, 9.0) * t + cloud.ar * 0.18;
+    const float veil = HzCloud.SampleLevel(HzCloudSamp, eddy, max(0.0, lf + 1.0)).a;
+    const float2 streak = q / float2(612.0, 258.0) - float2(207.0, 11.0) * t + float2(cloud.r, veil) * 0.29;
+    const float wisp = HzWisp.SampleLevel(HzWispSamp, streak, max(0.0, lf + 3.0)).r;
+    // Two rolling layers break up the faster, wind-combed dust.
+    // Red reaches zero at the clear side even as the boundary stirs.
+    const float body = saturate(0.5 + (cloud.a + veil - 1.0) * 1.1 + (cloud.r - 0.5) * 0.61);
+    const float wisps = smoothstep(0.19, 0.82, wisp);
+    const float rim = fog + fog * (1.0 - fog) * (cloud.r - 0.5) * 1.6;
+    const float light = saturate(0.06 + body * 0.55 + wisps * 0.43);
+    const float3 glow = hzHi.rgb * lerp(float3(1.04, 1.06, 1.08), float3(1.41, 1.69, 1.82), hzSun.z);
+    const float3 dust = lerp(hzLo.rgb * 0.42, glow, light * light);
+    const float a = smoothstep(0.0, 1.0, rim) * (0.36 + 0.16 * body + 0.09 * wisps);
+    return float4(dust * a, a);
+}
+HzOver hzOverExplored(HzOver storm, float4 dust) {
+    const float openGround = 1.0 - storm.a;
+    storm.rgb += openGround * dust.rgb;
+    storm.a += openGround * dust.a;
+    return storm;
+}
+
 // haze2d_fs: SDL's GPU-renderer vertex stage (TmIn: colour, uv); slot 0 = the drawn soft shroud mask (uv 0..1 over
 // the map, beyond for the view outside it), slots 1 / 2 = the noise textures.
 Texture2D<float4> Hz2Mask : register(t0, space2);
@@ -3120,6 +3212,7 @@ float4 haze2d_fs(TmIn i) : SV_Target {
     const float2 p = i.uv * hzMap.xy;
     const float d = hz2Dark(p, i.color.a);
     const bool deep = d >= 0.999;  // deep in the storm: the pattern alone
+    const float4 dust = deep ? float4(0.0, 0.0, 0.0, 0.0) : hzExplored(p, hzWind.w, Hz2Mask, Hz2MaskSamp);
     const float3 mo = hzMotion(p);
     HzFront f;
     f.dense = 1.0;
@@ -3129,7 +3222,7 @@ float4 haze2d_fs(TmIn i) : SV_Target {
         const float dw = hz2Dark(pw, i.color.a);
         const float m1 = hz2Dark(pw - hzWind.xy * 64.0, i.color.a);
         const float m2 = hz2Dark(pw - hzWind.xy * 128.0, i.color.a);
-        if (max(max(d, dw), max(m1, m2)) < 0.002) return float4(0.0, 0.0, 0.0, 0.0);  // clear ground, no storm near
+        if (max(max(d, dw), max(m1, m2)) < 0.002) return float4(dust.rgb / max(dust.a, 1e-4), dust.a);  // clear ground, no storm near
         f = hazeFront(p, hzWind.w, mo, dw, m1, m2);
         if (hzMap.z > 1.5) f.veil = max(f.veil, hazeBeyondVeil(length(max(max(-p, p - hzMap.xy), float2(0.0, 0.0)))));
     }
@@ -3137,7 +3230,7 @@ float4 haze2d_fs(TmIn i) : SV_Target {
     float3 pat = hzMid.rgb;
     if (max(f.dense, lowest) > 0.003) pat = hazePattern(p, hzWind.w, mo);
     if (deep) return float4(pat, 1.0);
-    const HzOver o = hazeClearOver(hazeOver(f, lowest, pat), hzClear(p), lowest);
+    const HzOver o = hzOverExplored(hazeClearOver(hazeOver(f, lowest, pat), hzClear(p), lowest), dust);
     return float4(o.rgb / max(o.a, 1e-4), o.a);
 }
 
@@ -3230,17 +3323,30 @@ float4 haze3d_fs(float4 pos : SV_Position) : SV_Target0 {
     const float fp = max(length(ddx(g)), length(ddy(g)));
     // (a full-size depth - the sand smoke's base, smoke2 - is read half a texel off: its four taps make a 2 x 2 box, a
     // one-pixel soft edge beside the multisampled geometry instead of stairs; the half-size depth as before)
-    const float2 h = px * hz3View.w - (hz3View.w > 0.99 ? 1.0 : 0.5);
-    const float2 b = floor(h), f = h - b;
-    const float4 d00 = hz3Dark(b + float2(0.5, 0.5), g), d10 = hz3Dark(b + float2(1.5, 0.5), g);
-    const float4 d01 = hz3Dark(b + float2(0.5, 1.5), g), d11 = hz3Dark(b + float2(1.5, 1.5), g);
-    const float4 dm = lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
+    // (stormedge: the full-size depth as a cross centred on the pixel + `seam`, a hidden neighbour's storm over it -
+    // haze_msl.hpp)
+    float4 dm;
+    float seam = 0.0;
+    if (hz3View.w > 0.99) {
+        const float2 c = floor(px) + 0.5;
+        const float4 dc = hz3Dark(c, g), dl = hz3Dark(c - float2(1.0, 0.0), g), dr = hz3Dark(c + float2(1.0, 0.0), g);
+        const float4 du = hz3Dark(c - float2(0.0, 1.0), g), dd = hz3Dark(c + float2(0.0, 1.0), g);
+        dm = (dc * 4.0 + dl + dr + du + dd) * 0.125;
+        seam = 0.85 * smoothstep(0.8, 0.98, max(max(dl.x, dr.x), max(du.x, dd.x)));
+    } else {
+        const float2 h = px * hz3View.w - 0.5;
+        const float2 b = floor(h), f = h - b;
+        const float4 d00 = hz3Dark(b + float2(0.5, 0.5), g), d10 = hz3Dark(b + float2(1.5, 0.5), g);
+        const float4 d01 = hz3Dark(b + float2(0.5, 1.5), g), d11 = hz3Dark(b + float2(1.5, 1.5), g);
+        dm = lerp(lerp(d00, d10, f.x), lerp(d01, d11, f.x), f.y);
+    }
     const bool smoke = hz3Xtra.x > 0.0;  // (smoke4: the sand smoke's base - haze_msl.hpp)
     float d = saturate(dm.x);
     const float lit = saturate(dm.y);
     if (smoke && d < 0.999 && all(dm.zw >= float2(0.0, 0.0)) && all(dm.zw <= hzMap.xy))
         d = max(d, Hz3Eased.SampleLevel(Hz3EasedSamp, dm.zw / hzMap.xy, 0.0).a);
     const bool deep = d >= 0.999;  // deep in the storm: the pattern alone
+    const float4 dust = deep ? float4(0.0, 0.0, 0.0, 0.0) : hzExplored(dm.zw, fp, Hz3Mask, Hz3MaskSamp);
     const float3 mo = hzMotion(g);
     HzFront e;
     e.dense = 1.0;
@@ -3254,7 +3360,7 @@ float4 haze3d_fs(float4 pos : SV_Position) : SV_Target0 {
             m1 = max(m1, hz3UpwindT(Hz3Eased, Hz3EasedSamp, pw - hzWind.xy * 64.0));
             m2 = max(m2, hz3UpwindT(Hz3Eased, Hz3EasedSamp, pw - hzWind.xy * 128.0));
         }
-        if (max(max(d, dw), max(m1, m2)) < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+        if (max(max(d, dw), max(m1, m2)) < 0.002) return dust;
         e = hazeFront(g, fp, mo, dw, m1, m2, smoke ? hz3Xtra.y : 1.0);
         if (smoke) {
             const float kb = smoothstep(0.02, 0.3, dw);
@@ -3278,13 +3384,14 @@ float4 haze3d_fs(float4 pos : SV_Position) : SV_Target0 {
         if (hz3Edge.x > 0.5) e.veil = max(e.veil, hazeBeyondVeil(length(max(max(-dm.zw, dm.zw - hzMap.xy), float2(0.0, 0.0)))));
     }
     float3 pat = hzMid.rgb;
-    if (max(e.dense, lit) > 0.003) pat = hazePattern(g, fp, mo);
+    if (max(max(e.dense, lit), seam) > 0.003) pat = hazePattern(g, fp, mo);
     if (deep) return float4(pat, 1.0);
     float kc = hzClear(dm.zw);
     if (smoke && kc > 0.0)
         kc = saturate(kc * 1.5 + (hazeNoise(dm.zw * (1.0 / 23.0) + 7.1) * 0.65 + hazeNoise(dm.zw * (1.0 / 9.0) + 2.3) * 0.35 - 0.5) * 0.9);
-    const HzOver o = hazeClearOver(hazeOver(e, lit, pat), kc, lit);
-    return float4(o.rgb, max(1.0 - (1.0 - o.a) / max(1.0 - lit, 1e-3), smoothstep(0.8, 0.98, d)));
+    const HzOver o = hzOverExplored(hazeClearOver(hazeOver(e, lit, pat), kc, lit), dust);
+    const float a = max(1.0 - (1.0 - o.a) / max(1.0 - lit, 1e-3), smoothstep(0.8, 0.98, d));
+    return float4(lerp(o.rgb, pat, seam), lerp(a, 1.0, seam));  // (stormedge: the seam - haze_msl.hpp)
 }
 
 // The volumetric storm (3D Reimagined; docs/3d-mode.md "Volumetric sandstorm"; MSL twin kHaze3dVol in haze_msl.hpp, where
@@ -3487,7 +3594,8 @@ float4 haze3dcomp_fs(float4 pos : SV_Position) : SV_Target0 {
     }
     vm /= ws;
     const float A = saturate(vm.r);
-    if (A < 0.002 && lit < 0.002 && d < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    const float4 dust = hzExplored(dm.zw, fpP, Hz3Mask, Hz3MaskSamp);
+    if (A < 0.002 && lit < 0.002 && d < 0.002) return dust;
     const float tc = max(vm.a * hz3View.z, 1.0);
     const float2 fh = normalize(hz3Fwd.xz + float2(1e-5, 0.0));
     const float2 pv = hz3Eye.xz + r.xz * tc + fh * (hz3Eye.y - hz3Eye.w + r.y * tc);
@@ -3502,7 +3610,7 @@ float4 haze3dcomp_fs(float4 pos : SV_Position) : SV_Target0 {
     o.rgb += pat * more;
     o.a += more;
     if (d >= 0.999 && o.a >= 0.999) return float4(o.rgb / o.a, 1.0);
-    o = hazeClearOver(o, hzClear(dm.zw), lit);
+    o = hzOverExplored(hazeClearOver(o, hzClear(dm.zw), lit), dust);
     return float4(o.rgb, max(1.0 - (1.0 - o.a) / max(1.0 - lit, 1e-3), smoothstep(0.8, 0.98, d)));
 }
 

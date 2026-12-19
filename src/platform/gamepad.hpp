@@ -113,6 +113,8 @@ private:
     void ringPick(Session& s, Ui& ui, int slice);
     // The build ring (RB held).
     void openBuildRing(Session& s);
+    bool focusProducer(Session& s, int dir);
+    bool producerTrigger(int button) const;
     void buildRingButton(Session& s, Ui& ui, int button, bool down);
     void buildRingUpdate(Session& s, Ui& ui, float sx, float sy);
     void buildRingToMap(Session& s, Ui& ui);  // a placement / target mode started: back to the map with it on the cursor
@@ -169,11 +171,14 @@ private:
     double airAt_ = 0;
     // Ring
     int ringSlice_ = -1;
+    bool pingStickReady_ = false;  // let the command-ring flick return to centre first
     float ringX_ = 0, ringY_ = 0;
     bool ringUnits_ = true;
     bool ringRally_ = false;  // no units, one own factory selected: the Attack-move slice is Rally point
     // Build ring
     int brPage_ = 0, brSub_ = 0, brSlice_ = -1;  // page (render::BuildRingPage), 8-item sub-page, slot on it
+    render::BuildRingSite brSite_;
+    bool brTriggerHeld_ = false;
     std::vector<render::BuildRingItem> brItems_;  // the page's items (refreshed every frame)
     bool brConfirm_ = false;  // A held: +1 repeats
     double brRepeatAt_ = 0;

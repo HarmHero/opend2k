@@ -59,6 +59,9 @@ public:
         // scale on cliff cells, while the ground units use stays continuous (no holes where the tiles' sand
         // reaches into passable rock) and ramps at most kReimRamp. Off: the guide is exactly the plain one.
         bool reimagined = false;
+        // Decoration props (render/decor_props.hpp): cells under a drawn prop (w * h, 1 = prop; nullptr = none).
+        // The prop shows the object, so its cells get no boulder field (their clean ground is in the atlas).
+        const std::vector<std::uint8_t>* propMask = nullptr;
     };
     // Reimagined: the steepest ramp of the ground on passable cells (px rise per px, ~19 degrees).
     static constexpr float kReimRamp = 0.35f;

@@ -1,4 +1,6 @@
 #include "render/map_preview.hpp"
+#include "render/map_overview.hpp"
+#include "render/radar_view.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -7,6 +9,13 @@
 #include <exception>
 
 namespace d2k::render {
+
+void MapPreview::clear() {
+    if (tex_) SDL_DestroyTexture(tex_);
+    tex_ = nullptr;
+    w_ = h_ = 0;
+    spawns_.clear();
+}
 
 MapPreview::~MapPreview() {
     if (tex_) SDL_DestroyTexture(tex_);
@@ -36,35 +45,37 @@ void MapPreview::build(const formats::MapFile& map, const std::string& tilesetPa
         }
         it = tileColours_.emplace(tilesetPath, std::move(colours)).first;
     }
-    const auto& colours = it->second;
-    if (!tex_ || w_ != map.width || h_ != map.height) {
-        if (tex_) SDL_DestroyTexture(tex_);
+    auto image = MapOverview::preview(map, it->second);
+    if (image.pixels.empty()) {
+        clear();
+        return;
+    }
+    if (!tex_ || w_ != map.width || h_ != map.height || step_ != image.cellsPerTexel) {
+        clear();
         w_ = map.width;
         h_ = map.height;
-        tex_ = w_ > 0 && h_ > 0 ? SDL_CreateTexture(r_, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w_, h_) : nullptr;
-        if (tex_) SDL_SetTextureScaleMode(tex_, SDL_SCALEMODE_NEAREST);
+        step_ = image.cellsPerTexel;
+        tex_ = SDL_CreateTexture(r_, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, image.width, image.height);
+        if (tex_) SDL_SetTextureScaleMode(tex_, radar::largeMap(w_, h_) ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
     }
-    spawns_.clear();
-    std::vector<formats::Rgba> px(static_cast<std::size_t>(w_) * h_, 0xFF000000u);
-    for (int y = 0; y < h_; ++y)
-        for (int x = 0; x < w_; ++x) {
-            const auto& c = map.at(x, y);
-            const int t = c.tile & 0x0FFF;
-            formats::Rgba v = t < static_cast<int>(colours.size()) ? colours[t] : 0xFF000000u;
-            if (c.special == 1) v = 0xFF2F7FD8u;       // thin spice (orange)
-            else if (c.special == 2) v = 0xFF1F5FB0u;  // thick spice
-            else if (c.special == 0x17) spawns_.push_back({x, y});
-            px[static_cast<std::size_t>(y) * w_ + x] = v;
-        }
-    if (tex_) SDL_UpdateTexture(tex_, nullptr, px.data(), w_ * 4);
+    spawns_ = std::move(image.spawns);
+    if (tex_ && !SDL_UpdateTexture(tex_, nullptr, image.pixels.data(), image.width * 4)) clear();
 }
 
-void MapPreview::draw(const SDL_FRect& area) const {
-    if (!tex_) return;
+SDL_FRect MapPreview::drawTerrain(const SDL_FRect& area) const {
+    if (!tex_ || w_ <= 0 || h_ <= 0 || area.w <= 0 || area.h <= 0) return {};
     const float s = std::min(area.w / w_, area.h / h_);
     const float mw = w_ * s, mh = h_ * s;
     const SDL_FRect dst{std::round(area.x + (area.w - mw) / 2), std::round(area.y + (area.h - mh) / 2), mw, mh};
-    SDL_RenderTexture(r_, tex_, nullptr, &dst);
+    const SDL_FRect src{0, 0, float(w_) / step_, float(h_) / step_};
+    SDL_RenderTexture(r_, tex_, step_ > 1 ? &src : nullptr, &dst);
+    return dst;
+}
+
+void MapPreview::draw(const SDL_FRect& area) const {
+    const auto dst = drawTerrain(area);
+    if (dst.w <= 0) return;
+    const float s = dst.w / w_;
     const float d = std::max(4.0f, s * 3);
     for (const auto& sp : spawns_) {
         const float cx = dst.x + (sp[0] + 0.5f) * s, cy = dst.y + (sp[1] + 0.5f) * s;

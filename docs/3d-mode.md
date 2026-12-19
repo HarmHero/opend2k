@@ -317,7 +317,9 @@ view uses the same mask without the dissolve.) Distance haze towards a dusty fog
 Every terrain style levels the ground under buildings (`Terrain::updateFoundations`, called every frame by
 `Renderer3D::render`; a sorted list of footprints is compared, so it costs nothing until a building is
 placed or removed). Models stand on the levelled height (`Terrain::foundationAt`, docs/3d-models.md
-"Placement"); units on the footprint stand on it too. Before foundations existed, building models were placed at
+"Placement"). The height sample comes from the first occupied cell. A heavy factory leaves the top-left
+corner of its box empty, so that corner can be higher or belong to another building. Vehicles on the apron
+stand on the same foundation as the workshop. Before foundations existed, building models were placed at
 the art box's highest terrain point, so on uneven ground parts of them hovered. The 2D Enhanced terrain bake
 (`terrain_bake.cpp`) keeps the natural relief (`enableFoundations(false)`). Heights come from `hNat_` (the
 heightfield before foundations, kept per vertex because the faithful relief comes from the layout guide that
@@ -551,6 +553,10 @@ optimised in Debug builds too); one more texture (16 MB with mips for 64 x 64) a
 rock pixel (5 taps each while magnified; 3D A5V1 at 2560 x 1600 stays at the 120 Hz frame time). Without the crag texture (older asset folders: run tools/fetch_terrain_assets.py) the cliff
 material stands in. A tileset that cannot be classified gets the Designed layout.
 
+Decoration props (0.0.7, docs/decoration-props.md): where the tiles paint a wreck, bones or a ruin and an art pack has
+the prop's model, the guide reads clean ground there (the atlas remap) and puts no boulder field on its cells
+(`Params::propMask`); the model stands on top (`ModelRenderer::addDecor`).
+
 State and open items (checkpoint 4, 2026-11-11): docs/enhanced-graphics.md "Designed (faithful)" - cliff polish,
 the wasteland tileset's near-black faces, the boulder mark on pale blocked rock, wrecks / bones art. Nothing
 3D-specific was tuned since checkpoint 3.
@@ -747,7 +753,17 @@ machine-gun round, start -> end) and `Projectile` (a shell / rocket in flight th
   3D renderer skips both (they draw and light the blast themselves). 2D never looks at the tags.
 - *Building death*: several blasts over ~1.3 s around the footprint after the first big one, a long burning column.
 - *Weapons*: HDR muzzle stars pointing along the shot, machine-gun tracers, glowing shell streaks, rocket smoke
-  trails with a motor glow.
+  trails with a motor glow. In Reimagined 3D a single cannon flash on a vehicle model follows the
+  model's animated attachment for 67 ms, including the displayed turn, bounce and recoil. The effect starts
+  at the centre of its quad and tapers along the projected model axis. The projectile and smoke leave from
+  the initial position.
+- Reimagined 3D can also follow a directed flash on the Siege Tank and alternate between two on
+  the Missile Tank. The oriented glTF nodes `fx_flash_N` share the positions of `fx_muzzle_N`.
+  Their local +Y gives the direction in glTF coordinates. Each event remembers its own slot while
+  the pose changes. With two valid markers, the existing moving streak and smoke are visible on
+  their own. An extra HDR glow over the same spot used to cover both housings. Other packs and
+  sprite fallbacks keep the earlier effect. The projectile, its timing and the game's shot log
+  are unchanged.
 - *Smoke*: burning wrecks and ruins send up bigger, longer columns; impacts throw dust on sand and sparks on armour;
   ground vehicles leave dust trails (thin on rock, none on concrete). Drop-in landings (building placement) feed the
   dust ring; with Reimagined on, the Modern effects' own landing dust is switched off (`Effects::setDropInDust`).
@@ -957,7 +973,7 @@ Owner: "we should not allow original sprites to go to 3D mode, because they don'
 - **No 3D art pack installed** (`Settings::modelPackInstalled()` false, e.g. a public build without the redesign
   pack): Options → Graphics shows the 3D tab with the note "needs the OpenD2K 3D art pack" (`Settings::kNeeds3dPackNote`,
   translated) instead of applying the preset, the Custom page's mode choice offers only Original / Enhanced (the
-  "Mode" and "3D" headers carry the note), the original SETTINGS page's preset button skips 3D, and a saved or
+  "Mode" and "3D" headers carry the note), and a saved or
   `--graphics 3d` choice runs as Enhanced with the log line `Graphics: 3D needs the OpenD2K 3D art pack ... using
   Enhanced`. The built-in `assets/models` pack (13 procedural models, no frames) does not count; it can still be
   picked with `modelPack=new` while a full 3D art pack supplies the billboards.
@@ -970,8 +986,8 @@ Owner: "we should not allow original sprites to go to 3D mode, because they don'
 - Not objects, still from the original art in 3D: **crates** (ground decals; Modern effects draw the spice bloom
   mound), the **craters** (terrain damage decals), the repair wrench icon, and with **Classic effects** the
   explosions and projectiles (14 explosion and 10 projectile types in the weapons gallery; Modern effects - the 3D
-  preset - replace them all). Sandworms have no sprite (as in 2D). The classic view key (Tab) still shows the 2D
-  1998 battlefield.
+  preset - replace them all). A travelling worm appears as moving sand. A swallow can show the
+  [Epic sandworm](#epic-sandworm). Tab still shows the 2D 1998 battlefield.
 
 ## Objects
 
@@ -1335,6 +1351,51 @@ the band lies on the plinth's side only; the occlusion uses the footprint's cell
 footprint (wind trap) gets a band a few px away from its walls; unit blots are not clipped by a building's deck (a
 harvester on the refinery's pad has its blot under the pad); the sprites of types without a model are darkened only
 by the picture's grade. Asset work (baked AO / wear, gap 2) and SSAO are later batches.
+
+### Epic sandworm
+
+Reimagined and 3D Classic with Modern effects, since 0.0.7. **Epic sandworm** is on by default in
+Options → Graphics → Custom → 3D and in the in-game Graphics menu. A change persists across presets
+(`settings.ini` key `epicSandworm`, command line `--epic-sandworm on|off`). The switch also controls the travelling
+worm's raised sand and compact blue sparks in 3D. Enhanced 2D with Modern effects always shows the
+[shifting sand](enhanced-graphics.md) and keeps its 2D swallow. Original and Classic effects stay unchanged. The separate **Worms eat thumpers** rule governs a deployed thumper. Ordinary
+infantry remain safe from worms.
+
+To watch a swallow with the local game and art pack, run this from the checkout. The camera looks at H5V1,
+where the demo wakes a worm near three parked vehicles.
+
+```sh
+D2K_VFX_DEMO=worm D2K_VFX_DEMO_SITE=42,38 build/d2k --map H5V1.MAP \
+  --vfx-demo --reveal --ticks 87 --game-speed 100 --graphics-preset 3d \
+  --effects modern --epic-sandworm on --window 1600x900 --at 43 37 \
+  --zoom 2.78 --camera-tilt 59 --tilt-with-zoom off
+```
+
+- `World::wormSwallow` records a `WormMeal` with the victim's pose before death and the original mouth animation
+  slot. Like shot events, the log covers the last 16 ticks. Loading clears it. The original state change, counters,
+  sound and explosions all run on the original tick. Save bytes, simulation hashes and network messages exclude
+  the log.
+- `render3d/sandworm.cpp` tracks visible meals, suppresses the matching maw and dead unit, and fixes the direction
+  of the bend at the instant of the strike. Both eyes see the same geometry. The pose clock stops on pause.
+  A second meal can hurry the dive at high game speeds. A very slow game keeps the old mouth hidden for its
+  remaining frames. Up to six strikes share a frame. Additional attacks use the existing maw sprite.
+- `render/worm_sand.cpp` records the sand pushed aside along the rendered course. `Renderer3D::uploadWormSand`
+  submits the raised surface to the terrain passes. The mesh follows the map grid so it can share the underlying
+  tile material, shadows and lighting. Collision, picking and the heights sampled by units stay on the original ground.
+- `sandworm_mesh.cpp` builds the continuous segmented body and throat along a curved spine. The lit wildlife
+  pass draws them, the broken ground and falling pieces, even with decorative wildlife off. Close views get
+  finer folds and six rows of teeth. `ModelRenderer::addSwallowed` lifts the unit in its own colours, bends the
+  hull and throws the turret loose. A thumper uses the infantry rig. Units without an installed model use their
+  sprite. The victim is visual only, so it cannot be selected or issued an order.
+- The teeth support the vehicle during the lift. It leaves them with the velocity of the lip, then gravity tips
+  it into the throat. The hull, lights and beams share one transform as it tumbles. The lamp positions come from
+  the captured victim and its model, so reusing its live unit slot cannot move the lights. They go out with the
+  explosion inside the mouth.
+- `sandworm_fx.cpp` samples the earlier pose of a ring to release grains of sand. Dust stays outside the moving
+  throat. Forked discharges follow the flank and share the travelling worm's glow and ribbon renderer.
+  `sandworm3d.cpp` puts these effects into the view with terrain depth, shroud checks and the effects budget.
+- `D2K_TEST_WORM_ONLY=1 build/game_test` exercises both game rules, the animation, the mesh, the effects and
+  infantry motion. The complete suite runs the same cases.
 
 ### Vehicle wrecks (Reimagined, 2026-11-18)
 
@@ -1995,6 +2056,16 @@ scales it directly); the particle pool (`kMaxParticles`) and `load()` bound it.
   size) meets the ground - so it peeks out on the side away from the sun instead of hiding under the puff - 1.15 x the
   puff's size (wider the higher it hangs), alpha = puff alpha x 0.6 (at most 0.4), fainter with height, faded by the
   fog. Premultiplied black: it only darkens the ground. Not drawn with the sun below ~3 degrees.
+  **stormedge (2026-12-19; owner recording 2026-12-19: large black blotches all over a battle)**: the shadows stacked
+  (hundreds of trail puffs at up to 0.4 each) into black blots, and each was a grid of up to 8 x 8 instances with 81
+  terrain look-ups a frame. Now (`CinematicFx::dustShadows`, before the draw order): alpha x 0.25 (at most 0.1),
+  fainter with height (/ (1 + h / 40)), its own fade gone by 60 % of the puff's life; the summed alpha is capped per
+  area (bilinear splat into a 32 px world grid, every shadow where the sum passes 0.16 scaled by 0.16 / sum - order
+  independent and continuous as puffs move, so nothing pops); past 320 shadows a stable hash of the puff's spawn number
+  keeps a share, fading over a 15 % margin; at most a 3 x 3 grid each on uneven ground; the shader's blob is softer
+  (noise contrast 0.6 instead of 1.6). Bigfight (H5V1 `--reveal --at 30 30`, zoom 1, tilt 40, 1280 x 800, Debug, 900
+  frames, `D2K_FX_STATS=1` now also prints the dust shadows and `prepare()`'s CPU time): scene-pass instances
+  3300 .. 6100 -> 740 .. 1420, `prepare()` 3.1 .. 4.5 ms -> 1.2 .. 1.8 ms CPU, frame avg 16.0 -> 14.3 ms.
 - Cost: one more instance per dust puff in the same draw call (2 noise samples per pixel of a ground blob), 5 terrain
   height lookups per dust puff per frame on the CPU; no allocations (the instance array and the order list are the
   ones that already grow to the frame's size).
@@ -2276,6 +2347,21 @@ at shallow tilts).**
   storm): 1920x1200 1.11 / 1.54 ms, 5120x1924 1.90 / 1.90 ms (start / tilted; smoke3 0.97 / 1.17 and 1.49 / 1.40) - the
   eased mask's look-ups in the base; over the 1.5 ms aim at 5K.
 
+**stormedge (2026-12-19; owner recording 2026-12-19 00.03.18: "flickering sandstorm on the edge in 3D", the storm's
+border along a raised plateau's lip crawling while the camera moves).**
+- **Cause**: the base read the full-size depth as a 2 x 2 box whose centre was half a pixel up-left of the pixel
+  (`h = px - 1`, taps at px - 0.5 and px + 0.5 of the previous texel). The depth is single-sample, the scene 4x MSAA: a
+  silhouette pixel on the lip holds part lit plateau, part black hidden ground (the lit shaders' full shroud), while its
+  depth says explored plateau. Where the hidden ground lay below / right of the lip the storm stopped half a pixel short,
+  so a one-pixel dark seam with stairs ran along the lip and jumped from pixel to pixel as the camera moved (seen with
+  `D2K_STORM_PUFFS_OFF=1` too: the base, not the puffs).
+- **Fix** (`haze3d_fs`, MSL + HLSL): the full-size depth is read as a cross centred on the pixel (itself x 4 + its four
+  edge neighbours), and a hidden neighbour's opaque storm reaches over the pixel (`seam` = 0.85 x smoothstep(0.8, 0.98)
+  of the darkest edge neighbour; colour and alpha mixed towards the storm's pattern by it). The half-size depth path
+  (v5 / 3D Classic) is unchanged. Presentation only, more storm never less: nothing hidden can show.
+- Check: H5V1 `--zoom 1.6 --camera-tilt 45`, a slow pan `D2K_CAMERA_MOVE="secs=2,wait=0.2,at=9:22:9.5:22.4"`,
+  `D2K_STORM_FREEZE=1`: the seam is gone in every frame (review shots `stormedge-shots/`, private).
+
 ### Volumetric sandstorm (3D Reimagined, volstorm 2026-11-27; since smoke only with `D2K_STORM_RAYMARCH=1`)
 
 Owner (screenshots 2026-11-27, tilted camera at cliffs next to the storm): the v5 storm in 3D was a flat layer draped
@@ -2479,6 +2565,15 @@ from the style's base sun (`baseSun_`), so the shadow map follows the time of da
 additive billboards. Bloom over the composite (`render::Bloom`). The lamps' list (`SceneLights::update`) is
 built for the camera's whole ground footprint (the 3D view rectangle grown to the footprint's corners and
 edge middles, last frame's camera), so the lamps of a wide or tilted view's sides are there too.
+
+### Ground vehicle lenses
+
+The 3D camera can see past the back of a vehicle. Pulling a headlight billboard toward
+the camera used to make it shine through the roof. On ground models, `LampBatch` passes
+the current hull axis to each headlight flare and its reverse to each tail flare.
+`Renderer3D::addLampFlares` fades that spot at grazing angles. The beam still lights
+the road ahead. Beacons, flyers, sprites and 2D composition keep their existing behaviour.
+Check a parked vehicle by orbiting at night and compare both ends at a low camera angle.
 
 ### Headlight beams (soft beams, 2026-11-27)
 

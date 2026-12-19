@@ -1100,14 +1100,8 @@ bool ExtEventRunner::evaluateCondition(int ci) {
     };
     const Filter f{c};
     switch (type) {
-    case CT_BUILDINGEXISTS:
-        for (int i = s.firstBuilding; i != -1; i = s.nextObject(i))
-            if (s.buildings[i].type == a[1]) return true;
-        return false;
-    case CT_UNITEXISTS:
-        for (int i = s.firstUnit; i != -1; i = s.nextObject(i))
-            if (s.units[i].type == a[2]) return true;
-        return false;
+    case CT_BUILDINGEXISTS: return w.buildingTypeExistsFor(side, a[1]);  // (co-op own base: the partner counts)
+    case CT_UNITEXISTS: return w.unitTypeExistsFor(side, a[2]);
     case CT_INTERVAL: {
         if (a[1]) return false;  // inactive
         const int off = w.rulesExt().intervalsAreOffByOneTick ? 1 : 0;
@@ -1276,8 +1270,7 @@ bool ExtEventRunner::evaluateCondition(int ci) {
         return groupMatch && statusMatch;
     }
     case CT_UNIT_ICON:
-        for (const auto& q : s.unitQueue) {
-            if (q.type < 0) continue;
+        for (const auto& q : w.unitQueues(side)) {
             const auto& ut = T().units[q.type];
             const bool statusMatch = q.progress == kBuildDone || !a[1];
             if (!a[2]) {
@@ -1609,6 +1602,7 @@ void ExtEventRunner::addDelivery(int ex, int ey, int side, int amount, int tag, 
     while (k < 10 && s.deliveries[k].active) ++k;
     if (k >= 10) return;  // DebugFatal "Too many deliveries"
     Delivery& d = s.deliveries[k];
+    d.veteranDrop = false;
     d.active = true;
     d.started = false;
     d.x = ex & 0xff;
@@ -1749,7 +1743,8 @@ void ExtEventRunner::addBuilding(int ex, int ey, int side, int props, int type, 
     }
     if (concrete) {
         const int ct = w.sideVersionOfBuilding(w.sides_[side & 7], static_cast<std::uint8_t>(T().groupIds[13]), false);
-        if (ct >= 0) w.addConcrete(side, ct, ex, ey, T().buildings[type].tilesOccupiedAll);
+        if (ct >= 0 && !w.concreteNotNeeded())  // (not original: "Concrete: Not needed" lays none under it)
+            w.addConcrete(side, ct, ex, ey, T().buildings[type].tilesOccupiedAll);
     }
     // ModelAddBuilding(side, type, x, y, initialSetup, noFreeHarvester, noConyardAnim).
     const int idx = w.addBuilding(side, type, ex, ey, initial, captured, captured);
@@ -1979,6 +1974,23 @@ void ExtEventRunner::executeAction(int ei, int type, std::array<int, 4>& cx, std
         if (bo) {
             w.diplomacy_[item & 7][side] = static_cast<std::uint8_t>(en);
             if (en == 0 || en == 2) w.resetEnemyForSide(item, side);
+        }
+        // Co-op "Own base": the partner shares the mission player's stance (coopAddPartner copied it once at setup).
+        if (const int partner = w.coopPartner(); partner >= 0) {
+            const int me = w.scriptSide() & 7, it = item & 7;
+            auto set = [&](int from, int to) {
+                if (from == to) return;
+                w.diplomacy_[from][to] = static_cast<std::uint8_t>(en);
+                if (en == 0 || en == 2) w.resetEnemyForSide(from, to);
+            };
+            if (side == me && it != partner) {
+                set(partner, it);
+                if (bo) set(it, partner);
+            }
+            if (it == me && side != partner) {
+                set(side, partner);
+                if (bo) set(partner, side);
+            }
         }
         break;
     case ET_LEAVE: {  // CSide__BlowupAll_surrender 0x46e6b0
@@ -2499,18 +2511,22 @@ void ExtEventRunner::executeAction(int ei, int type, std::array<int, 4>& cx, std
         w.orders_.push_back({World::Order::PlaceBuilding, side, kNoIndex, cx[0], cy[0], side, s.buildingQueue.type});
         break;
     case ET_ORDER_BUILD_UNIT_PICK: w.orders_.push_back({World::Order::UnitPick, side, kNoIndex, item, 0}); break;
-    case ET_ORDER_BUILD_UNIT_CANCEL:
-        for (auto& q : s.unitQueue) {
+    case ET_ORDER_BUILD_UNIT_CANCEL: {
+        auto cancel = [&](ProductionSlot& q, int factory) {
             const int built = q.type;
             const int pre = built >= 0 ? TT.units[built].prereq1BuildingGroup : -1;
             const int qi = en <= 6 ? en : en + 3;
             if ((!amount && built == item) ||
                 (amount && (en == 0 || (en > 0 && pre == static_cast<std::uint8_t>(TT.groupIds[qi]))))) {
                 if (bo) q.onHold = true;
-                w.orders_.push_back({World::Order::UnitCancel, side, kNoIndex, built, 0});
+                w.orders_.push_back({World::Order::UnitCancel, side, factory, built, 0});
             }
-        }
+        };
+        for (auto& q : s.unitQueue) cancel(q, kNoIndex);
+        for (auto& line : w.factoryLines_[side])
+            if (line.head.type >= 0) cancel(line.head, line.factory);
         break;
+    }
     case ET_ORDER_STARPORT_PICK:
         if (!s.starportFrigateBusy) w.orders_.push_back({World::Order::StarportPick, side, kNoIndex, item, 0});
         break;

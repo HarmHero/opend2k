@@ -73,6 +73,7 @@ public:
     // Settings "Panel transparency": 1 = opaque (default). The column (panel) is drawn at this
     // opacity over a dark veil; wells (tray, minimap screen) at wellOpacity. Set per frame.
     void setPanelOpacity(float panel, float well) { panelOpacity_ = panel; wellOpacity_ = well; }
+    float panelOpacity() const { return panelOpacity_; }
     bool panelTranslucent() const { return panelOpacity_ < 1.0f; }
     // The minimap frame: a well with house-colour corner marks.
     void frame(const SDL_FRect& r);
@@ -83,6 +84,7 @@ public:
         // Phone layout glyphs (docs/ios.md "Phone layout").
         Menu, Eye, EyeOff, Radar, ChevronLeft, ChevronRight, Stop, Deploy, Close, Pin, Bolt, Pause, Play,
         AttackMove, Rally, RallyClear,  // the touch bar's attack-move crosshair, rally flag, struck-through flag
+        Wheel, Wings,  // light factory and high-tech factory
     };
     enum class State { Normal, Hot, Pressed, Disabled, Lit };
     // A volumetric plate with a vector icon (left of the label when there is one) and a label.
@@ -90,7 +92,7 @@ public:
 
     // A bare vector icon (no plate) in a size x size box at (x, y), tinted `c`, with a soft dark
     // shadow so it reads over the battlefield (phone layout top bar and buttons).
-    void glyph(const SDL_FRect& r, Icon icon, Colour c);
+    void glyph(const SDL_FRect& r, Icon icon, Colour c, bool fine = false);
     // Global opacity for everything drawn after it (fills, labels, baked pieces, sprites, glyphs):
     // the phone layout's semi-transparent HUD that fades when idle. 1 = opaque (default); reset it.
     void setAlpha(float a) { alpha_ = std::clamp(a, 0.0f, 1.0f); }

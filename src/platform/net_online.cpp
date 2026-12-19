@@ -88,12 +88,14 @@ std::string trNetPlain(const std::string& s) {
         "cannot read the host's game (%s): use the same OpenD2K build", "cannot create a UDP socket: %s", "cannot use UDP port %s: %s",
         "cannot find the address of \"%s\"", "bad address \"%s\" (HOST or HOST:PORT)",
         "Missing original game data: install the game data (%s)", "the joiner cancelled: %s",
-        "the received files do not match the host's (fingerprint %s, host %s)"};
+        "the received files do not match the host's (fingerprint %s, host %s)",
+        "%s cannot play this map: that player's game plays maps up to %s x %s."};
     std::vector<std::string> a;
     for (const char* pat : kPatterns) {
         if (!matchPattern(s, pat, a)) continue;
         for (auto& arg : a) arg = uiUtf8(arg);
         if (a.size() == 1) return render::trf(pat, a[0].c_str());
+        if (a.size() == 3) return render::trf(pat, a[0].c_str(), a[1].c_str(), a[2].c_str());
         return render::trf(pat, a[0].c_str(), a[1].c_str());
     }
     return s;

@@ -39,6 +39,7 @@ struct Server {
     opend2k::UdpSocket sock;
     opend2k::ServerCore core;
     std::string address;
+    bool loopbackOnly = false;
     int latencyMs = 0;  // simulated distance: answers held this long (test clock)
     std::deque<std::pair<std::uint64_t, opend2k::Outgoing>> held;
     explicit Server(opend2k::ServerConfig cfg = {}, int latency = 0) : core(cfg, 7), latencyMs(latency) {}
@@ -58,6 +59,20 @@ struct Server {
         std::vector<opend2k::Outgoing> out;
         while (sock.receiveFrom(from, d)) {
             out.clear();
+            // Real local interfaces can give the two peers different winning addresses.
+            // For a single-route test, advertise just the loopback route observed by this server.
+            if (loopbackOnly) {
+                const auto type = opend2k::rvType(d);
+                if (type == opend2k::RvType::HostRegister) {
+                    auto m = opend2k::decodeHostRegister(d);
+                    m.local.clear();
+                    d = opend2k::encode(m);
+                } else if (type == opend2k::RvType::Join) {
+                    auto m = opend2k::decodeJoin(d);
+                    m.local.clear();
+                    d = opend2k::encode(m);
+                }
+            }
             core.handle(from, d, gNow, out);
             for (auto& o : out) held.emplace_back(gNow + static_cast<std::uint64_t>(latencyMs), std::move(o));
         }
@@ -157,6 +172,9 @@ void testPrivateRoomPunch(Server& s) {
 
     // The direct path goes silent (as a NAT mapping that expired): both fall back to the relay.
     host.t.setPunchEnabled(false);  // (drops direct datagrams from now on)
+    // Keep the initial negotiation on all interfaces. After fallback both sides must re-probe
+    // the same route, or a queued datagram need not be evidence that the chosen path is alive.
+    s.loopbackOnly = true;
     run(s, {&host, &join}, 6000);
     CHECK(join.t.path(0) == InternetTransport::Path::Relay && host.t.path(peer) == InternetTransport::Path::Relay);
     host.inbox.clear();
@@ -180,6 +198,7 @@ void testPrivateRoomPunch(Server& s) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     join.pump();
     CHECK(got(join, 0, "while loading 0") && got(join, 0, "while loading 7") && join.t.path(0) == InternetTransport::Path::Direct);
+    s.loopbackOnly = false;
     join.t.leave();
     host.t.leave();
     run(s, {}, 50);

@@ -25,7 +25,7 @@ bool unitSelectable(const game::World& w, const game::Unit& u) {
 }
 
 bool selectUnitsInWorldBox(game::World& w, int side, float x0, float y0, float x1, float y1, bool firstOnly,
-                           bool skipEconomy) {
+                           bool skipEconomy, PanelCorner panel) {
     if (side < 0 || side >= game::kMaxSides) return false;
     auto& units = w.sides()[side].units;
     std::vector<int> boxed;
@@ -33,7 +33,7 @@ bool selectUnitsInWorldBox(game::World& w, int side, float x0, float y0, float x
         const auto& u = units[i];
         if (!unitSelectable(w, u)) continue;
         const float px = float(game::fixToPixel(u.posX)), py = float(game::fixToPixel(u.posY));
-        if (px >= x0 && px <= x1 && py >= y0 && py <= y1) {
+        if (px >= x0 && px <= x1 && py >= y0 && py <= y1 && !panel.covers(px, py)) {
             boxed.push_back(int(i));
             if (firstOnly) break;
         }

@@ -60,8 +60,10 @@ fragment float4 model_pbr_fs(VOut in [[stage_in]], bool front [[front_facing]], 
         const float2 nxy = nrmTex.sample(nrmSamp, in.uv).xy * 2.0 - 1.0;
         tn = float3(nxy, sqrt(saturate(1.0 - dot(nxy, nxy))));
     }
-    float band = 0.0, rockK = 0.0;
-    if (u.walkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
+    float band = 0.0, rockK = 0.0, liftLight = 1.0;
+    if (u.walkMode.w < 0.0 && u.walkMode.z < 0.0) {
+        liftLight = wellLight(in.wpos, u.fog.xyz, u.walk, u.walkMode);
+    } else if (u.walkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
         const float h = in.wpos.y - u.walkMode.y;
         if (h < 0.0) discard_fragment();  // still below the ground
         const float jag = fract(sin(dot(floor(in.wpos.xz * 0.45), float2(12.9898, 78.233))) * 43758.5453);
@@ -154,6 +156,8 @@ fragment float4 model_pbr_fs(VOut in [[stage_in]], bool front [[front_facing]], 
     c.rgb += glow * emit;
     if (ember > 0.0) c.rgb += float3(2.6, 0.7, 0.12) * ember;
     c.rgb += float3(1.0, 0.55, 0.2) * (band * band * 1.6) + float3(1.0, 0.95, 0.85) * pow(band, 12.0);
+    // Let the shaft bed show through in deep shadow before the part rises into the light.
+    c.rgb *= 0.08 + 0.92 * liftLight;
     const float fo = smoothstep(u.fogColor.a, u.fog.w, distance(in.wpos, u.fog.xyz)) * aerialK(pl);
     c.rgb = mix(c.rgb, u.fogColor.rgb, fo);
     // The shroud after the haze, as on the terrain (shrouded ground stays black at any distance). light.w 2
@@ -166,7 +170,7 @@ fragment float4 model_pbr_fs(VOut in [[stage_in]], bool front [[front_facing]], 
         if (u.light.w > 1.5 && dy > 1.0) sp += (in.wpos.xz - u.fog.xz) * (max(in.wpos.y - u.gplane.w, 0.0) / dy);
         c.rgb *= 1.0 - shroudAt(pl, shroud, shroudSamp, sp, u.map.xy);
     }
-    return float4(c.rgb, u.sunDir.w);
+    return float4(c.rgb, u.sunDir.w * saturate(2.2 * liftLight));
 }
 )MSL";
 

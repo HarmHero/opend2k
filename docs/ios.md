@@ -3,7 +3,9 @@
 First iPad build: the same engine as the Mac app, SDL3 compiled from source for iOS, touch controls on
 top of the Original mouse scheme, data copied in through the Files app. No game data is ever bundled.
 
-There is no App Store version. Two ways to install (iOS / iPadOS 17 or later, arm64 devices):
+Three ways to install (iOS / iPadOS 17 or later, arm64 devices):
+- **TestFlight public beta** (easiest, since 0.0.6): install Apple's free TestFlight app, open
+  https://testflight.apple.com/join/tsKcZGvK on the device, Accept, Install. Updates arrive through TestFlight.
 - **(a) Sideload the ready-made unsigned IPA** from the Releases page (§0) — no Mac or Xcode needed.
 - **(b) Build from source with Xcode** (§1-2) — needs a Mac.
 
@@ -87,7 +89,7 @@ xcodebuild -project build-ios/d2k.xcodeproj -scheme d2k_ios -configuration RelWi
 ## 3. Game data on the iPad
 
 On first start OpenD2K shows the data page with these instructions. Put ONE of these into the app's folder:
-- the Gruntmods Edition installer `Dune 2000 Gruntmods Edition 1.6.7.exe` (recommended: one file), or
+- the Gruntmods Edition installer `Dune 2000 Gruntmods Edition 1.6.7.exe`, if you already have it, or
 - a complete `Dune 2000` game folder (with `data/` inside).
 
 Ways to copy:

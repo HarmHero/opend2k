@@ -32,6 +32,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -119,15 +120,43 @@ public:
     // house - the Emperor's barracks (house kEmperorHouse; Templates.bin has no barracks of its own, the Emperor builds
     // the Harkonnen one). Each of its frames is stored as the template's frame number (main, damaged, base, the life
     // overlays, the damaged base) + kHouseVariantBase (tools/render_sprites/redesign_v2.py HOUSE_VARIANTS);
-    // MapRenderer draws them for an Emperor-owned barracks when the pack has them. Above every life frame.
+    // The Imperial heavy factory has its own template but shares Harkonnen art.
+    // The alternate bank starts above every life frame.
     static constexpr int kHouseVariantBase = 1000000, kEmperorHouse = 3;
     static int houseVariantFrame(int frame) { return kHouseVariantBase + frame; }
+    template <class HasFrame>
+    static int buildingVariant(int first, int faction, std::string_view name, HasFrame available) {
+        constexpr std::string_view suffix = " BARRACKS";
+        const bool emperor = faction == kEmperorHouse && name.size() > suffix.size() &&
+                              name.substr(name.size() - suffix.size()) == suffix;
+        if (first < 0 || (!emperor && name != "IMPERIAL HEAVY FACTORY")) return 0;
+        return available(houseVariantFrame(first + 1)) ? kHouseVariantBase : 0;
+    }
+    int buildingVariant(int first, int faction, std::string_view name) const {
+        return buildingVariant(first, faction, name, [this](int f) { return hasFrame(f); });
+    }
+    // Alternate vehicle strips occupy the same variant bank. The two
+    // Raiders share a facing strip, the Emperor uses a Harkonnen tank.
+    // Look up each frame separately so partial packs can fall back.
+    template <class HasFrame>
+    static int vehicleFrame(int frame, int faction, std::string_view name, HasFrame available) {
+        if (frame < 0 || (name != "STEALTH RAIDER" && !(faction == kEmperorHouse && name == "HARKONNEN COMBAT TANK")))
+            return frame;
+        const int variant = houseVariantFrame(frame);
+        return available(variant) ? variant : frame;
+    }
+    int vehicleFrame(int frame, int faction, std::string_view name) const {
+        return vehicleFrame(frame, faction, name, [this](int f) { return hasFrame(f); });
+    }
     // Frames in the life loop of `mainFrame` (the main frame + the overlays k = 1.. present without a gap);
     // 0 = the pack has no loop for it. `variantBase` (0 or kHouseVariantBase): the loop of a house variant's frames.
     int lifeFrames(int mainFrame, int variantBase = 0) const;
     // The frame's own hotspot from hotspots.txt in texels (x right, y down from the image's
     // top-left); false = use the original frame's hotspot.
     bool hotspot(int frame, int& x, int& y) const;
+    // Optional #@fx_muzzle line in hotspots.txt, in world px relative to the hotspot.
+    struct FrameTip { float x, y, z; };
+    const FrameTip* frameTip(int frame) const;
     int frameCount() const { return static_cast<int>(frames_.size()); }
     // Base image plus the optional masks (left empty when the pack has none).
     bool loadFrame(int frame, ArtImage& base, ArtImage& house, ArtImage& shadow) const;
@@ -150,6 +179,7 @@ private:
     bool deriveShadows_ = true, deriveHouse_ = true;
     std::set<int> frames_, houseMasks_, shadowMasks_, glowMasks_;
     std::unordered_map<int, std::pair<int, int>> hotspots_;
+    std::unordered_map<int, FrameTip> frameTips_;
     struct TileDir { std::string path; std::set<int> tiles; };
     mutable std::unordered_map<std::string, TileDir> tileDirs_;
     const TileDir& tileDir(const std::string& tileset) const;

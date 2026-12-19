@@ -11,6 +11,9 @@
 // the frame limit setting is higher than the display can show. That cap only sleeps (no spinning):
 // the present does the real pacing.
 
+#include <algorithm>
+#include <cstdint>
+
 namespace d2k::platform {
 
 struct FramePace {
@@ -41,6 +44,31 @@ inline FramePace framePace(int fpsLimit, bool vsync, float refreshHz) {
         p.why = known ? FramePace::Why::Display : FramePace::Why::Unknown;
     }
     return p;
+}
+
+// The pacing clock of the main loop: when the next frame may start.
+struct FrameClock {
+    std::uint64_t nextNs = 0;  // the earliest start of the next frame (SDL_GetTicksNS)
+    float hz = 0;              // the cap the clock runs at (0 = none)
+};
+
+// One frame of pacing: how long to wait (ns; 0 = none) before the next frame at `paceHz` (<= 0: no cap), given the
+// time now; advances the clock past that wait. The caller sleeps the result.
+// The clock is never more than one frame ahead, and restarts when the cap changes (PKgamer425, GitHub #89: the
+// throttles - 10 Hz minimized, 30 Hz unfocused / menus / paused - left it up to 100 / 33 ms ahead; back at the
+// 60 Hz limit that was more than one frame, so the loop skipped the wait, yet still added a frame each time while
+// the frames came at the display rate (or uncapped): the gap only grew and the limit was gone until a restart).
+inline std::uint64_t paceStep(FrameClock& c, float paceHz, std::uint64_t nowNs) {
+    if (paceHz <= 0) {
+        c = FrameClock{nowNs, 0};
+        return 0;
+    }
+    const auto frame = static_cast<std::uint64_t>(1e9 / double(paceHz));
+    if (paceHz != c.hz) c = FrameClock{nowNs, paceHz};  // a new rate: its clock starts now
+    c.nextNs = std::min(c.nextNs, nowNs + frame);        // never more than one frame ahead
+    const std::uint64_t wait = c.nextNs > nowNs ? c.nextNs - nowNs : 0;
+    c.nextNs = std::max(c.nextNs + frame, nowNs + wait);
+    return wait;
 }
 
 inline const char* framePaceName(FramePace::Why w) {

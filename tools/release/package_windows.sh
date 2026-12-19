@@ -6,7 +6,8 @@
 #
 #   tools/release/package_windows.sh [--dxil docker|native|off] [--dxc PATH] [--allow-stale-previews]
 #
-# Output: build-release/OpenD2K-<version>-windows-x64.zip (+ .sha256) containing
+# Output: build-release/OpenD2KLauncher-<version>-windows-x64.zip (the OpenD2K Launcher, docs/launcher.md) and
+# build-release/OpenD2K-<version>-windows-x64.zip (+ .sha256, + .files for the launcher's incremental updates) containing
 #   OpenD2K-<version>-windows-x64/{OpenD2K.exe, d2k.exe, SDL3.dll, assets/, licenses/, README.md, CHANGELOG.md, LICENSE.txt}
 # Build dir: build-release/windows-x64.
 #
@@ -107,3 +108,29 @@ ZIP="$OUT/$NAME.zip"
 rm -f "$ZIP"
 (cd "$OUT/stage" && zip -qrX "$ZIP" "$NAME")
 finish_artifact "$ZIP"
+write_file_list "$ZIP"
+
+# The OpenD2K Launcher (docs/launcher.md): OpenD2K-Launcher.exe (GUI subsystem) + SDL3.dll + docs.
+LNAME="OpenD2KLauncher-$VERSION-windows-x64"
+LSTAGE="$OUT/stage/$LNAME"
+rm -rf "$LSTAGE"
+mkdir -p "$LSTAGE"
+[ -f "$BUILD/OpenD2K-Launcher.exe" ] || die "OpenD2K-Launcher.exe not built"
+cp "$BUILD/OpenD2K-Launcher.exe" "$STAGE/SDL3.dll" "$LSTAGE/"
+cp -R "$STAGE/licenses" "$LSTAGE/licenses"
+cp "$STAGE/README.md" "$STAGE/LICENSE.txt" "$LSTAGE/" 2>/dev/null || true
+deps="$(x86_64-w64-mingw32-objdump -p "$LSTAGE/OpenD2K-Launcher.exe" | sed -n 's/.*DLL Name: //p' | tr '\n' ' ')"
+echo "OpenD2K-Launcher.exe imports: $deps"
+for d in $deps; do
+    case "$(echo "$d" | tr 'A-Z' 'a-z')" in
+        sdl3.dll|kernel32.dll|user32.dll|gdi32.dll|shell32.dll|ole32.dll|oleaut32.dll|advapi32.dll|imm32.dll|\
+        version.dll|winmm.dll|setupapi.dll|cfgmgr32.dll|msvcrt.dll|ucrtbase.dll|api-ms-win-*|ws2_32.dll|winhttp.dll|\
+        comdlg32.dll|shlwapi.dll|dwmapi.dll|uuid.dll) ;;
+        *) die "OpenD2K-Launcher.exe imports $d, which a stock Windows does not have" ;;
+    esac
+done
+x86_64-w64-mingw32-strip "$LSTAGE/OpenD2K-Launcher.exe" 2>/dev/null || true
+LZIP="$OUT/$LNAME.zip"
+rm -f "$LZIP"
+(cd "$OUT/stage" && zip -qrX "$LZIP" "$LNAME")
+finish_artifact "$LZIP"

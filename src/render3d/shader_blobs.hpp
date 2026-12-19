@@ -29,7 +29,8 @@ enum class ShaderId {
     Haze3dResFs,                 // ... and the march's temporal resolve
     Haze3dPuffVs, Haze3dPuffFs, Haze3dPuffcFs,  // the sand smoke (Reimagined default): puffs, their OIT resolve
     Haze3dSmFs,                                 // ... and its time-eased mask
-    Haze3dPfzFs                                 // ... and the resolve's depth per low-res texel
+    Haze3dPfzFs,                                // ... and the resolve's depth per low-res texel
+    SilhouetteFs                                // own unit models seen through what hides them (models_msl.hpp)
 };
 
 // Formats compiled into this build (MSL | SPIRV, + DXIL when built with dxc).

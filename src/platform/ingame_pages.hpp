@@ -2,7 +2,7 @@
 // The original in-game Esc menu (Graphics: Original), drawn from the game's page scripts over
 // the battlefield (re/notes/campaign-flow.md §6): INGAME (InGame.uil, campaign) /
 // INGAME_SKIRMISH (InGameSK.uil) -> LOAD, SAVE (Save.uil + SAVE_DESC / CONFIRM_OVERWRITE),
-// DELETEGAME (delete.uil + CONFIRM_DELETE), OPTIONS (options.uil), CONFIRMABORT (confirmA.uil
+// DELETEGAME (delete.uil + CONFIRM_DELETE), shared Options, CONFIRMABORT (confirmA.uil
 // -> Abort / REALLY_RESTART), RECAP (the in-game briefing IG<h><n>MIS.uil), and REPLAY_MISSION
 // (Replay.uil) after a lost skirmish. HandleBattlefieldClick 0x4433a0 / Game__MainLoopFrame
 // 0x448550 open them (CUIManager__ReplaceWithOne 0x470e60 over PointerToMainImage).
@@ -17,7 +17,7 @@
 namespace d2k::platform {
 
 struct InGameAction {
-    enum Kind { None, Resume, Load, Abort, Restart, Cheats } kind = None;  // Cheats: not original
+    enum Kind { None, Resume, Load, Abort, Restart, Options, Cheats } kind = None;  // Cheats: not original
     int slot = -1;
 };
 
@@ -41,8 +41,6 @@ public:
     void openDialog(const std::string& menu);
     // Draws over the current frame (`enhanced`: the fractional, smooth fit of the campaign pages).
     InGameAction frame(bool enhanced = false);
-    // The OPTIONS page's Music button (the music list is a front-end page): "Next track" in a battle (not original).
-    bool takeNextTrack() { return std::exchange(nextTrack_, false); }
 
 protected:
     std::string pageFile(const std::string& menu) const override;
@@ -62,7 +60,6 @@ private:
     bool skirmish_ = false;
     std::string recapFile_, briefing_;
     InGameAction action_;
-    bool nextTrack_ = false;
     std::vector<SaveSlot> slots_;  // rows of the current list page
     int pendingDelete_ = -1, pendingSave_ = -1;
     std::string pendingName_;

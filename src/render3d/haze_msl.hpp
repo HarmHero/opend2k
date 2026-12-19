@@ -381,6 +381,41 @@ static HzOver hazeClearOver(HzOver o, float k, float lowest) {
     }
     return o;
 }
+// Previously explored ground gets two low sheets moving at different
+// speeds. They sample world coordinates, so the camera never drags them.
+// Neither layer contributes to the opaque storm or the raised dust.
+static float4 hzExplored(float2 p, float fp, constant HazeU& u, texture2d<float> mask, sampler ms,
+                         texture2d<float> cloudT, texture2d<float> wispT, sampler ns) {
+    if (u.map.w < 0.5 || any(p < 0.0) || any(p > u.map.xy)) return float4(0.0, 0.0, 0.0, 0.0);
+    const float fog = mask.sample(ms, p / u.map.xy, level(0.0)).r;
+    if (fog < 0.002) return float4(0.0, 0.0, 0.0, 0.0);
+    const float2 wind = u.wind.xy;
+    const float2 q = float2(dot(p, wind), dot(p, float2(-wind.y, wind.x)));
+    const float t = u.wind.z / 3600.0;
+    const float lf = log2(max(fp, 0.5));
+    const float2 uv = q / float2(640.0, 352.0) - float2(82.0, 4.0) * t;
+    const float4 cloud = cloudT.sample(ns, uv, level(max(0.0, lf - 0.5)));
+    const float2 eddy = q / float2(492.0, 285.0) - float2(149.0, 9.0) * t + cloud.ar * 0.18;
+    const float veil = cloudT.sample(ns, eddy, level(max(0.0, lf + 1.0))).a;
+    const float2 streak = q / float2(612.0, 258.0) - float2(207.0, 11.0) * t + float2(cloud.r, veil) * 0.29;
+    const float wisp = wispT.sample(ns, streak, level(max(0.0, lf + 3.0))).r;
+    // Two rolling layers break up the faster, wind-combed dust.
+    // Red reaches zero at the clear side even as the boundary stirs.
+    const float body = saturate(0.5 + (cloud.a + veil - 1.0) * 1.1 + (cloud.r - 0.5) * 0.61);
+    const float wisps = smoothstep(0.19, 0.82, wisp);
+    const float rim = fog + fog * (1.0 - fog) * (cloud.r - 0.5) * 1.6;
+    const float light = saturate(0.06 + body * 0.55 + wisps * 0.43);
+    const float3 glow = u.hi.rgb * mix(float3(1.04, 1.06, 1.08), float3(1.41, 1.69, 1.82), u.sun.z);
+    const float3 dust = mix(u.lo.rgb * 0.42, glow, light * light);
+    const float a = smoothstep(0.0, 1.0, rim) * (0.36 + 0.16 * body + 0.09 * wisps);
+    return float4(dust * a, a);
+}
+static HzOver hzOverExplored(HzOver storm, float4 dust) {
+    const float openGround = 1.0 - storm.a;
+    storm.rgb += openGround * dust.rgb;
+    storm.a += openGround * dust.a;
+    return storm;
+}
 )MSL";
 
 // haze2d_fs: SDL's GPU-renderer vertex stage (colour at location 0, uv at location 1; the drawn texture - the soft
@@ -413,6 +448,7 @@ fragment float4 haze2d_fs(Hz2In in [[stage_in]], constant HazeU& u [[buffer(0)]]
     const float2 p = in.uv * u.map.xy;
     const float d = hz2Dark(p, in.color.a, u, mask, maskSamp);
     const bool deep = d >= 0.999;  // deep in the storm: the pattern alone
+    const float4 dust = deep ? float4(0.0) : hzExplored(p, u.wind.w, u, mask, maskSamp, cloudT, wispT, ns);
     const float3 mo = hzMotion(p, u);
     HzFront f;
     f.dense = 1.0;
@@ -423,7 +459,7 @@ fragment float4 haze2d_fs(Hz2In in [[stage_in]], constant HazeU& u [[buffer(0)]]
         const float dw = hz2Dark(pw, in.color.a, u, mask, maskSamp);
         const float m1 = hz2Dark(pw - u.wind.xy * 64.0, in.color.a, u, mask, maskSamp);
         const float m2 = hz2Dark(pw - u.wind.xy * 128.0, in.color.a, u, mask, maskSamp);
-        if (max(max(d, dw), max(m1, m2)) < 0.002) return float4(0.0);
+        if (max(max(d, dw), max(m1, m2)) < 0.002) return float4(dust.rgb / max(dust.a, 1e-4), dust.a);
         f = hazeFront(p, u.wind.w, mo, dw, m1, m2, u, cloudT, wispT, ns);
         // (the ground beyond the map: the storm's thin airlight over it)
         if (u.map.z > 1.5) f.veil = max(f.veil, hazeBeyondVeil(length(max(max(-p, p - u.map.xy), float2(0.0)))));
@@ -432,7 +468,7 @@ fragment float4 haze2d_fs(Hz2In in [[stage_in]], constant HazeU& u [[buffer(0)]]
     float3 pat = u.mid.rgb;
     if (max(f.dense, lowest) > 0.003) pat = hazePattern(p, u.wind.w, mo, u, cloudT, wispT, ns);
     if (deep) return float4(pat, 1.0);
-    const HzOver o = hazeClearOver(hazeOver(f, lowest, pat, u), hzClear(p, u), lowest);
+    const HzOver o = hzOverExplored(hazeClearOver(hazeOver(f, lowest, pat, u), hzClear(p, u), lowest), dust);
     return float4(o.rgb / max(o.a, 1e-4), o.a);
 }
 )MSL";
@@ -535,13 +571,30 @@ fragment float4 haze3d_fs(Hz3In in [[stage_in]], constant HazeU& u [[buffer(0)]]
     // silhouettes; the darkness of each texel is exact for the surface it holds) - and so their ground point.
     // (a full-size depth - the sand smoke's base, smoke2 - is read half a texel off: its four taps make a 2 x 2 box, a
     // one-pixel soft edge beside the multisampled geometry instead of stairs; the half-size depth as before)
-    const float2 h = px * v.view.w - (v.view.w > 0.99 ? 1.0 : 0.5);
-    const float2 b = floor(h), f = h - b;
-    const float4 d00 = hz3Dark(b + float2(0.5, 0.5), g, u, v, depth, ds, mask, ms);
-    const float4 d10 = hz3Dark(b + float2(1.5, 0.5), g, u, v, depth, ds, mask, ms);
-    const float4 d01 = hz3Dark(b + float2(0.5, 1.5), g, u, v, depth, ds, mask, ms);
-    const float4 d11 = hz3Dark(b + float2(1.5, 1.5), g, u, v, depth, ds, mask, ms);
-    const float4 dm = mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+    // stormedge (2026-12-19): the full-size depth is read as a cross centred on the pixel (itself x 4 + its four edge
+    // neighbours) - the 2 x 2 box above sat half a pixel up-left of the pixel, so along a silhouette with the hidden
+    // ground below / right of explored ground (a plateau's lip over the storm) the storm stopped half a pixel short;
+    // `seam` = how much of a hidden neighbour's opaque storm reaches over this pixel (below)
+    float4 dm;
+    float seam = 0.0;
+    if (v.view.w > 0.99) {
+        const float2 c = floor(px) + 0.5;
+        const float4 dc = hz3Dark(c, g, u, v, depth, ds, mask, ms);
+        const float4 dl = hz3Dark(c - float2(1.0, 0.0), g, u, v, depth, ds, mask, ms);
+        const float4 dr = hz3Dark(c + float2(1.0, 0.0), g, u, v, depth, ds, mask, ms);
+        const float4 du = hz3Dark(c - float2(0.0, 1.0), g, u, v, depth, ds, mask, ms);
+        const float4 dd = hz3Dark(c + float2(0.0, 1.0), g, u, v, depth, ds, mask, ms);
+        dm = (dc * 4.0 + dl + dr + du + dd) * 0.125;
+        seam = 0.85 * smoothstep(0.8, 0.98, max(max(dl.x, dr.x), max(du.x, dd.x)));
+    } else {
+        const float2 h = px * v.view.w - 0.5;
+        const float2 b = floor(h), f = h - b;
+        const float4 d00 = hz3Dark(b + float2(0.5, 0.5), g, u, v, depth, ds, mask, ms);
+        const float4 d10 = hz3Dark(b + float2(1.5, 0.5), g, u, v, depth, ds, mask, ms);
+        const float4 d01 = hz3Dark(b + float2(0.5, 1.5), g, u, v, depth, ds, mask, ms);
+        const float4 d11 = hz3Dark(b + float2(1.5, 1.5), g, u, v, depth, ds, mask, ms);
+        dm = mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+    }
     // (smoke4, the sand smoke's base - xtra.x > 0: the storm's darkness is the larger of the mask's and its time-eased copy's
     // (slot 4): a reveal dissolves over 2 .. 3 s with ragged edges, a darkening shows at once, and the coverage is never
     // below the real mask's; the lit shaders' floor stays the real mask's)
@@ -552,6 +605,7 @@ fragment float4 haze3d_fs(Hz3In in [[stage_in]], constant HazeU& u [[buffer(0)]]
     if (smoke && d < 0.999 && all(dm.zw >= float2(0.0)) && all(dm.zw <= u.map.xy))
         d = max(d, eased.sample(es, dm.zw / u.map.xy, level(0.0)).a);
     const bool deep = d >= 0.999;  // deep in the storm: the pattern alone
+    const float4 dust = deep ? float4(0.0) : hzExplored(dm.zw, fp, u, mask, ms, cloudT, wispT, ns);
     const float3 mo = hzMotion(g, u);
     HzFront e;
     e.dense = 1.0;
@@ -567,7 +621,7 @@ fragment float4 haze3d_fs(Hz3In in [[stage_in]], constant HazeU& u [[buffer(0)]]
             m1 = max(m1, hz3Upwind(pw - u.wind.xy * 64.0, u, v, eased, es));
             m2 = max(m2, hz3Upwind(pw - u.wind.xy * 128.0, u, v, eased, es));
         }
-        if (max(max(d, dw), max(m1, m2)) < 0.002) return float4(0.0);
+        if (max(max(d, dw), max(m1, m2)) < 0.002) return dust;
         e = hazeFront(g, fp, mo, dw, m1, m2, u, cloudT, wispT, ns, smoke ? v.xtra.y : 1.0);
         // (smoke4: no veils or loose sand beyond the shroud's band - no flat patches left on revealed ground)
         if (smoke) {
@@ -595,17 +649,21 @@ fragment float4 haze3d_fs(Hz3In in [[stage_in]], constant HazeU& u [[buffer(0)]]
         if (v.edge.x > 0.5) e.veil = max(e.veil, hazeBeyondVeil(length(max(max(-dm.zw, dm.zw - u.map.xy), float2(0.0)))));
     }
     float3 pat = u.mid.rgb;
-    if (max(e.dense, lit) > 0.003) pat = hazePattern(g, fp, mo, u, cloudT, wispT, ns);
+    if (max(max(e.dense, lit), seam) > 0.003) pat = hazePattern(g, fp, mo, u, cloudT, wispT, ns);
     if (deep) return float4(pat, 1.0);
     float kc = hzClear(dm.zw, u);
     // (smoke4: the own units' clear zones get a ragged, storm-like rim instead of a circle - fixed world noise)
     if (smoke && kc > 0.0)
         kc = saturate(kc * 1.5 + (hazeNoise(dm.zw * (1.0 / 23.0) + 7.1) * 0.65 + hazeNoise(dm.zw * (1.0 / 9.0) + 2.3) * 0.35 - 0.5) * 0.9);
-    const HzOver o = hazeClearOver(hazeOver(e, lit, pat, u), kc, lit);
+    const HzOver o = hzOverExplored(hazeClearOver(hazeOver(e, lit, pat, u), kc, lit), dust);
     // The scene is already lit x (1 - lit) - the lit shaders' own darkness there -, so keeping (1 - coverage) /
     // (1 - lit) of it leaves lit x (1 - coverage); towards full darkness it is covered whatever was drawn (alpha -> 1
     // over d 0.8 .. 0.98).
-    return float4(o.rgb, max(1.0 - (1.0 - o.a) / max(1.0 - lit, 1e-3), smoothstep(0.8, 0.98, d)));
+    const float a = max(1.0 - (1.0 - o.a) / max(1.0 - lit, 1e-3), smoothstep(0.8, 0.98, d));
+    // (stormedge: a pixel beside a fully hidden one - a plateau's lip over the storm - is part black in the multisampled
+    // scene while the single-sample depth calls it explored ground; the hidden neighbour's opaque storm reaches over
+    // it, so no dark seam crawls along the silhouette as the camera moves)
+    return float4(mix(o.rgb, pat, seam), mix(a, 1.0, seam));
 }
 )MSL";
 
@@ -854,7 +912,8 @@ fragment float4 haze3dcomp_fs(Hz3In in [[stage_in]], constant HazeU& u [[buffer(
     }
     vm /= ws;
     const float A = saturate(vm.r);
-    if (A < 0.002 && lit < 0.002 && d < 0.002) return float4(0.0);
+    const float4 dust = hzExplored(dm.zw, fpP, u, mask, ms, cloudT, wispT, ns);
+    if (A < 0.002 && lit < 0.002 && d < 0.002) return dust;
     // The pattern where the dust is seen (it billows with the dust's top: the view's tilt shows its depth).
     const float tc = max(vm.a * v.view.z, 1.0);
     // (moved along the view's ground direction by its height: on the dust's steep faces the pattern still changes
@@ -873,7 +932,7 @@ fragment float4 haze3dcomp_fs(Hz3In in [[stage_in]], constant HazeU& u [[buffer(
     o.rgb += pat * more;
     o.a += more;
     if (d >= 0.999 && o.a >= 0.999) return float4(o.rgb / o.a, 1.0);
-    o = hazeClearOver(o, hzClear(dm.zw, u), lit);
+    o = hzOverExplored(hazeClearOver(o, hzClear(dm.zw, u), lit), dust);
     return float4(o.rgb, max(1.0 - (1.0 - o.a) / max(1.0 - lit, 1e-3), smoothstep(0.8, 0.98, d)));
 }
 )MSL";

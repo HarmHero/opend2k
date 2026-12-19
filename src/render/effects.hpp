@@ -17,10 +17,12 @@
 #include "formats/templates.hpp"
 #include "game/world.hpp"
 #include "render/building_assemble.hpp"
+#include "render/devastator.hpp"
 #include "render/effect_anchors.hpp"
 #include "render/fx_budget.hpp"
 #include "render/smooth_drive.hpp"
 #include "render/worm_motion.hpp"
+#include "render/worm_sand.hpp"
 #include "render/wormsign.hpp"
 
 #include <algorithm>
@@ -36,6 +38,7 @@ struct SDL_Vertex;
 namespace d2k::render {
 
 class MuzzleTips;
+struct InfantrySheet;
 class DropInSource;
 class AssemblySource;
 class RiseSource;
@@ -75,7 +78,11 @@ public:
     // 3D with models: the models' named anchors (render/effect_anchors.hpp) place effects that
     // leave a part of an object (the refinery's flue tops: "fx_flue*"); nullptr = the 2D offsets.
     // Set before update().
-    void setAnchors(const EffectAnchors* a) { anchors_ = a; }
+    void setAnchors(const EffectAnchors* a, const InfantrySheet* sheet = nullptr, float infantryScale = 1.f) {
+        anchors_ = a;
+        infantrySheet_ = sheet;
+        infantryScale_ = infantryScale;
+    }
     // Barrel tips measured on the original sprites (render/muzzle_tips.hpp): where shots start for
     // the units the anchors above do not cover. nullptr = the old offsets along the aim.
     void setMuzzleTips(const MuzzleTips* m) { tips_ = m; }
@@ -110,9 +117,11 @@ public:
     // says which buildings are rising this frame (nullptr = none): cracked ground, dust round the base, rocks falling
     // off the walls, the earth heaped round the edge (render/effects_rise.cpp). Set before update().
     void setRise(const RiseSource* s) { rise_ = s; }
+    void setEpicSandworm(bool on) { epicSandworm_ = on; }
     // Particle density of the continuous emitters (building fires): 1 = High, less on lower Quality
     // presets (phones). Set before update().
     void setDetail(float d) { detail_ = std::clamp(d, 0.25f, 1.0f); }
+    float detail() const { return detail_; }
     // "Effects intensity" (Settings::effectsIntensity; render/fx_budget.hpp): Cinematic = the full look,
     // Balanced = scaled down as the view gets busy, Clean = short effects, minimal smoke. Set before update().
     void setIntensity(FxIntensity i) { budget_.intensity = i; }
@@ -168,6 +177,7 @@ public:
         kFilament,  // soft blue sheath around a white discharge, sampled all the way to both ends
         kCrest,     // broken ridge of sand under a moving discharge
         kFurrow,    // loose bank of settling sand along either side of the wake
+        kPit,       // blast crater with a raised, broken rim
         kTexCount
     };
     // Alpha: normal blending; Add: additive (hot cores, sparks); Light: dst * (1 + src), i.e. the
@@ -197,6 +207,7 @@ public:
         // see-through it is over a unit (0 = not at all, eased per frame).
         float cut;
         float clear;
+        FlashSource attached{};  // Enhanced vehicle flash and glow, never the tracer or smoke
     };
     enum : std::uint8_t {
         kFxLandDust = 1,   // first ground contact: a dust puff
@@ -256,25 +267,18 @@ public:
     // Beam strips rebuilt every update (sonic ribbons): drawn like particles (age 0 = c0).
     const std::vector<Particle>& beams() const { return beams_; }
     const std::vector<wormsign::Channel>& wormChannels() const { return wormChannels_; }
+    bool hasWormSand() const {
+        for (const auto& k : worms_)
+            if (!k.slopes.heights.empty()) return true;
+        return false;
+    }
+    template<class Emit>
+    void forWormSand(Emit emit) const {
+        for (const auto& k : worms_)
+            if (!k.slopes.heights.empty()) emit(k.slopes);
+    }
+    void drawWormSand(const Camera& cam, SDL_Texture* ground);
     SDL_Texture* atlasTexture() const { return atlasTex_; }
-    // ---- Modern craters (Effects: Modern + Designed terrain; render/effects_craters.cpp): the
-    // simulation's terrain damage per cell (cell.damage > 0x10 on rock / sand, exactly where the
-    // original draws its crater sprite) as soft lit dents. Each decal is two layers of
-    // craterTexture(): the ground layer (u0..v1) tinted `tint`, then the soot layer (u0, sv0,
-    // u1, sv1) in white at alpha `soot`; centred on (x, y), size x size world px, not rotated
-    // (the shading is lit from the north-west, like the terrain).
-    struct CraterDecal {
-        float x = 0, y = 0, size = 0;
-        float u0 = 0, v0 = 0, u1 = 0, v1 = 0, sv0 = 0, sv1 = 0;
-        std::uint32_t tint = 0;
-        float soot = 1;
-    };
-    void craterDecals(const game::World& w, bool showShroud, int x0, int y0, int x1, int y1,
-                      std::vector<CraterDecal>& out) const;
-    SDL_Texture* craterTexture() const { return craterTex_; }
-    // 2D: the craters of the cell range (tiles) over the baked terrain, instead of the sprites.
-    void drawCraters(const game::World& w, const TileAtlas& atlas, const Camera& cam, int x0, int y0, int x1, int y1,
-                     bool showShroud);
     // UV rectangle of a procedural texture cell in atlasTexture().
     static void texRect(Tex t, float& u0, float& v0, float& u1, float& v1);
     // The look drawAir gives a particle: diameter (world px) and RGBA (Light: premultiplied,
@@ -294,14 +298,14 @@ public:
     // Weapon kinds (FxEvent::weapon; the order is fixed: the cinematic particles switch on it).
     enum class WeaponClass : std::uint8_t { Gun, Cannon, Rocket, Artillery, Sonic, Plasma, Gas, Bomb, Debris, Spice, None };
     struct FxEvent {
-        // Muzzle: a shot leaves the barrel (x, y ground, z height; tx, ty = aim direction on the ground).
+        // Muzzle: x, y ground, z height, tx/ty aim on the ground, scale for smaller infantry.
         // Tracer: a machine-gun round flying from (x, y, z) to (tx, ty, tz). Projectile: a shell / rocket in
-        // flight this frame (x, y ground, z height; key stable per bullet).
+        // flight this frame (x, y ground, z height; key stable per bullet; scale controls the extra 3D glow).
         // Artillery: a howitzer shell / grenade hit (scale 1 howitzer, ~0.6 grenade; armour: on a vehicle /
         // building) - thrown-up earth and a flash rather than a fireball.
         // Smoke: a puff of the original's damage smoke (EX_SMOKE3) off a vehicle (scale = its health 0..1) or, armour
         // set, off a building's smoke point that feeds no fire (scale = its health).
-        enum Kind : std::uint8_t { Explosion, Impact, VehicleDeath, BuildingDeath, Muzzle, Tracer, Projectile, Artillery, Smoke };
+        enum Kind : std::uint8_t { Explosion, Impact, VehicleDeath, BuildingDeath, Muzzle, Tracer, Projectile, Artillery, Smoke, SelfDestruct, ScrapFire };
         Kind kind = Explosion;
         float x = 0, y = 0, z = 0;
         float scale = 1;    // Explosion: 0 small .. 1 medium, 2 big, 3 huge (x the type's size); death: 0..1 size
@@ -310,6 +314,7 @@ public:
         WeaponClass weapon = WeaponClass::None;  // Muzzle / Tracer / Projectile
         float tx = 0, ty = 0, tz = 0;            // Muzzle: aim direction; Tracer: end point
         std::uint32_t key = 0;                   // Projectile: side << 16 | pool index
+        FlashSource source{};                    // Muzzle: follow the animated 3D model when supplied
     };
     // Aircraft crashes (render3d/wrecks.hpp, docs/3d-mode.md "Aircraft crashes"): on = a shot-down flyer falls and
     // burns where it comes down, so the death flash under a flyer (the one flash DestroyUnit starts with the
@@ -337,9 +342,17 @@ public:
         float alpha = 1;      // fades at the end / when driven into
     };
     static HulkLook hulkLook(const VehicleHulk& h, float time);
-    void setVehicleHulks(bool on) {
-        hulksOn_ = on;
-        if (!on) hulks_.clear();
+    const std::vector<devastator::Blast>& detonations() const { return detonations_; }
+    bool breakingUp(const game::Unit& u) const {
+        for (const auto& b : detonations_)
+            if (b.side == u.side && b.index == u.index && b.type == u.type && b.age < 0.6f &&
+                int(b.x) == u.posX / 65536 && int(b.y) == u.posY / 65536) return true;
+        return false;
+    }
+    void setVehicleHulks(bool on, bool in3D = false) {
+        leaveDebris_ = on;
+        hulksOn_ = on && !in3D;  // 3D supplies its own ordinary wrecks.
+        if (!hulksOn_) hulks_.clear();
     }
     const std::vector<VehicleHulk>& vehicleHulks() const { return hulks_; }
     // The dying unit (side, index) has a hulk: it is drawn as the hulk instead.
@@ -364,6 +377,7 @@ public:
     // Sandworms: Modern draws the moving worm's sand (render/effects_events.cpp), so the renderer skips the
     // original's one-pixel sand particles (World::particles).
     static constexpr bool replacesWormParticles() { return true; }
+    bool hasSandworms() const { return !worms_.empty(); }
 
     // Modern effects draw their own version of these, so the renderer skips the original
     // sprite (explosion art index / weapon index). Explosions that are not weapon effects
@@ -371,6 +385,9 @@ public:
     // unknown names keep their original sprites.
     bool replacesExplosion(int type) const {
         return type >= 0 && type < int(exReplace_.size()) && exReplace_[std::size_t(type)] != 0;
+    }
+    bool wormMaw(int type) const {
+        return type >= 0 && type < int(exClass_.size()) && exClass_[std::size_t(type)] == ExClass::WormMaw;
     }
     bool replacesBullet(int weapon) const {
         return weapon >= 0 && weapon < int(weaponClass_.size()) && weaponClass_[std::size_t(weapon)] != WeaponClass::None;
@@ -423,6 +440,8 @@ private:
         float lx = 0, ly = 0, acc = 0;  // bullets: last position, trail distance accumulator
         float lz = 0;                   // bullets: last height
         bool visible = false;           // bullets: in view and unshrouded last frame
+        bool infantry = false;          // keep a new trail clear of the soldier
+        bool pairedFlash = false;       // skip the duplicate 3D glow over this pair
         int beam = -1;                  // bullets: SonicBeam id
         // bullets: drawn offset from the simulated position to the barrel tip at launch (world px),
         // shrinking to 0 as the bullet nears its target (d0 = its distance to it at launch).
@@ -430,7 +449,7 @@ private:
     };
     enum class ExClass : std::uint8_t {
         None, Big, Huge, Medium, Small, Muzzle, Trail, Dust, Flame, Spark, Gas, Plasma, Whiten, DhmTrail,
-        WormMaw,    // EX_WORM: a sandworm swallows a vehicle (its maw art stays: the worm itself)
+        WormMaw,    // EX_WORM: a sandworm swallows a unit (maw sprite or the 3D breach)
         WormDust,   // EX_WORMDUST: the dust of the swallow (replaced)
         WormSign,   // EX_WORMSN1..6: wormsign, the sand bursting over a moving worm (replaced)
         HarvDust,   // EX_HARVDUST0..7: a harvester's load step (direction in exDir_)
@@ -444,10 +463,6 @@ private:
     const formats::Templates& t_;
     SDL_Texture* atlasTex_ = nullptr;
     SDL_Texture* vignette_ = nullptr;
-    SDL_Texture* craterTex_ = nullptr;
-    const TileAtlas* craterAtlas_ = nullptr;  // the tile atlas of the last update (crater colours)
-    std::vector<CraterDecal> craterScratch_;
-    void buildCraterTexture();
     std::vector<Particle> particles_;
     bool recordEvents_ = false;
     bool airCrashes_ = false;  // airCrashes()
@@ -523,12 +538,17 @@ private:
     struct Scorch {
         float x, y, size, rot, age, life;
         std::uint8_t kind;  // 0 scorch, 1 wreck hulk (scorch + charred chunks), 2 shockwave, 3 dust ring, 4 spice stain,
-                            // 5 sand furrow (a worm's trail), 6 churned sand (where a worm ate), 7 sand shockwave
+                            // 5 sand furrow (a worm's trail), 6 churned sand (where a worm ate), 7 sand shockwave, 8 thermal crater
         std::uint32_t seed;
         float strength;
         std::uint32_t c;    // dust ring colour
     };
     std::vector<Scorch> scorch_;
+    std::vector<devastator::Blast> detonations_;
+    bool leaveDebris_ = true;
+    void detonate(const game::World& w, const game::Unit& u, const TileAtlas& atlas, const Camera& cam,
+                  int viewW, int viewH, bool crowded);
+    void updateDetonations(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW, int viewH, bool showShroud);
     void addScorch(float x, float y, float size, float life, std::uint8_t kind, float strength = 1,
                    std::uint32_t c = 0);
     float load() const;  // 1 normally, less when the particle budget is filling up
@@ -647,6 +667,10 @@ private:
     struct WormLook {
         int side = 0, index = 0;
         wormsign::Course course;
+        wormsign::Track track;
+        wormsign::Sand slopes;
+        float slide = 0;
+        std::uint32_t spill = 0;
         float wakeX = 0, wakeY = 0, wakeAngle = 0;  // the previous crest crossing, for the trailing banks
         bool wake = false;
         float trailAcc = 0, rippleAcc = 0, dustAcc = 0, sprayAcc = 0;
@@ -655,7 +679,9 @@ private:
         std::uint32_t sand = 0, seed = 0;
         bool seen = false, visible = false;
     };
+    bool epicSandworm_ = false;
     std::vector<WormLook> worms_;
+    float sandLift(float x, float y) const;
     void updateWorms(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW, int viewH,
                      bool showShroud);
     void wormMarks();
@@ -728,13 +754,20 @@ private:
     float time_ = 0;
     float cardTilt_ = -1;  // setCardTilt
     const EffectAnchors* anchors_ = nullptr;  // setAnchors
+    const InfantrySheet* infantrySheet_ = nullptr;  // Enhanced 2D, for this draw only
+    float infantryScale_ = 1;
     mutable std::vector<EffectAnchor> anchorTmp_;
     const MuzzleTips* tips_ = nullptr;        // setMuzzleTips
     bool vehicleAnim_ = false;                // setVehicleAnimation
     const SmoothDrive* drive_ = nullptr;      // setDrive
     // Per unit slot: the shots fired (alternates between a unit's guns) and where the last one
     // left (the bullet that follows starts drawn there).
-    struct LastShot { std::uint32_t tick = 0; std::uint16_t count = 0; bool valid = false; EffectAnchor at; };
+    struct LastShot {
+        std::uint32_t tick = 0;
+        std::uint16_t count = 0;
+        bool valid = false, pairedFlash = false;
+        EffectAnchor at;
+    };
     std::array<std::vector<LastShot>, game::kMaxSides> lastShot_;
     mutable std::vector<EffectAnchor> muzzleTmp_;
     // The barrel tips of unit `unit` of side `s` as drawn this frame (3D models' / rendered pack's
@@ -755,7 +788,7 @@ private:
     void add(const Particle& p);
     void spawnExplosion(ExClass c, float x, float y, float z, float age, const Camera& cam, int viewW, int viewH,
                         const TileAtlas& atlas, const game::World& w, bool crowded = false, int house = -1,
-                        float sizeMul = 1, float shakeMul = 1);
+                        float sizeMul = 1, float shakeMul = 1, FxEvent::Kind blastEvent = FxEvent::Explosion);
     void preAge(std::size_t first, float age);
     void addTrauma(float x, float y, float amount, const Camera& cam, int viewW, int viewH);
     void updateWrecks(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW, int viewH,
@@ -764,19 +797,21 @@ private:
                   int viewW, int viewH, bool visible);
     void buildMarks();
     void landed(const Particle& p);
-    void spawnMuzzle(WeaponClass c, float x, float y, float z, float dx, float dy, float age, int house);
+    void spawnMuzzle(WeaponClass c, float x, float y, float z, float dx, float dy, int house, float scale = 1.f,
+                     FlashSource source = {});
     void spawnTracer(float x, float y, float z, float tx, float ty, float tz);
     void spawnShot(const game::World& w, const game::ShotEvent& e, WeaponClass c);
     std::uint32_t lastShotTick_ = 0;  // shot log processed up to this game tick
     void spawnImpact(const game::World& w, const TileAtlas& atlas, float x, float y, float z, float scale);
-    void projectileLook(WeaponClass c, float x, float y, float z, float vx, float vy, float vz, int house, int seed);
+    void projectileLook(WeaponClass c, float x, float y, float z, float vx, float vy, float vz, int house, int seed, float reveal);
     void spawnSonicRipple(float x, float y);
     void buildBeams();
     std::uint32_t gasBody(int house) const;
     std::uint32_t gasGlow(int house) const;
     void emitContinuous(const game::World& w, const TileAtlas& atlas, float dt, const Camera& cam, int viewW,
                         int viewH, bool showShroud, bool prewarm);
-    void step(float dt);
+    bool followMuzzle(const game::World& w, Particle& p);
+    void step(const game::World& w, float dt);
     void quad(std::vector<SDL_Vertex>& v, float cx, float cy, float hw, float hh, float angle, std::uint32_t rgba,
               float alphaMul, Tex tex);
     void flush(std::vector<SDL_Vertex>& v, Blend b, SDL_Texture* tex);

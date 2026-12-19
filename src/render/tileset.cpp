@@ -14,7 +14,7 @@
 namespace d2k::render {
 
 TileAtlas::TileAtlas(SDL_Renderer* renderer, const formats::R16File& tiles, bool hq, const ArtPack* pack,
-                     const std::string& tileset)
+                     const std::string& tileset, const std::vector<int>* remap)
     : count_(static_cast<int>(tiles.frames.size())), scale_(hq ? 4 : 1) {
     const bool usePack = pack && !tileset.empty() && pack->tileCount(tileset) > 0;
     if (usePack) scale_ = std::clamp(pack->scale(), 1, 8);
@@ -23,8 +23,13 @@ TileAtlas::TileAtlas(SDL_Renderer* renderer, const formats::R16File& tiles, bool
     std::vector<formats::Rgba> atlas(static_cast<std::size_t>(w) * h, 0xFF000000u);
     pixels_.assign(static_cast<std::size_t>(count_) * kTileSize * kTileSize, 0xFF000000u);
 
+    auto src = [&](int i) {
+        if (remap && i < int(remap->size()) && (*remap)[std::size_t(i)] >= 0 && (*remap)[std::size_t(i)] < count_)
+            return (*remap)[std::size_t(i)];
+        return i;
+    };
     for (int i = 0; i < count_; ++i) {
-        const auto& f = tiles.frames[i];
+        const auto& f = tiles.frames[std::size_t(src(i))];
         // Tiles are opaque terrain: keep colour 0 as black.
         const auto px = formats::decodeFrame(tiles, f, /*zeroIsTransparent=*/false);
         const int ox = (i % kColumns) * kStride + kPad, oy = (i / kColumns) * kStride + kPad;
@@ -63,7 +68,7 @@ TileAtlas::TileAtlas(SDL_Renderer* renderer, const formats::R16File& tiles, bool
             const int bx = (i % kColumns) * kStride, by = (i / kColumns) * kStride;
             std::vector<formats::Rgba> up;
             ArtImage img;
-            if (usePack && pack->loadTile(tileset, i, img)) {
+            if (usePack && pack->loadTile(tileset, src(i), img)) {
                 // Replacement: fit to 32*scale, then extrude the edge texels into the padding.
                 const int ts = kTileSize * scale_, pad = kPad * scale_;
                 std::vector<formats::Rgba> t = (img.w == ts && img.h == ts) ? img.px : resample(img.px, img.w, img.h, ts, ts);

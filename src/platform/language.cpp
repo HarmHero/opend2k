@@ -64,6 +64,7 @@ lang::OwnText readOwnText(const std::string& path, bool requireUtf8) {
 struct StockInfo {
     int textCodepage = 1252;
     bool fontsCyrillic = false;
+    lang::Id language = lang::Id::English;  // lang::stockLanguage: a French / German / Spanish CD
 };
 StockInfo detectStock(const std::string& dataDir) {
     StockInfo info;
@@ -84,7 +85,16 @@ StockInfo detectStock(const std::string& dataDir) {
     std::lock_guard lock(m);
     if (auto it = cache.find(key); it != cache.end()) return it->second;
     try {
-        if (!text.empty() && lang::isStockTextRussian(formats::loadUib(text))) info.textCodepage = 1251;
+        if (!text.empty()) {
+            const formats::StringTable table = formats::loadUib(text);
+            if (lang::isStockTextRussian(table)) info.textCodepage = 1251;
+            // A French / German / Spanish CD (docs/languages.md "Non-English CDs").
+            info.language = lang::stockLanguage(table, dataDir);
+            if (info.language != lang::Id::English)
+                SDL_Log("Stock language: the data folder is the %s CD (Text.UIB %s, ui_%s.r16)", lang::englishName(info.language),
+                        table.findNoCase("Language") ? ("Language=" + *table.findNoCase("Language")).c_str() : "by its words",
+                        info.language == lang::Id::French ? "FRE" : info.language == lang::Id::German ? "GER" : "SPA");
+        }
     } catch (const std::exception& e) {
         SDL_Log("Text.UIB %s: %s", text.c_str(), e.what());
     }
@@ -106,9 +116,16 @@ StockInfo detectStock(const std::string& dataDir) {
 
 }  // namespace
 
+std::string languageCode(const Settings& s) {
+    // A French / German / Spanish CD's own language until the player picks one (languageChosen; a saved non-English pick
+    // counts as chosen).
+    if (!s.languageChosen && gSources.stockLanguage != lang::Id::English) return lang::code(gSources.stockLanguage);
+    return s.language;
+}
+
 lang::Selection languageSelection(const Settings& s) {
     lang::Selection sel;
-    const lang::Id base = idOr(s.language, lang::Id::English);
+    const lang::Id base = idOr(languageCode(s), lang::Id::English);
     sel.text = idOr(s.languageText, base);
     sel.voices = idOr(s.languageVoices, base);
     sel.movies = idOr(s.languageMovies, base);
@@ -236,6 +253,7 @@ void applyLanguage(const Settings& s, const std::string& dataDir, const std::str
         const StockInfo stock = detectStock(dataDir);
         src.stockTextCodepage = stock.textCodepage;
         src.stockFontsCyrillic = stock.fontsCyrillic;
+        src.stockLanguage = stock.language;
     }
     src.translation = lang::scanTranslation(translationDir(s, dataDir));
     // The Russian text fixes (docs/russian-translation-review.md): artpacks/lang/ru-fixes (the art

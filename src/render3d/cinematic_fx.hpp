@@ -33,8 +33,10 @@
 // shaded procedurally from one tileable 3D noise texture (cinematic_msl.hpp). Budget: kMaxParticles, spawns thin
 // out as it fills, the nearest-to-dying are replaced.
 
+#include "render/effect_anchors.hpp"
 #include "render/fx_budget.hpp"
 #include "render3d/camera3d.hpp"
+#include "render3d/factory_floor.hpp"
 #include "render3d/math3d.hpp"
 #include "render3d/wrecks.hpp"
 
@@ -83,7 +85,8 @@ public:
     // Advance by dt effect seconds (0 = paused) and spawn from this frame's events. hidden(x, y): the ground
     // point is under the shroud / off the map (nothing is spawned or drawn there).
     using Hidden = std::function<bool(float, float)>;
-    void update(const render::Effects& fx, const game::World& w, const Terrain& terr, float dt, const Hidden& hidden);
+    void update(const render::Effects& fx, const game::World& w, const Terrain& terr, float dt, const Hidden& hidden,
+                const render::EffectAnchors& anchors);
     // Units (and the player's selected buildings) this frame, for the see-through of smoke over them (effects
     // intensity, render/fx_budget.hpp): a point (world, y up) with a radius; sel = the player's selected one.
     struct UnitPin {
@@ -132,6 +135,14 @@ public:
     };
     void lights(std::vector<Light>& out) const;
 
+    // New contacts from the actual pose, supplied by the models before prepare().
+    std::vector<factory::Weld>& welds() { return welds_; }
+    // Enhanced uses a dedicated instance for the workshop tiles. Each offset
+    // moves a real workshop into this frame's sheet, including its live sparks.
+    using WorkshopTiles = std::unordered_map<std::uint32_t, Vec3>;
+    void advanceWorkshops(float dt, const WorkshopTiles& tiles);
+    const std::vector<Light>& workshopLights() const { return workLights_; }
+
     struct Frame {
         Mat4 viewProj;
         Vec3 eye, right, up, forward, sun;
@@ -146,7 +157,7 @@ public:
     // pixels). The half set goes to its own pass (drawHalf: a half-size colour + depth target; the renderer
     // first fills that depth with the terrain, rocks and models) and is then blended over the resolved scene
     // (composite). Without that pass (halfOk false) draw() draws both sets in the scene pass.
-    void prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const render::Effects& fx, const Terrain& terr,
+    void prepare(SDL_GPUCommandBuffer* cmd, const Frame& f, const render::Effects* fx, const Terrain& terr,
                  const Hidden& hidden);
     int draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, const Frame& f);
     int count() const { return int(parts_.size()); }
@@ -172,6 +183,7 @@ private:
     enum Mode : std::uint8_t { kPuff = 0, kSpark = 1, kFlash = 2, kDebris = 3, kScorch = 4, kRing = 5, kShadow = 6 };
     struct Part {
         Vec3 p, v;
+        render::FlashSource source{};
         Vec3 dir;  // flashes: the shot's direction (muzzle stars point along it)
         float age = 0, life = 1;
         float size0 = 8, size1 = 8;
@@ -197,10 +209,16 @@ private:
                                                      // ring) - plume lighting + a soft ground shadow; 0 = other puffs
         float gmix = 0, gr = 0, gg = 0, gb = 0;      // smoke: the ground's dust mixed in near the ground (share, colour)
         std::uint32_t id = 0;                        // spawn number (add): the draw order's tie-break
+        std::uint32_t workshop = 0;
         Mode mode = kPuff;
         bool bounced = false, ember = false, landed = false;
     };
     std::vector<Part> parts_;
+    WorkshopTiles previousTiles_;
+    static void advanceFree(Part& p, float dt, Vec3 wind);
+    std::vector<factory::Weld> welds_;
+    std::vector<Light> workLights_;
+    std::size_t welding(const Terrain& terrain);
     float rnd();
     float rnd(float a, float b) { return a + (b - a) * rnd(); }
     std::uint32_t rng_ = 0x2545F491u;
@@ -225,12 +243,17 @@ private:
     // n * 256 + row * 16 + column tells the shader which part of the mark it is). n = 1 where the ground under the
     // mark is flat enough for one quad. Appends to inst_, returns the instances added. vals: the whole mark's
     // instance (posSize.y = baseY).
-    int emitGroundMark(const float* vals, const Terrain& terr);
+    // maxGrid: the finest grid allowed (a dust shadow - a soft blob - needs no finer than 3 x 3).
+    int emitGroundMark(const float* vals, const Terrain& terr, int maxGrid = 8);
+    // The frame's dust shadows (shadows_ / shadowOf_): faint, short-lived, their summed darkness capped per area and
+    // their number capped (stable per puff, faded - nothing pops). Before the draw order is built.
+    void dustShadows(const Frame& f, const Terrain& terr, const Hidden& hidden);
     void explosion(const Terrain& terr, float x, float y, float z, float k, bool sand, bool ground, bool scorch = true);
     static bool groundVehicleAt(const game::World& w, float x, float y);
     void impact(const Terrain& terr, float x, float y, float z, float s, bool sand, bool armour);
     void artillery(const Terrain& terr, float x, float y, float z, float k, bool sand, bool armour);
-    void muzzle(const Terrain& terr, float x, float y, float z, float dx, float dy, int weapon);
+    void muzzle(const Terrain& terr, float x, float y, float z, float dx, float dy, int weapon, float scale,
+                render::FlashSource source);
     void tracer(const Terrain& terr, float x, float y, float z, float tx, float ty, float tz);
     void dropIn(const Terrain& terr, float x0, float y0, float x1, float y1, std::uint32_t sand, bool fromGround);
     // Smoke by kind (docs/3d-mode.md "Lit smoke"): soot of a blast / a burning ruin (brown-black, ageing to warm
@@ -358,6 +381,16 @@ private:
         int idx;
     };
     std::vector<Order> order_;
+    // Dust shadows of this frame (prepare(), stormedge 2026-12-19): one per ground-dust puff that casts one - where it
+    // lies, its size and its alpha after the density cap and the count cap; `shadowOf_[part index]` = its entry or -1.
+    struct DustShadow {
+        float x, y, z, size, a;
+        std::uint32_t id;
+        int part;
+    };
+    std::vector<DustShadow> shadows_;
+    std::vector<int> shadowOf_;
+    std::vector<float> shadowGrid_;
 };
 
 }  // namespace d2k::render3d

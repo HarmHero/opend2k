@@ -69,6 +69,8 @@
     <false/>
     <key>NSHumanReadableCopyright</key>
     <string>Native engine rebuild. Requires the original Dune 2000 data files (not included).</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>OpenD2K uses Bluetooth only to connect game controllers. It does not look for or connect to any other devices.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>OpenD2K finds and joins multiplayer games on your local network and receives your game files from your phone or computer (Receive files over Wi-Fi).</string>
     <key>NSCameraUsageDescription</key>

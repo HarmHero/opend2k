@@ -70,6 +70,10 @@ enum class KeyAction {
     Group8,
     Group9,
     Group10,
+    RecallHarvesters,   // Modern Shift+H   send harvesters to the nearest working refinery
+    RetreatArmed,       // Modern Shift+R   retreat armed ground units to base
+    RepairBuildings,    // Modern Shift+B   start repairs on damaged buildings
+    RepairVehicles,     // Modern Shift+V   send damaged vehicles to the nearest repair pad
     Count
 };
 constexpr int kKeyActionCount = static_cast<int>(KeyAction::Count);

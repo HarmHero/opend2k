@@ -1,11 +1,21 @@
 #include "platform/catalog.hpp"
 
+#include "editor/package.hpp"
+#include "editor/share_rule.hpp"
+#include "formats/content_transfer.hpp"
+#include "formats/ini_doc.hpp"
+#include "formats/content_manifest.hpp"
+#include "formats/map.hpp"
+#include "platform/game_data.hpp"
+#include "render/ui_text.hpp"
+
 #include "platform/data_dir.hpp"
 #include "platform/language.hpp"
 
 #include "formats/io.hpp"
 #include "formats/language.hpp"
 #include "formats/mission_ini.hpp"
+#include "game/map_policy.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -132,6 +142,7 @@ Catalog Catalog::load(const std::string& dataDir) {
         // Briefing: Briefing= wins (the launcher ignores the key then), else TextUibBriefingKey
         // in the mission's TextUib (mods folder UI_DATA first) or Text.UIB.
         if (!mi.briefing.empty()) m.briefing = formats::missionBriefingUtf8(mi);
+        m.coopBriefing = formats::missionCoopBriefingUtf8(mi);
         if (m.briefing.empty() && !mi.textUibBriefingKey.empty()) {
             const formats::StringTable* table = &c.text;
             int tableCp = gameCp;
@@ -285,6 +296,7 @@ Catalog Catalog::load(const std::string& dataDir) {
             m.number = mi.missionNumber;
             m.house = m.side <= 2 ? m.side : -1;
             if (!mi.briefing.empty()) m.briefing = formats::missionBriefingUtf8(mi);
+            m.coopBriefing = formats::missionCoopBriefingUtf8(mi);
             std::error_code fec;
             if (const auto size = fs::file_size(files.mis, fec); !fec && size >= 68066 + 4) {
                 m.extendedMis = true;
@@ -366,10 +378,109 @@ Catalog Catalog::load(const std::string& dataDir) {
         auto key = [](const SkirmishMap& m) { return std::pair{m.maxPlayers, std::atoi(m.stem.c_str() + 5)}; };
         std::sort(c.skirmish.begin(), c.skirmish.end(), [&](const SkirmishMap& a, const SkirmishMap& b) { return key(a) < key(b); });
     }
+    // A standalone large map from the editor needs no entry in the installed
+    // map list. Preserve its order and leave the stock map selection unchanged.
+    const auto inspect = [&](const std::string& file) {
+        const auto path = (std::filesystem::path(maps) / file).string();
+        auto info = formats::inspectMap(path, false);
+        if (info.complete && game::mapClassOf(info.width, info.height) != game::MapClass::Original)
+            info = formats::inspectMap(path);
+        return info;
+    };
+    for (auto& m : c.skirmish) {
+        m.info = inspect(m.file);
+        if (m.info.starts >= 2) m.maxPlayers = std::min(m.maxPlayers, m.info.starts);
+        mapFiles.erase(lower(m.file));
+    }
+    for (const auto& [lname, file] : mapFiles) {
+        if (!lname.ends_with(".map")) continue;
+        const auto info = inspect(file);
+        if (info.starts < 2) continue;
+        SkirmishMap m;
+        m.file = file;
+        m.name = m.stem = std::filesystem::path(file).stem().string();
+        m.maxPlayers = info.starts;
+        m.info = info;
+        c.skirmish.push_back(std::move(m));
+    }
     SDL_Log("Catalog: %zu/%zu/%zu campaign missions, %zu custom missions, %zu community campaigns, %zu skirmish maps",
             c.campaign[0].size(), c.campaign[1].size(), c.campaign[2].size(), c.custom.size(), c.community.size(),
             c.skirmish.size());
     return c;
+}
+
+std::vector<UserMap> loadUserMaps(const std::string& userMapsDir, const std::string& dataDir) {
+    std::vector<UserMap> out;
+    for (const editor::PackageInfo& p : editor::listPackages(userMapsDir)) {
+        // Do not let an incomplete package or a manually renamed directory
+        // claim a name already resolved by the installed game.
+        if (!p.playable || p.tileset.empty() || !formats::isSafeFileName(p.stem + ".MAP") ||
+            !formats::findDataMap(dataDir, p.stem + ".MAP").empty())
+            continue;
+        UserMap m;
+        m.stem = p.stem;
+        m.name = p.name;
+        m.author = p.author;
+        m.description = p.description;
+        m.dir = p.dir;
+        m.width = p.width;
+        m.height = p.height;
+        m.players = p.players;
+        m.mission = p.mission;
+        m.starts = p.starts;
+        m.mapPath = p.mapFile;
+        m.tileset = p.tileset;
+        try {
+            const auto dir = std::filesystem::path(p.mapFile).parent_path().string();
+            const auto suffix = campaignTextSuffix();
+            const auto ini = formats::findFileNoCase(dir, p.stem + ".ini");
+            const auto mi = formats::loadMissionIni(ini, suffix);
+            if (!mi.name.empty()) m.name = formats::lang::sourceToUtf8(mi.name, mi.codepage);
+            if (!mi.author.empty()) m.author = formats::lang::sourceToUtf8(mi.author, mi.codepage);
+            if (m.mission) {
+                m.description = formats::missionBriefingUtf8(mi);
+                m.side = std::max(mi.sideId, 0) & 7;
+                const auto mis = formats::loadMis(formats::findFileNoCase(dir, "_" + p.stem + ".MIS"));
+                m.house = mis.houseId[std::size_t(m.side)];
+            } else if (!suffix.empty()) {
+                const auto local = formats::localizedIniPath(ini, suffix);
+                if (!local.empty()) {
+                    auto bytes = formats::readFile(local);
+                    const formats::IniDoc doc(std::string(bytes.begin(), bytes.end()));
+                    m.description = doc.get("OpenD2K", "Description", m.description);
+                }
+            }
+        } catch (const std::exception&) {
+            continue;
+        }
+        try {
+            const auto info = formats::inspectMap(p.mapFile, false);
+            if (!info.complete || std::max(info.width, info.height) > game::kFlatMapMax) continue;
+            const auto bytes = formats::readFile(p.mapFile);
+            const editor::CopyCheck c = editor::checkAgainstOriginals(formats::parseMap(bytes), dataDir);
+            // The lobby hashes the same raw bytes, including any map trailer.
+            m.checkedMapHash = formats::contentHashBytes(bytes.data(), bytes.size());
+            if (formats::isOriginalGameFileName(m.stem + ".MAP")) m.shareable = false;
+            if (c.refused) {
+                m.shareable = false;
+                m.shareNote = render::trf(editor::nearCopyMessagePattern(), c.changedPercent, c.neededPercent);
+            }
+        } catch (...) {
+            m.shareable = false;
+        }
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+GameStart userMapStart(const UserMap& m) {
+    GameStart s;
+    s.map = m.stem + ".MAP";
+    s.contentOverlay = m.dir;
+    s.skirmish = !m.mission;
+    s.title = m.name;
+    if (m.mission) s.briefing = m.description;
+    return s;
 }
 
 }  // namespace d2k::platform

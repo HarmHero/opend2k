@@ -247,6 +247,19 @@ struct FU {
                       // zw: vehicle wrecks (lights_msl.hpp wreckChar; 0, 0 = a live model)
     float4 ps1amb;    // PS1 disc models: rgb = the house ambient (GTE back colour / 4096), w = 1 on (0 = the scene's ambient)
 };
+// Look through the opening at a part underneath the workshop floor. The
+// projection retains parallax. Only rays crossing the well can see the part.
+// frame.xy is the centre, zw the lane direction times the half-width.
+float wellLight(float3 p, float3 eye, float4 frame, float4 cut) {
+    const float h = cut.y - p.y;
+    if (h <= 0.0 || h >= -cut.w) discard_fragment();
+    const float2 hit = p.xz + (eye.xz - p.xz) * (h / max(eye.y - p.y, 0.001)) - frame.xy;
+    const float width = length(frame.zw);
+    const float2 axis = frame.zw / width;
+    if (abs(dot(hit, axis)) > -cut.z || abs(dot(hit, float2(axis.y, -axis.x))) > width) discard_fragment();
+    return 1.0 - smoothstep(0.0, -cut.w, h);
+}
+
 // A building's part above one of its walkable cells (higher than its floor)?
 bool walkPart(float3 wpos, float4 walk) {
     const float2 c = floor((wpos.xz - walk.xy) / 32.0);
@@ -283,8 +296,10 @@ fragment float4 model_fs(VOut in [[stage_in]], bool front [[front_facing]], cons
         if (u.map.w > 0.0) emit = saturate((1.0 - t.a) * 2.0) * u.map.w;
     }
     // Build-up / selling: the part above the cut is a hologram of cyan scan lines, a warm band glows below it.
-    float band = 0.0, rockK = 0.0;
-    if (u.walkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
+    float band = 0.0, rockK = 0.0, liftLight = 1.0;
+    if (u.walkMode.w < 0.0 && u.walkMode.z < 0.0) {
+        liftLight = wellLight(in.wpos, u.fog.xyz, u.walk, u.walkMode);
+    } else if (u.walkMode.z < 0.0) {  // Rise from rock (render/building_rise.hpp): y = the ground clip, -z = the rock dust band, w = its share
         const float h = in.wpos.y - u.walkMode.y;
         if (h < 0.0) discard_fragment();  // still below the ground
         const float jag = fract(sin(dot(floor(in.wpos.xz * 0.45), float2(12.9898, 78.233))) * 43758.5453);
@@ -369,6 +384,8 @@ fragment float4 model_fs(VOut in [[stage_in]], bool front [[front_facing]], cons
     c.rgb += glow * emit;  // may exceed 1 (HDR: blooms)
     if (ember > 0.0) c.rgb += float3(2.6, 0.7, 0.12) * ember;
     c.rgb += float3(1.0, 0.55, 0.2) * (band * band * 1.6) + float3(1.0, 0.95, 0.85) * pow(band, 12.0);
+    // Let the shaft bed show through in deep shadow before the part rises into the light.
+    c.rgb *= 0.08 + 0.92 * liftLight;
     const float f = smoothstep(u.fogColor.a, u.fog.w, distance(in.wpos, u.fog.xyz)) * aerialK(pl);
     c.rgb = mix(c.rgb, u.fogColor.rgb, f);
     // The shroud after the haze, as on the terrain (shrouded ground stays black at any distance). light.w 2
@@ -381,13 +398,28 @@ fragment float4 model_fs(VOut in [[stage_in]], bool front [[front_facing]], cons
         if (u.light.w > 1.5 && dy > 1.0) sp += (in.wpos.xz - u.fog.xz) * (max(in.wpos.y - u.gplane.w, 0.0) / dy);
         c.rgb *= 1.0 - shroudAt(pl, shroud, shroudSamp, sp, u.map.xy);
     }
-    return float4(c.rgb, u.sunDir.w);
+    return float4(c.rgb, u.sunDir.w * saturate(2.2 * liftLight));
 }
 
 fragment float4 shadow_fs(VOut in [[stage_in]], constant FU& u [[buffer(0)]],
                           texture2d<float> tex [[texture(0)]], texture2d<float> shroud [[texture(1)]],
                           sampler texSamp [[sampler(0)]], sampler shroudSamp [[sampler(1)]]) {
     return float4(0.0, 0.0, 0.0, u.map.z);
+}
+
+// silhouette_fs (HLSL twin in shaders.hlsl): an own unit's model where something nearer hides it (drawn depth-tested
+// GREATER, no depth write; Settings::unitSilhouettes) - a thin outline in the house colour (u.house.rgb): where the
+// surface turns away from the eye (u.fog.xyz), a band ~u.house.w px wide through the screen derivative of n.v, plus the
+// faces seen edge-on (flat-shaded hulls); the faces turned away are dropped; inside it a faint fill (alpha u.sunDir.w), the outline alpha u.map.w.
+fragment float4 silhouette_fs(VOut in [[stage_in]], constant FU& u [[buffer(0)]],
+                              texture2d<float> tex [[texture(0)]], texture2d<float> shroud [[texture(1)]],
+                              sampler texSamp [[sampler(0)]], sampler shroudSamp [[sampler(1)]]) {
+    const float nv = dot(normalize(in.nrm), normalize(u.fog.xyz - in.wpos));
+    if (nv < -0.05) discard_fragment();  // (the far side: the hidden layers would pile up)
+    const float ndv = abs(nv);
+    const float band = max(fwidth(ndv), 1e-4) * u.house.w;
+    const float edge = max(1.0 - smoothstep(0.0, band, ndv), 1.0 - smoothstep(0.06, 0.18, ndv));
+    return float4(u.house.rgb, mix(u.sunDir.w, u.map.w, edge));
 }
 )MSL"));
 

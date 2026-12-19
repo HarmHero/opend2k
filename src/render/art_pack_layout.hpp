@@ -9,6 +9,7 @@
 //   models-reimagined/  OpenD2K-reimagined-models-pack-<v>.zip   models/ (+ models.ini)
 //   photo-terrain/      OpenD2K-photo-terrain-pack-<v>.zip  *.d2kt textures
 //   ground-clutter/     OpenD2K-ground-clutter-pack-<v>.zip clutter/
+//   models-previous/    OpenD2K-previous-models-pack-<v>.zip models/ + reimagined/models/ (0.0.7+; Settings::modelVersion)
 //   ru-ai-voices/       OpenD2K-ru-ai-voices-pack-<v>.zip   GAMESFX/*.AUD + text_ru.tsv - NOT an artpacks/ folder: the game
 //                       reads it from <pref path>/Voices/ru-ai/ (the in-game download puts it there).
 // installed.ini / artpack-manifest.json are written by the in-app download only; a hand-made install does not need them.
@@ -26,7 +27,8 @@ namespace safefs = ::d2k::platform::safefs;
 
 inline constexpr const char* kMain = "opend2k-redesign";
 inline const std::vector<std::string>& knownNames() {
-    static const std::vector<std::string> n = {"opend2k-redesign", "models-reimagined", "photo-terrain", "ground-clutter"};
+    static const std::vector<std::string> n = {"opend2k-redesign", "models-reimagined", "photo-terrain", "ground-clutter",
+                                               "models-previous"};
     return n;
 }
 
@@ -59,6 +61,7 @@ inline bool looksLikePack(const fs::path& dir, const std::string& name) {
     if (name == "models-reimagined") return detail::childDirNoCase(dir, "models") || safefs::isFile(dir / "models.ini");
     if (name == "photo-terrain") return detail::hasChildMatching(dir, detail::isD2kt);
     if (name == "ground-clutter") return detail::childDirNoCase(dir, "clutter");
+    if (name == "models-previous") return detail::childDirNoCase(dir, "models") || detail::childDirNoCase(dir, "reimagined");
     return false;
 }
 

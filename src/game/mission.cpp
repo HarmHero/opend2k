@@ -191,6 +191,7 @@ void World::checkEvents() {
     evaluateExists(evalSide, (gameTicks_ & 1) != 0);
     if (freeHarvester_) freeHarvesterCheck();  // "Free harvester when none left" (subsumes the co-op replacement)
     else if (mp_.active) coopHarvesterReplacement();
+    if (idleHarvesters_) updateIdleHarvesters();  // not original: "Idle harvesters: Back to work"
     if (!skirmish && ext_.active) {
         extCheckEvents();  // Mod__HandleConditionsAndEvents (community event system)
         if (playAs()) checkPlayAsEnd();
@@ -205,21 +206,12 @@ void World::checkEvents() {
             std::uint8_t& r = result[ci];
             r = 0;
             switch (c.type) {
-            case 0: {  // Building Exists (arg1 = building type)
-                const Side& s = sides_[c.side & 7];
-                for (int i = s.firstBuilding; i != -1; i = s.nextObject(i))
-                    if (s.buildings[i].type == c.arg1) {
-                        r = 1;
-                        break;
-                    }
+            case 0:  // Building Exists (arg1 = building type; co-op own base: the partner counts)
+                r = buildingTypeExistsFor(c.side, c.arg1) ? 1 : 0;
                 break;
-            }
-            case 1: {  // Unit Exists (arg2 = unit type)
-                const Side& s = sides_[c.side & 7];
-                for (int i = s.firstUnit; i != -1; i = s.nextObject(i))
-                    if (s.units[i].type == c.arg2) r = 1;
+            case 1:  // Unit Exists (arg2 = unit type; co-op own base: the partner counts)
+                r = unitTypeExistsFor(c.side, c.arg2) ? 1 : 0;
                 break;
-            }
             case 2:  // Interval: val1 counts down from val2; `value` = remaining repeats
                 if (c.val1 == 0) {
                     if (c.value != 0) {
@@ -345,6 +337,7 @@ int World::startReinforcement(int side, int x, int y, const std::uint8_t* units,
     while (i < 10 && s.deliveries[i].active) ++i;
     if (i >= 10) return -1;  // DebugFatal "Too many deliveries"
     Delivery& d = s.deliveries[i];
+    d.veteranDrop = false;
     d.active = true;
     d.started = false;
     d.x = x;

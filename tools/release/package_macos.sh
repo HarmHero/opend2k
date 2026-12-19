@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# macOS release package: OpenD2K.app (Release, SDL3 built from source and bundled, ad-hoc signed) in a zip.
+# macOS release package: OpenD2K.app (Release, SDL3 built from source and bundled, Developer ID signed + notarised when the identity is in the keychain, else ad-hoc) in a zip.
 #
 #   tools/release/package_macos.sh [--arch universal|arm64] [--min-macos 11.0] [--no-tests] [--allow-stale-previews]
 #
-# Output: build-release/OpenD2K-<version>-macos-<arch>.zip (+ .sha256), containing
+# Output: build-release/OpenD2K-<version>-macos-<arch>.zip (+ .sha256, + .files: the per-file list the OpenD2K
+# Launcher updates from, docs/launcher.md), containing
 #   OpenD2K-<version>-macos-<arch>/OpenD2K.app, README.md, CHANGELOG.md, LICENSE.txt, licenses/
+# and build-release/OpenD2KLauncher-<version>-macos-<arch>.zip (+ .sha256): "OpenD2K Launcher.app" (signed like the game)
+# with the same docs. (The launcher's name does not start with "OpenD2K-", so no game's update check offers it.)
 # Build dir: build-release/macos-<arch> (kept for incremental re-runs; delete it for a clean build).
 #
 # - SDL3 is always downloaded and built (D2K_FETCH_SDL=ON) for the chosen architectures and minimum
@@ -12,8 +15,11 @@
 #   to start on older systems.
 # - universal (default) = arm64 + x86_64 (Intel Macs; Rosetta is not needed). The tests run natively and,
 #   when Rosetta is installed, once more as x86_64.
-# - Ad-hoc signature only: not notarised. Players have to allow it once (README "macOS"). A Developer ID
-#   signature + notarisation needs a paid Apple developer account (docs/release.md).
+# - Signing (0.0.7+): with a "Developer ID Application" identity in the keychain (D2K_SIGN_ID, default: the first one
+#   found) both apps are signed with the hardened runtime + a timestamp, notarised with the notarytool keychain profile
+#   D2K_NOTARY_PROFILE (default "opend2k"), stapled and checked with spctl: no Gatekeeper warning for players.
+#   Without the identity (CI, other machines) or with --adhoc: ad-hoc signature as before (players allow it once,
+#   README "macOS"). --no-notarize signs with the Developer ID but skips Apple's notary (local tests only).
 # No game data is used for the package itself; the tests use game/ when it exists.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
@@ -21,12 +27,16 @@ source "$(dirname "$0")/common.sh"
 ARCH=universal
 MIN_MACOS=11.0
 TESTS=1
+SIGN_MODE=auto
+NOTARIZE=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --arch) ARCH="$2"; shift 2 ;;
         --min-macos) MIN_MACOS="$2"; shift 2 ;;
         --no-tests) TESTS=0; shift ;;
         --allow-stale-previews) ALLOW_STALE_PREVIEWS=1; shift ;;
+        --adhoc) SIGN_MODE=adhoc; shift ;;
+        --no-notarize) NOTARIZE=0; shift ;;
         *) die "unknown option $1" ;;
     esac
 done
@@ -86,12 +96,58 @@ stage_docs "$STAGE"
 SDL_LICENSE="$(ls "$BUILD"/_deps/sdl3-src/LICENSE.txt 2>/dev/null || true)"
 [ -n "$SDL_LICENSE" ] && cp "$SDL_LICENSE" "$STAGE/licenses/SDL3-LICENSE.txt"
 cp "$REPO/assets/terrain/LICENSES.md" "$STAGE/licenses/terrain-assets-CC0.md"
-# Re-sign the whole bundle (ad-hoc) and verify.
-codesign --force --deep --sign - "$STAGE/OpenD2K.app"
-codesign --verify --deep --strict "$STAGE/OpenD2K.app"
-echo "codesign: ok (ad-hoc)"
+# Signing: Developer ID + notarisation when the identity is in the keychain, else ad-hoc (see the header).
+SIGN_ID="${D2K_SIGN_ID:-}"
+if [ "$SIGN_MODE" = auto ] && [ -z "$SIGN_ID" ]; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)"
+fi
+[ "$SIGN_MODE" = adhoc ] && SIGN_ID=""
+NOTARY_PROFILE="${D2K_NOTARY_PROFILE:-opend2k}"
+sign_app() {  # sign_app <bundle>: sign, verify, notarise + staple + spctl when signing with the Developer ID
+    local app="$1"
+    if [ -z "$SIGN_ID" ]; then
+        codesign --force --deep --sign - "$app"
+        codesign --verify --deep --strict "$app"
+        echo "codesign: ok (ad-hoc) $(basename "$app")"
+        return
+    fi
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$app"
+    codesign --verify --deep --strict "$app"
+    echo "codesign: ok ($SIGN_ID) $(basename "$app")"
+    [ "$NOTARIZE" = 1 ] || { echo "notarisation skipped (--no-notarize)"; return; }
+    local tmp; tmp="$(mktemp -d)"
+    ditto -c -k --keepParent "$app" "$tmp/notarize.zip"
+    xcrun notarytool submit "$tmp/notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait | tee "$tmp/notary.log"
+    grep -q "status: Accepted" "$tmp/notary.log" || die "notarisation of $(basename "$app") was not accepted (xcrun notarytool log <id> --keychain-profile $NOTARY_PROFILE)"
+    rm -rf "$tmp"
+    xcrun stapler staple "$app"
+    spctl --assess --type execute --verbose=2 "$app"
+}
+sign_app "$STAGE/OpenD2K.app"
 
 ZIP="$OUT/$NAME.zip"
 rm -f "$ZIP"
 (cd "$OUT/stage" && ditto -c -k --keepParent "$NAME" "$ZIP")
 finish_artifact "$ZIP"
+write_file_list "$ZIP"
+
+# The OpenD2K Launcher (docs/launcher.md): built with the game (cmake/Launcher.cmake).
+LAPP="$BUILD/OpenD2K Launcher.app"
+[ -d "$LAPP" ] || die "$LAPP not built"
+LNAME="OpenD2KLauncher-$VERSION-macos-$ARCH"
+log "Stage $LNAME"
+LSTAGE="$OUT/stage/$LNAME"
+rm -rf "$LSTAGE"
+mkdir -p "$LSTAGE"
+ditto "$LAPP" "$LSTAGE/OpenD2K Launcher.app"
+stage_docs "$LSTAGE"
+[ -n "$SDL_LICENSE" ] && cp "$SDL_LICENSE" "$LSTAGE/licenses/SDL3-LICENSE.txt"
+lipo -archs "$LSTAGE/OpenD2K Launcher.app/Contents/MacOS/OpenD2K Launcher"
+if otool -L "$LSTAGE/OpenD2K Launcher.app/Contents/MacOS/OpenD2K Launcher" | grep -v ':$' | grep -E '/opt/homebrew|/usr/local|/Users/'; then
+    die "the launcher links a non-system library"
+fi
+sign_app "$LSTAGE/OpenD2K Launcher.app"
+LZIP="$OUT/$LNAME.zip"
+rm -f "$LZIP"
+(cd "$OUT/stage" && ditto -c -k --keepParent "$LNAME" "$LZIP")
+finish_artifact "$LZIP"

@@ -4,7 +4,7 @@
 // (platform/app_update.*; docs/release.md "App update check"). Only these fields are read:
 //
 //   { "tag_name": "v0.0.2", "name": "OpenD2K 0.0.2", "html_url": "https://github.com/.../tag/v0.0.2",
-//     "prerelease": false, "draft": false, "published_at": "2026-12-01T10:00:00Z",
+//     "prerelease": false, "draft": false, "published_at": "2026-12-01T10:00:00Z", "body": "## What's new ...",
 //     "assets": [ { "name": "OpenD2K-0.0.2-macos-universal.zip", "size": 123,
 //                   "browser_download_url": "https://github.com/.../OpenD2K-0.0.2-macos-universal.zip" }, ... ] }
 //
@@ -29,6 +29,7 @@ struct ReleaseInfo {
     std::string name;         // "OpenD2K 0.0.2" ("" = none)
     std::string page;         // html_url: the release page (notes + every download)
     std::string publishedAt;  // ISO 8601 or ""
+    std::string notes;        // "body": the release notes (Markdown; the launcher's "What's new")
     bool prerelease = false, draft = false;
     std::vector<ReleaseAsset> assets;  // only those with an absolute http(s) URL
 };

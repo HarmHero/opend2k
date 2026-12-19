@@ -11,6 +11,7 @@
 
 #include "game/world.hpp"
 
+#include <limits>
 #include <vector>
 
 namespace d2k::render {
@@ -20,11 +21,19 @@ bool unitNeverSelectable(const game::World& w, const game::Unit& u);
 // The unit may be selected now: alive, not dead / carried / flying / gone (unit_flags::kExcluded), and not a kind
 // above.
 bool unitSelectable(const game::World& w, const game::Unit& u);
+// Bottom-left corner of a panel covering the upper right of the view, in
+// the same coordinates as the box. By default nothing is covered.
+struct PanelCorner {
+    float left = std::numeric_limits<float>::max();
+    float bottom = 0;
+    bool covers(float x, float y) const { return x >= left && y < bottom; }
+};
+
 // Modern click / box select in world pixels: selects `side`'s selectable units whose position lies in
 // [x0, x1] x [y0, y1] (pool order; firstOnly: only the first one, a click). Returns whether any was selected.
 // skipEconomy (Settings::boxSelectHarvesters = No; only for a box, never a click): skipEconomyUnits on the units in it.
 bool selectUnitsInWorldBox(game::World& w, int side, float x0, float y0, float x1, float y1, bool firstOnly,
-                           bool skipEconomy = false);
+                           bool skipEconomy = false, PanelCorner panel = {});
 
 // "Box select harvesters: No" (not original; l0cal, Discord; Deimos_Fresh, YouTube): a harvester or an MCV - the units a
 // selection box leaves out when it also holds others.
@@ -44,5 +53,13 @@ int selectUnitsOfTypeNear(game::World& w, int side, int type, float cx, float cy
 // and units, 3 always, 4 "Selected + hover" - TAK02, Discord): whether a unit's / building's bar is drawn. hovered = the
 // object under the pointer (only mode 4 uses it).
 bool healthBarShown(int mode, bool isUnit, bool selected, bool damaged, bool hovered);
+
+// Show the pickup request only to the owner, while the unit is still on the
+// ground. It shares the visibility of the health bar in both modern views.
+inline bool showAirliftBadge(const game::Unit& u, int viewer, bool bar, bool hidden) {
+    using namespace game::unit_flags;
+    return bar && !hidden && u.side == viewer && u.state == game::UnitState::AwaitingAirlift &&
+           u.alive && u.health > 0 && !(u.flags & (kExcluded | kNotDrawn | kDrawnBehind));
+}
 
 }  // namespace d2k::render

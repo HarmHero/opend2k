@@ -17,6 +17,9 @@ constexpr std::size_t kAiSize = 7608;
 
 struct AiState {
     std::array<std::uint8_t, kAiSize> raw{};
+    // Maps above 255 (docs/large-maps.md): the high byte of each tile coordinate the CAI block keeps in a byte
+    // (group targets, defend areas, initial building positions). Read only on large maps; saved in the large tail.
+    std::array<std::uint8_t, kAiSize> hi{};
 
     template <class T> T get(std::size_t off) const {
         T v;

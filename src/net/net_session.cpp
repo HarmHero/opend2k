@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <tuple>
 
 namespace d2k::net {
@@ -24,6 +25,10 @@ using game::StampedOrder;
 namespace {
 constexpr std::size_t kBudget = 1200;       // bytes of batches per datagram (one larger batch may go alone)
 constexpr std::size_t kMaxBatchesPerPlayer = 64;
+// One batch must fit in a single datagram. "Repair all" with the Unlimited
+// cap can produce 10,000 individual orders. Keep the overflow (and its
+// sequence numbers) for the next local ticks, just as when the delay shrinks.
+constexpr std::size_t kOrdersPerBatch = 1024;  // a complete original side, with room for packet headers
 constexpr std::uint64_t kResendMs = 40;     // resend / keep-alive without new data
 constexpr std::uint64_t kLeaveLingerMs = 2000;
 constexpr std::size_t kSnapshots = 3;
@@ -399,6 +404,20 @@ void NetSession::collect(game::World& w) {
     pending_.insert(pending_.end(), v.begin(), v.end());
 }
 
+std::vector<int> NetSession::pendingRepairs(int side, game::RepairGroup group) const {
+    using Order = game::World::Order;
+    const auto kind = group == game::RepairGroup::Buildings ? Order::RepairBuilding : Order::RepairUnit;
+    std::vector<int> ids;
+    auto scan = [&](const std::vector<StampedOrder>& orders) {
+        for (const auto& o : orders)
+            if (o.side == side && o.order.kind == kind) ids.push_back(o.order.unitIndex);
+    };
+    scan(pending_);
+    for (const auto& timeline : batches_)
+        for (auto it = timeline.upper_bound(executedTick_); it != timeline.end(); ++it) scan(it->second.orders);
+    return ids;
+}
+
 bool NetSession::canTick(const game::World& w) const {
     if (state_ != State::Running || paused_ || saveDue_) return false;
     const std::uint32_t T = w.gameTicks() + 1;
@@ -437,9 +456,17 @@ void NetSession::step(game::World& w) {
     const auto me = static_cast<std::size_t>(cfg_.localPlayer);
     if (target > lastClosed_) {
         for (std::uint32_t t = lastClosed_ + 1; t < target; ++t) batches_[me][t] = Batch{};
-        for (StampedOrder& o : pending_) o.tick = target;
-        batches_[me][target] = Batch{std::move(pending_), std::move(pendingControls_)};
-        pending_.clear();
+        Batch batch;
+        if (pending_.size() <= kOrdersPerBatch) {
+            batch.orders.swap(pending_);
+        } else {
+            auto cut = pending_.begin() + kOrdersPerBatch;
+            batch.orders.assign(std::make_move_iterator(pending_.begin()), std::make_move_iterator(cut));
+            pending_.erase(pending_.begin(), cut);
+        }
+        for (StampedOrder& o : batch.orders) o.tick = target;
+        batch.controls = std::move(pendingControls_);
+        batches_[me][target] = std::move(batch);
         pendingControls_.clear();
         lastClosed_ = target;
         have_[me] = target;
@@ -868,7 +895,9 @@ void NetSession::sendChat(const std::string& text) {
     newData_ = true;
 }
 
-bool NetSession::sendPing(int px, int py) { return sendAwarePing(px, py, lastNow_); }
+bool NetSession::sendPing(int px, int py, const PingMark& mark) {
+    return sendAwarePing(px, py, lastNow_, mark);
+}
 
 // --- co-op awareness (presentation only) ---------------------------------------------------
 
@@ -903,11 +932,9 @@ void NetSession::setAwareness(int placeType, int placeX, int placeY, int camX, i
     }
 }
 
-bool NetSession::sendAwarePing(int px, int py, std::uint64_t now) {
-    if (pinged_ && now - lastPingMs_ < 1000) return false;  // at most one ping per second
-    pinged_ = true;
-    lastPingMs_ = now;
-    myPings_.push_back({nextPingId_++, px, py, now});
+bool NetSession::sendAwarePing(int px, int py, std::uint64_t now, const PingMark& mark) {
+    if (!mark.valid() || !pingBudget_.take(mark.kind != PingKind::Point, now)) return false;
+    myPings_.push_back({nextPingId_++, px, py, now, mark});
     if (nextPingId_ == 0) nextPingId_ = 1;
     awareDirty_ = true;
     return true;
@@ -920,6 +947,7 @@ const NetSession::PartnerView& NetSession::partnerView(int player) const {
 
 void NetSession::sendAware(std::uint64_t now) {
     std::erase_if(myPings_, [&](const MyPing& p) { return now > p.at + 1000; });
+    if (myPings_.size() > kMaxAwarePings) myPings_.erase(myPings_.begin(), myPings_.end() - kMaxAwarePings);
     const bool alive = placeType_ >= 0 || camW_ > 0 || !myPings_.empty();
     const bool due = (awareDirty_ && now - lastAwareSend_ >= 100) || (camDirty_ && now - lastCamSend_ >= 250) ||
                      (alive && now - lastAwareSend_ >= 1000) || (!myPings_.empty() && now - lastAwareSend_ >= 250);
@@ -935,8 +963,7 @@ void NetSession::sendAware(std::uint64_t now) {
     m.camY = i16(camY_);
     m.camW = i16(camW_);
     m.camH = i16(camH_);
-    for (std::size_t k = myPings_.size() > kMaxAwarePings ? myPings_.size() - kMaxAwarePings : 0; k < myPings_.size(); ++k)
-        m.pings.push_back({myPings_[k].id, i16(myPings_[k].x), i16(myPings_[k].y)});
+    for (const auto& ping : myPings_) m.pings.push_back({ping.id, i16(ping.x), i16(ping.y), ping.mark});
     const auto pkt = encodeAware(m);
     for (const LinkState& l : links_) {
         const int p = l.link.player;
@@ -959,7 +986,7 @@ void NetSession::handleAware(LinkState& l, std::span<const std::uint8_t> d, std:
         views_.resize(static_cast<std::size_t>(players()));
         viewSeq_.resize(views_.size(), -1);
         viewPingId_.resize(views_.size(), -1);
-        viewPingMs_.resize(views_.size(), 0);
+        viewPingBudget_.resize(views_.size());
     }
     if (viewSeq_[sp] >= 0 && static_cast<std::int16_t>(m.seq - static_cast<std::uint16_t>(viewSeq_[sp])) <= 0) return;  // late
     viewSeq_[sp] = m.seq;
@@ -976,11 +1003,11 @@ void NetSession::handleAware(LinkState& l, std::span<const std::uint8_t> d, std:
     for (const AwarePing& pg : m.pings) {
         if (viewPingId_[sp] >= 0 && static_cast<std::int16_t>(pg.id - static_cast<std::uint16_t>(viewPingId_[sp])) <= 0) continue;
         viewPingId_[sp] = pg.id;
-        if (viewPingMs_[sp] != 0 && now - viewPingMs_[sp] < 800) continue;  // (a sender over the rate limit)
-        viewPingMs_[sp] = now;
+        if (!viewPingBudget_[sp].take(pg.mark.kind != PingKind::Point, now, true)) continue;
         NetEvent e{NetEvent::Kind::Ping, p, {}};
         e.x = pg.x;
         e.y = pg.y;
+        e.mark = pg.mark;
         events_.push_back(e);
     }
 }

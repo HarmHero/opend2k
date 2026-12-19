@@ -1,18 +1,26 @@
 #include "render3d/models.hpp"
+
+#include "render/decor_assets.hpp"
+#include "render/decor_props.hpp"
 #include "formats/io.hpp"
 #include "render/side_colour.hpp"
 #include "formats/utf8_bom.hpp"
 
 #include "render3d/model_assembly.hpp"
+#include "render3d/model_visibility.hpp"
+#include "render3d/devastator_mesh.hpp"
 
 #include "formats/ps1_disc.hpp"
 #include "formats/ps1_models.hpp"
 #include "game/world.hpp"
 #include "render/art_pack.hpp"
+#include "render/fog_fade.hpp"
+#include "render/fog_view.hpp"
 #include "render/buildup_fx.hpp"
 #include "render/death_hand_flight.hpp"
 #include "render/effects.hpp"
-#include "render/infantry_sheet.hpp"
+#include "render/model_sheet.hpp"
+#include "render/machinery_sheet.hpp"
 #include "render/mem_stats.hpp"
 #include "render/scene_lights.hpp"
 #include "render/smooth_drive.hpp"
@@ -26,6 +34,7 @@
 #include "render3d/shader_blobs.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -200,6 +209,15 @@ bool planBounds(const formats::Model3D& m, float& x0, float& z0, float& x1, floa
         }
     return x1 >= x0;
 }
+
+// The corner of the bounding box can be empty, or even part of another
+// foundation. Pick a cell on the levelled pad itself (4 by 4, row major).
+constexpr int foundationCell(std::uint32_t mask) {
+    mask &= 0xffffu;
+    return mask ? std::countr_zero(mask) : -1;
+}
+static_assert(foundationCell(0x7772) == 1);  // the heavy factory leaves the top-left corner free
+static_assert(foundationCell(0x330) == 4 && foundationCell(0x777) == 0 && foundationCell(0) == -1);
 
 // The centre of a building's occupied cells (tilesOccupiedAll): the glTF building models' origin,
 // in px from the template's top-left; and the occupied cells' bounding box.
@@ -606,6 +624,7 @@ std::vector<std::string> ModelRenderer::availablePacks() {
     names.erase(std::unique(names.begin(), names.end()), names.end());
     // The Reimagined pack only overlays another pack (setOverlayPack): not a choice of its own.
     names.erase(std::remove(names.begin(), names.end(), std::string(kReimaginedPack)), names.end());
+    names.erase(std::remove(names.begin(), names.end(), std::string(kPreviousPack)), names.end());  // (also an overlay)
     if (builtIn && std::find(names.begin(), names.end(), kBuiltInPack) == names.end())
         names.insert(names.begin(), kBuiltInPack);
     return names;
@@ -638,6 +657,16 @@ bool ModelRenderer::load(Source s, const std::string& ps1Image, const std::strin
     frameSlots_.clear();
     dockTip_.clear();
     assembly_.clear();
+    workshop_.clear();
+    serviceRigs_.clear();
+    serviceBays_.clear();
+    serviceOffsets_.clear();
+    surfaces_.clear();
+    modules_.clear();
+    bays_.clear();
+    orders_.clear();
+    departures_.clear();
+    factoryWorld_ = nullptr;
     wheels_.clear();
     pickBoxes_.clear();
     fitted_.clear();
@@ -650,6 +679,7 @@ bool ModelRenderer::load(Source s, const std::string& ps1Image, const std::strin
     std::fill(buildingDamaged_.begin(), buildingDamaged_.end(), -1);
     empBarracks_ = {-1, -1};
     empTried_ = false;
+    empTank_ = {kEmperorHouse};
     unitPending_.assign(formats::kMaxUnitTypes, 0);
     bldPending_.assign(formats::kMaxBuildingTypes, 0);
     source_ = s;
@@ -721,7 +751,28 @@ bool ModelRenderer::load(Source s, const std::string& ps1Image, const std::strin
         overlayRoot_ = overlayDir_.empty() ? std::string() : (fs::path(overlayDir_) / "models").string();
         overlayAdjust_ = overlayDir_.empty() ? std::map<std::string, GltfAdjust>{} : readAdjust(fs::path(overlayDir_) / "models.ini");
         overlayModels_ = 0;
+        // The previous models (setPreviousPack): its main-pack part always, its Reimagined part only over an overlay.
+        prevRoot_.clear(), prevOverlayRoot_.clear(), prevAdjust_.clear(), prevOverlayAdjust_.clear(), prevBaseOnly_.clear();
+        previousModels_ = 0;
+        if (!previousDir_.empty()) {
+            const fs::path pd(previousDir_);
+            if (fs::is_directory(pd / "models", ec0)) prevRoot_ = (pd / "models").string(), prevAdjust_ = readAdjust(pd / "models.ini");
+            if (!overlayRoot_.empty() && fs::is_directory(pd / "reimagined" / "models", ec0)) {
+                prevOverlayRoot_ = (pd / "reimagined" / "models").string();
+                prevOverlayAdjust_ = readAdjust(pd / "reimagined" / "models.ini");
+                std::ifstream bo(pd / "reimagined" / "base-only.txt");
+                for (std::string line; std::getline(bo, line);) {
+                    const auto a = line.find_first_not_of(" \t\r"), b = line.find_last_not_of(" \t\r");
+                    if (a != std::string::npos && line[a] != ';' && line[a] != '#') prevBaseOnly_.insert(line.substr(a, b - a + 1));
+                }
+            }
+            SDL_Log("3D models: previous models from %s%s", previousDir_.c_str(),
+                    prevOverlayRoot_.empty() ? "" : (" (+ " + std::to_string(prevBaseOnly_.size()) + " Reimagined keys back to the main pack)").c_str());
+        }
         rUnitName_ = unitName;
+        if (!overlayRoot_.empty())
+            for (int i = 0; i < int(unitName.size()); ++i)
+                if (unitName[i] == "HARKONNEN COMBAT TANK") empTank_.type = i;
         rBldName_ = bldName;
         rBldGroup_ = bldGroup;
         // Reading a .glb (parse + PNG decode + texture compression) is most of the load time: every file
@@ -760,11 +811,27 @@ bool ModelRenderer::load(Source s, const std::string& ps1Image, const std::strin
         readAhead(want);
         for (int i = 0; i < formats::kMaxUnitTypes; ++i) {
             if (wantedUnit(i)) resolveUnit(i);
-            else if (!sheet_) unitPending_[std::size_t(i)] = hasFile("unit", underscored(unitName[std::size_t(i)]), unitKey[std::size_t(i)]);
+            else if (!sheet_ || machineryOnly_) {
+                if (machineryOnly_) {
+                    if (i >= t_.bin.unitCount || t_.bin.units[i].isInfantry) continue;
+                    const auto group = t_.bin.units[i].prereq1BuildingGroup;
+                    if (group != t_.bin.groupIds[game::group_ids::kLightFactoryQueue] &&
+                        group != t_.bin.groupIds[game::group_ids::kHeavyFactoryQueue]) continue;
+                }
+                unitPending_[std::size_t(i)] = hasFile("unit", underscored(unitName[std::size_t(i)]), unitKey[std::size_t(i)]);
+            }
         }
         for (int i = 0; i < formats::kMaxBuildingTypes; ++i) {
             if (wantedBuilding(i)) resolveBuilding(i);
-            else if (!sheet_) bldPending_[std::size_t(i)] = hasFile("building", underscored(bldName[std::size_t(i)]), bldGroup[std::size_t(i)]);
+            else if (!sheet_ || machineryOnly_) {
+                if (machineryOnly_) {
+                    if (i >= t_.bin.buildingCount) continue;
+                    const auto behaviour = t_.bin.buildings[i].specialBehavior;
+                    if (behaviour != game::building_behaviour::kLightFactory && behaviour != game::building_behaviour::kHeavyFactory &&
+                        behaviour != game::building_behaviour::kRepairPad) continue;
+                }
+                bldPending_[std::size_t(i)] = hasFile("building", underscored(bldName[std::size_t(i)]), bldGroup[std::size_t(i)]);
+            }
         }
         if (!sheet_) {
             const std::string cf = fileFor("prop", "CRATE");
@@ -779,9 +846,10 @@ bool ModelRenderer::load(Source s, const std::string& ps1Image, const std::strin
     finishModels(0);
     anyPending_ = std::count(unitPending_.begin(), unitPending_.end(), 1) + std::count(bldPending_.begin(), bldPending_.end(), 1) > 0;
     const int pending = int(std::count(unitPending_.begin(), unitPending_.end(), 1) + std::count(bldPending_.begin(), bldPending_.end(), 1));
-    SDL_Log("3D models: %s, %d models, %d unit types, %d building types%s", s == Source::Ps1 ? "PS1 disc" : packDir.c_str(),
+    SDL_Log("3D models: %s, %d models, %d unit types, %d building types%s%s", s == Source::Ps1 ? "PS1 disc" : packDir.c_str(),
             int(models_.size()), unitModels(), buildingModels(),
-            pending ? (" (" + std::to_string(pending) + " more types read when they appear)").c_str() : "");
+            pending ? (" (" + std::to_string(pending) + " more types read when they appear)").c_str() : "",
+            previousDir_.empty() ? "" : (", " + std::to_string(previousModels_) + " from the previous models pack").c_str());
     account();
     render::mem::releaseFreeMemory();  // the decoded images (freed once compressed) and the parse buffers
     return !models_.empty() || pending > 0;
@@ -807,14 +875,29 @@ static bool wantsPrevious(const std::string& key, bool named = false) {  // name
 std::string ModelRenderer::fileFor(const char* kind, const std::string& key) const {
     std::error_code ec;
     if (!overlayRoot_.empty()) {
-        if (wantsPrevious(key)) {
+        // Settings::modelVersion = Previous: the Reimagined model of 0.0.6, or none then (the main pack's / previous).
+        if (!prevOverlayRoot_.empty()) {
+            if (const fs::path p = fs::path(prevOverlayRoot_) / kind / (key + ".glb"); fs::exists(p, ec)) return p.string();
+        }
+        const bool baseOnly = !prevOverlayRoot_.empty() && prevBaseOnly_.count(key) > 0;
+        if (!baseOnly && wantsPrevious(key)) {
             const fs::path p = fs::path(overlayRoot_) / kind / "previous" / (key + ".glb");
             if (fs::exists(p, ec)) return p.string();
             if (const fs::path m = fs::path(root_) / kind / (key + ".glb"); wantsPrevious(key, true) && fs::exists(m, ec))
                 return m.string();
         }
         const fs::path f = fs::path(overlayRoot_) / kind / (key + ".glb");
-        if (fs::exists(f, ec)) return f.string();
+        if (!baseOnly && fs::exists(f, ec)) return f.string();
+    }
+    // Settings::modelVersion = Previous: the main pack's model of before (the soldiers of 0.0.5) where the pack has one.
+    if (!prevRoot_.empty())
+        if (const fs::path p = fs::path(prevRoot_) / kind / (key + ".glb"); fs::exists(p, ec)) return p.string();
+    // Decoration props: the chosen pack's models/props first, then every installed pack's (render/decor_assets.hpp).
+    if (std::strcmp(kind, "props") == 0) {
+        if (!overlayRoot_.empty())
+            if (const fs::path f = fs::path(overlayRoot_) / kind / (key + ".glb"); fs::exists(f, ec)) return f.string();
+        const std::string f = render::decor::propModelPath(key, root_.empty() ? std::string() : fs::path(root_).parent_path().string());
+        if (!f.empty()) return f;
     }
     const fs::path own = fs::path(root_) / kind / (key + ".glb");
     // Props (the crate) are our own built-in models: the art pack may override them, else the built-in pack's.
@@ -825,15 +908,28 @@ std::string ModelRenderer::fileFor(const char* kind, const std::string& key) con
     return own.string();
 }
 
-bool ModelRenderer::isOverlay(const std::string& file) const {
-    if (overlayRoot_.empty()) return false;
+// Is `file` in <root>/<kind>/ (or <root>/<kind>/previous/)?
+bool ModelRenderer::underDir(const std::string& file, const std::string& root) const {
+    if (root.empty()) return false;
     const fs::path dir = fs::path(file).parent_path();
-    return dir.parent_path() == fs::path(overlayRoot_) ||
-           (dir.filename() == "previous" && dir.parent_path().parent_path() == fs::path(overlayRoot_));
+    return dir.parent_path() == fs::path(root) || (dir.filename() == "previous" && dir.parent_path().parent_path() == fs::path(root));
+}
+
+bool ModelRenderer::isOverlay(const std::string& file) const {
+    // (the previous pack's Reimagined models are overlay models too: their _lod1, damaged variants, PBR maps)
+    return underDir(file, overlayRoot_) || underDir(file, prevOverlayRoot_);
 }
 
 // models.ini adjustments of a key as read from file f
 GltfAdjust ModelRenderer::adjustFor(const std::string& file, const std::string& key) const {
+    // A previous model: its own pack's section (that model's anchors / fit), else the main pack's - never the
+    // current Reimagined section, which belongs to the newer model.
+    for (const auto& [root, adj] : {std::pair{&prevOverlayRoot_, &prevOverlayAdjust_}, std::pair{&prevRoot_, &prevAdjust_}})
+        if (underDir(file, *root)) {
+            if (const auto o = adj->find(key); o != adj->end()) return o->second;
+            const auto b = baseAdjust_.find(key);
+            return b != baseAdjust_.end() ? b->second : GltfAdjust{};
+        }
     if (isOverlay(file))
         if (const auto o = overlayAdjust_.find(key); o != overlayAdjust_.end()) return o->second;
     const auto b = baseAdjust_.find(key);
@@ -905,6 +1001,7 @@ int ModelRenderer::getModel(const char* kind, const std::string& key, const std:
         return loadedFiles_[f] = -1;
     }
     m.name = key;
+    if (underDir(f, prevRoot_) || underDir(f, prevOverlayRoot_)) ++previousModels_;
     if (overlay) {  // its simplified version: same nodes, UVs and textures (geometry only)
         ++overlayModels_;
         const fs::path lf = fs::path(f).parent_path() / (key + "_lod1.glb");
@@ -921,7 +1018,7 @@ int ModelRenderer::getModel(const char* kind, const std::string& key, const std:
                 SDL_Log("3D models: %s", lerr.c_str());
             }
         }
-        SDL_Log("3D models: %s from the Reimagined pack (%zu triangles%s%s)", key.c_str(),
+        SDL_Log("3D models: %s from the %s pack (%zu triangles%s%s)", key.c_str(), underDir(f, prevOverlayRoot_) ? "previous Reimagined" : "Reimagined",
                 (m.body.tris.size() + m.turret.tris.size() + m.house.tris.size()) / 3, m.hasPbrMaps() ? ", PBR maps" : "",
                 m.lodBody.empty() ? "" : (", simplified " + std::to_string((m.lodBody.tris.size() + m.lodTurret.tris.size() + m.lodHouse.tris.size()) / 3)).c_str());
     }
@@ -931,7 +1028,9 @@ int ModelRenderer::getModel(const char* kind, const std::string& key, const std:
     glowBlink_.resize(models_.size(), 0);
     glowBlink_[std::size_t(mi)] = adj.glowBlink;
     // Animated infantry: the frame map next to the glb (docs/art-pipeline.md "Animated models").
-    const fs::path fm = fs::path(root_) / kind / (key + ".anim.json");
+    // (a previous soldier's own map first: Settings::modelVersion = Previous, models-previous/models/unit/)
+    fs::path fm = fs::path(f).parent_path() / (key + ".anim.json");
+    if (!underDir(f, prevRoot_) || !fs::exists(fm, ec)) fm = fs::path(root_) / kind / (key + ".anim.json");
     if (fs::exists(fm, ec) && !models_.back().skeleton.empty()) {
         AnimInfo& ai = anim_.back();
         if (loadFrameMap(fm.string(), ai.frameMap, err)) {
@@ -1007,7 +1106,6 @@ void ModelRenderer::resolveBuilding(int i) {
 // Emperor barracks (docs/3d-models.md "Emperor barracks"): Templates.bin has no Imperial barracks - an Emperor side
 // builds the Harkonnen-style one (owner mask Harkonnen + Emperor). Any barracks (template name "... BARRACKS")
 // owned by a house-3 side draws EMPEROR_BARRACKS when the Reimagined pack has it; render only.
-constexpr int kEmperorHouse = 3;
 bool ModelRenderer::isBarracksType(int type) const {
     if (type < 0 || type >= int(rBldName_.size())) return false;
     const std::string& n = rBldName_[std::size_t(type)];
@@ -1167,20 +1265,51 @@ ModelRenderer::Wanted ModelRenderer::wantedFor(const formats::Templates& t, cons
     return r;
 }
 
-bool ModelRenderer::loadPending(const game::World& w) {
+bool ModelRenderer::loadPending(const game::World& w, const sandworm::Sequence* breaches) {
     for (std::size_t si = 0; si < houseOf_.size(); ++si) houseOf_[si] = si < w.sides().size() ? w.sides()[si].house : -1;
     if (source_ != Source::Pack) return false;
     std::vector<int> units, buildings;
+    bool needTank = false;
+    auto requestUnit = [&](int t, int owner) {
+        if (!empTank_.tried && empTank_.matches(t, owner, houseOf_)) needTank = true;
+        if (t >= 0 && t < formats::kMaxUnitTypes && unitPending_[std::size_t(t)] &&
+            std::find(units.begin(), units.end(), t) == units.end()) units.push_back(t);
+    };
+    // Several game ticks may precede the first 3D frame. A swallowed unit
+    // can already be gone from the pool when we first need its model.
+    if (breaches)
+        for (const auto& a : breaches->active())
+            if (a.visibleVictim) requestUnit(a.meal.victim.type, a.meal.victim.side);
     int empType = -1;  // a barracks owned by an Emperor side, before EMPEROR_BARRACKS was looked for
     for (const auto& side : w.sides()) {
-        if (!empTried_ && empType < 0 && side.house == kEmperorHouse && !overlayRoot_.empty())
+        if (!machineryOnly_ && !empTried_ && empType < 0 && side.house == kEmperorHouse && !overlayRoot_.empty())
             for (int bi = side.firstBuilding; bi >= 0 && empType < 0; bi = side.nextObject(bi))
                 if (isBarracksType(side.buildings[std::size_t(bi)].type)) empType = side.buildings[std::size_t(bi)].type;
         for (int ui = side.firstUnit; ui >= 0; ui = side.nextObject(ui)) {
-            const int t = side.units[std::size_t(ui)].type;
-            if (t >= 0 && t < formats::kMaxUnitTypes && unitPending_[std::size_t(t)] &&
-                std::find(units.begin(), units.end(), t) == units.end())
-                units.push_back(t);
+            const auto& u = side.units[std::size_t(ui)];
+            requestUnit(u.type, side.id);
+            // A delivery can be drawn before its passenger gets a unit slot.
+            constexpr std::uint32_t kDeliveryCargo = 0x20000000, kFlyer = 0x40;
+            if ((u.flags & kDeliveryCargo) && (u.flags & kFlyer)) {
+                const int cargo = side.deliveries[std::size_t(u.lastMoved % 10)].units[0];
+                if (cargo < 0xfe) requestUnit(cargo, side.id);
+            }
+        }
+        if (!workshop_.empty() && (side.id == w.viewSide() ||
+            (!w.diplomacy(w.viewSide(), side.id) && !w.diplomacy(side.id, w.viewSide())))) {
+            auto needsArt = [&](int type) {
+                return type >= 0 && type < formats::kMaxUnitTypes &&
+                       (unitPending_[type] || (!empTank_.tried && empTank_.matches(type, side.id, houseOf_)));
+            };
+            for (const auto& order : side.unitQueue) {
+                if (!needsArt(order.type)) continue;
+                const auto* producer = w.unitProducer(side.id, order.type);
+                if (producer && workshop_.contains(modelOf(*producer))) requestUnit(order.type, side.id);
+            }
+            for (const auto& line : w.factoryLines(side.id)) {
+                if (needsArt(line.head.type) && line.factory >= 0 && line.factory < int(side.buildings.size()) &&
+                    workshop_.contains(modelOf(side.buildings[line.factory]))) requestUnit(line.head.type, side.id);
+            }
         }
         for (int bi = side.firstBuilding; bi >= 0; bi = side.nextObject(bi)) {
             const int t = side.buildings[std::size_t(bi)].type;
@@ -1189,11 +1318,19 @@ bool ModelRenderer::loadPending(const game::World& w) {
                 buildings.push_back(t);
         }
     }
-    if (units.empty() && buildings.empty() && empType < 0) return false;
+    if (units.empty() && buildings.empty() && empType < 0 && !needTank) return false;
     const Uint64 t0 = SDL_GetTicks();
     const std::size_t first = models_.size();
     if (empType >= 0) resolveEmperorBarracks(empType);
     std::vector<std::pair<std::string, std::string>> want;
+    static const std::string tankKey = "EMPEROR_COMBAT_TANK";
+    static const std::string sharedKey = "HARKONNEN_COMBAT_TANK";
+    if (needTank) {
+        empTank_.tried = true;
+        const auto file = fileFor("unit", tankKey);
+        if (isOverlay(file)) want.emplace_back(file, sharedKey);
+        else needTank = false;
+    }
     for (const int i : units)
         for (const std::string& k : {underscored(rUnitName_[std::size_t(i)]), rUnitKey_[std::size_t(i)]})
             if (!k.empty()) want.emplace_back(fileFor("unit", k), k);
@@ -1205,6 +1342,8 @@ bool ModelRenderer::loadPending(const game::World& w) {
     addDamaged(want);
     readAhead(want);
     for (const int i : units) resolveUnit(i);
+    if (needTank && unitModel_[empTank_.type] >= 0)
+        empTank_.model = getModel("unit", tankKey, sharedKey);
     for (const int i : buildings) resolveBuilding(i);
     pre_.clear();
     finishModels(first);
@@ -1532,6 +1671,16 @@ InfantryMotion* ModelRenderer::easeInfantryYaw(const ModelFrame& f, const game::
         in.z = float(u.posY) / 65536.0f;
         in.action = u.animType > 1 ? u.animType : 0;
         in.actionFrame = p.actionFrame;
+        // A visible, stationary attack order gives the character a moment to
+        // change stance. The actual flash and recoil stay on the game clock.
+        using State = game::UnitState;
+        if (u.animType == 0 && u.posSteps == 0 && u.reloadDelay <= 6 && rig->canBrace() &&
+            (u.state == State::AttackingUnit || u.state == State::AttackingBuilding ||
+             u.state == State::AttackingTile || u.state == State::AttackingTileOnRoute)) {
+            in.action = 2;
+            in.actionFrame = 0;
+            in.bracing = true;
+        }
         if (in.action >= 4 && in.action <= 6 && rig->canCrawl() && p.anim >= 0) {
             const auto& clip = models_[std::size_t(mi)].skeleton.animations[std::size_t(p.anim)];
             if ((in.action == 4 && clip.name.starts_with("prone.")) ||
@@ -1769,9 +1918,10 @@ bool ModelRenderer::ensurePipelines(SDL_GPUDevice* dev, const ModelFrame& f) {
     if (viewDepthPipe_) SDL_ReleaseGPUGraphicsPipeline(dev_, viewDepthPipe_);
     if (walkPipe_) SDL_ReleaseGPUGraphicsPipeline(dev_, walkPipe_);
     if (meshOpaquePipe_) SDL_ReleaseGPUGraphicsPipeline(dev_, meshOpaquePipe_);
+    if (silPipe_) SDL_ReleaseGPUGraphicsPipeline(dev_, silPipe_);
     for (SDL_GPUGraphicsPipeline* p : {pbrPipe_, pbrOpaquePipe_, pbrWalkPipe_})
         if (p) SDL_ReleaseGPUGraphicsPipeline(dev_, p);
-    meshPipe_ = shadowPipe_ = projShadowPipe_ = depthPipe_ = viewDepthPipe_ = walkPipe_ = meshOpaquePipe_ = nullptr;
+    meshPipe_ = shadowPipe_ = projShadowPipe_ = depthPipe_ = viewDepthPipe_ = walkPipe_ = meshOpaquePipe_ = silPipe_ = nullptr;
     pbrPipe_ = pbrOpaquePipe_ = pbrWalkPipe_ = nullptr;
     depthPipeFmt_ = SDL_GPU_TEXTUREFORMAT_INVALID;
     colorFmt_ = f.colorFormat;
@@ -1780,6 +1930,7 @@ bool ModelRenderer::ensurePipelines(SDL_GPUDevice* dev, const ModelFrame& f) {
     SDL_GPUShader* vs = createShader(dev_, ShaderId::ModelVs, 0, 1, 1);
     SDL_GPUShader* fsM = createShader(dev_, ShaderId::ModelFs, 4, 2, 1);
     SDL_GPUShader* fsS = createShader(dev_, ShaderId::ShadowFs, 3, 1);
+    SDL_GPUShader* fsSil = createShader(dev_, ShaderId::SilhouetteFs, 3, 1);  // (as shadow_fs)
     SDL_GPUShader* vsS = createShader(dev_, ShaderId::ModelShadowVs, 0, 1, 1);
     // Reimagined models (PBR maps): only when a loaded model has them (Reimagined off: never created).
     SDL_GPUShader* fsP = anyPbr ? createShader(dev_, ShaderId::ModelPbrFs, 6, 3, 1) : nullptr;
@@ -1864,6 +2015,14 @@ bool ModelRenderer::ensurePipelines(SDL_GPUDevice* dev, const ModelFrame& f) {
         pi.fragment_shader = fsS;
         pi.depth_stencil_state.enable_depth_write = false;
         shadowPipe_ = createPipeline(dev_, pi, "models shadowPipe");
+        if (fsSil) {  // setSilhouettes: where the model lies behind what is drawn (depth GREATER), no depth write
+            pi.fragment_shader = fsSil;
+            pi.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER;
+            silPipe_ = createPipeline(dev_, pi, "models silPipe");
+            if (!silPipe_) SDL_Log("3D models: silhouette pipeline failed: %s", SDL_GetError());
+            pi.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+            pi.fragment_shader = fsS;
+        }
         // Projected shadows: depth-written and LESS, so overlapping shadow triangles (same plane)
         // darken the ground once.
         pi.vertex_shader = vsS;
@@ -1873,7 +2032,7 @@ bool ModelRenderer::ensurePipelines(SDL_GPUDevice* dev, const ModelFrame& f) {
         if (!meshPipe_ || !shadowPipe_ || !projShadowPipe_) SDL_Log("3D models: pipeline failed: %s", SDL_GetError());
         SDL_Log("3D models: walkable cells %s", walkPipe_ ? "on (stencil)" : "off");
     }
-    for (SDL_GPUShader* s : {vs, fsM, fsS, vsS, fsP})
+    for (SDL_GPUShader* s : {vs, fsM, fsS, vsS, fsP, fsSil})
         if (s) SDL_ReleaseGPUShader(dev_, s);
     if (linear_ && f.aniso != aniso_) {  // a new anisotropy (Quality): a new sampler
         SDL_ReleaseGPUSampler(dev_, linear_);
@@ -2040,6 +2199,7 @@ bool ModelRenderer::upload(SDL_GPUDevice* dev) {
     }
     // Running gear (render3d/model_drive.hpp): the wheels and track links of the unit models.
     std::vector<char> isUnit(models_.size(), 0);
+    if (empTank_.model >= int(firstModel)) isUnit[empTank_.model] = 1;
     for (const int mi : unitModel_)
         if (mi >= int(firstModel) && std::size_t(mi) < models_.size()) isUnit[std::size_t(mi)] = 1;
     for (std::size_t mi = firstModel; mi < models_.size(); ++mi) {
@@ -2075,6 +2235,23 @@ bool ModelRenderer::upload(SDL_GPUDevice* dev) {
         g.turret = put(m.turret, plan);
         g.shadow = put(m.shadow);
         g.house = put(m.house, plan, false, gearOf(gear, 1));
+        // Once for the Devastator. Cut at upload so every frame, paint variant
+        // and shadow pass uses the same textured edges, with no CPU work per face.
+        for (int type = 0; type < int(unitModel_.size()) && type < t_.bin.unitCount; ++type) {
+            if (unitModel_[type] != int(mi) || t_.bin.units[type].specialBehavior != game::behaviour::kDevastator) continue;
+            ScrapMeshes pieces;
+            for (const auto* mesh : {&m.body, &m.turret, &m.house}) fracture(*mesh, pieces);
+            crumple(pieces);
+            for (const auto& cut : pieces) {
+                auto& shape = g.scrap.emplace_back();
+                for (const auto& corner : cut.tris) {
+                    shape.low = std::min(shape.low, corner.pos[1]);
+                    shape.high = std::max(shape.high, corner.pos[1]);
+                }
+                shape.mesh = put(cut);
+            }
+            break;
+        }
         for (const auto& bp : m.bodyPoses) g.bodyPoses.push_back(put(bp, plan));
         std::memcpy(g.pivot, m.turretPivot, sizeof g.pivot);
         g.point = m.pointSample;
@@ -2084,10 +2261,13 @@ bool ModelRenderer::upload(SDL_GPUDevice* dev) {
         bool anyVertex = false;
         for (const formats::MeshPart* part : {&m.body, &m.turret, &m.house})
             for (const auto& vx : part->tris) {
+                g.radius = std::max(g.radius, vx.pos[0] * vx.pos[0] + vx.pos[2] * vx.pos[2]);
                 g.top = std::max(g.top, vx.pos[1]);
                 g.bottom = anyVertex ? std::min(g.bottom, vx.pos[1]) : vx.pos[1];
                 anyVertex = true;
             }
+        g.radius = std::sqrt(g.radius);
+        if (!m.turret.empty()) g.radius += 2 * std::hypot(m.turretPivot[0], m.turretPivot[2]);
         if (isUnit[mi] && anyVertex) buildProfile(g, {&m.body, &m.turret, &m.house});
         if (!m.colorTex.empty()) g.tex = addPrepared(m.colorTex);
         else if (!m.texture.empty() && m.texW > 0 && m.texH > 0) g.tex = addRaw(m.texture, m.texW, m.texH);
@@ -2107,6 +2287,7 @@ bool ModelRenderer::upload(SDL_GPUDevice* dev) {
             g.lodHouse = put(m.lodHouse, plan, false, gearOf(lodGear, 1));
             g.hasLod = true;
         }
+        if (!overlayRoot_.empty()) uploadFactory(int(mi), g, isUnit[mi] != 0, idx);
         gpu_.push_back(g);
     }
     for (std::size_t k = firstModel; k < assembly_.size(); ++k)
@@ -2227,6 +2408,7 @@ bool ModelRenderer::upload(SDL_GPUDevice* dev) {
     if (tb) SDL_ReleaseGPUTransferBuffer(dev_, tb);
     std::vector<float>().swap(v);
     std::vector<std::uint32_t>().swap(idx);
+    if (!serviceRigs_.empty()) sampleServices(firstModel);
     // What stays on the CPU: positions for picking / roofs (MeshPart::slim); nothing of the parts only
     // the GPU draws (shadow polygons, pose meshes, simplified versions); no textures.
     for (std::size_t mi = firstModel; mi < models_.size(); ++mi) {
@@ -2254,7 +2436,7 @@ void ModelRenderer::prepare(SDL_GPUDevice* dev, SDL_GPUCommandBuffer* cmd, const
     draws_.clear();
     if (!active() || !ensurePipelines(dev, f)) return;
     // Types that appeared since (pending, docs/memory.md): read now, uploaded below as a page of their own.
-    if (f.world) loadPending(*f.world);
+    if (f.world) loadPending(*f.world, f.breaches);
     upload(dev);
     if (pages_.empty()) return;
     paletteData_.clear();
@@ -2306,11 +2488,18 @@ void ModelRenderer::drawnFacing(const game::Unit& u, int type, float& body, floa
 bool ModelRenderer::unitPlacement(const Terrain& terr, const game::World& w, const game::Unit& u, int type, float height,
                                   bool flying, Mat4& body, Mat4& turret, Mat4& tilt, Vec3& at, Walkout* path) const {
     if (type < 0 || type >= int(unitModel_.size()) || spriteInfantry(type)) return false;
-    const int mi = unitModel_[std::size_t(type)];
+    const int mi = unitModelFor(type, u.side);
     if (mi < 0 || mi >= int(models_.size())) return false;
     // Sub-pixel (the tick interpolation's positions, render/motion.hpp): whole pixels made a soldier walking
     // 1 px per tick step at the tick rate (20 Hz at GameSpeed 75) instead of gliding.
     float gx = float(u.posX) / 65536.0f, gy = float(u.posY) / 65536.0f;
+    if (!flying && !serviceOffsets_.empty() && factoryWorld_ == &w) {
+        const auto it = serviceOffsets_.find(u.side * game::kMaxObjectsUnlimited + u.index);
+        if (it != serviceOffsets_.end() && it->second.born == u.bornTick) {
+            gx += it->second.offset.x;
+            gy += it->second.offset.z;
+        }
+    }
     // On a building's deck (a refinery's dock pad, a repair pad): on top of it, not inside it. A
     // docking harvester backs onto the refinery's inlet (dockOffset); the deck stays its dock cell's.
     const int cellX = int(std::floor(gx / 32)), cellY = int(std::floor(gy / 32));
@@ -2330,10 +2519,13 @@ bool ModelRenderer::unitPlacement(const Terrain& terr, const game::World& w, con
     Walkout local{terr};
     if (!path) path = &local;
     const bool walker = type < formats::kMaxUnitTypes && t_.bin.units[type].isInfantry;
-    const float deck = !flying && active() ? deckAt(w, gx, gy, cellX, cellY, walker ? path : nullptr) : 0;
-    const float ground = !flying                         ? terr.height(gx, gy) + deck
+    const float sole = !walker && mi < int(gpu_.size()) ? std::max(0.f, -gpu_[mi].bottom) : 0.f;
+    bool serviceDeck = false;
+    const float deck = !flying && active() ? deckAt(w, gx, gy, cellX, cellY, walker ? path : nullptr, sole, &serviceDeck) : 0;
+    float ground = !flying                               ? terr.height(gx, gy) + deck
                          : (u.flags & 0x40) && type == u.type ? landingGround(terr, w, u, gx, gy)
                                                               : flyerGround(terr, u);
+    const bool leaving = !flying && !departures_.empty() && leaveBay(u, gx, gy, ground);
     if (flying) height += flyerHang(w, u, type, height);
     at = Vec3{gx, ground + height, gy};
     // Ground vehicles lean with the slope. A frame-map pose supplies its own placement.
@@ -2347,6 +2539,7 @@ bool ModelRenderer::unitPlacement(const Terrain& terr, const game::World& w, con
     }
     float bodyF = 0, turretF = 0;
     drawnFacing(u, type, bodyF, turretF);
+    if (leaving) turretF = bodyF;
     if (flying && (u.flags & 0x140))  // eased flyer facing (easeInfantryYaw)
         if (const auto it = infantryYaw_.find(std::uint32_t(u.side) << 16 | std::uint32_t(u.index));
             it != infantryYaw_.end() && it->second.type == -2 - int(u.type)) {
@@ -2393,6 +2586,27 @@ bool ModelRenderer::unitPlacement(const Terrain& terr, const game::World& w, con
         body = translate(at.x - vp->shotX * vp->recoil, at.y + vp->lift + vp->tremble, at.z - vp->shotY * vp->recoil) * tilt *
                yawM(facingAngle(bodyF)) * rollM(vp->roll) * pitchM(vp->pitch);
         turretKick = vp->turretRecoil;
+    }
+    // Do not change a factory departure or a neighbouring building's ramp.
+    if (!flying && !walker && !leaving && (deck == 0 || serviceDeck) && !serviceBays_.empty() && factoryWorld_ == &w) {
+        const ServiceBay* pad = nullptr;
+        float range = 100.f * 100.f;
+        for (const auto& [id, bay] : serviceBays_) {
+            if (bay.last != factoryFrame_) continue;
+            const float dx = gx - bay.origin.x, dz = gy - bay.origin.z;
+            if (dx * dx + dz * dz < range) {
+                range = dx * dx + dz * dz;
+                pad = &bay;
+            }
+        }
+        if (pad) {
+            if (const auto it = surfaces_.find(mi); it != surfaces_.end()) {
+                const auto& rig = serviceRigs_.at(pad->model);
+                const float y = body.m[13];
+                it->second[0].ride(body, {pad->origin, rig.arms[0].scale}, deck);
+                at.y += body.m[13] - y;
+            }
+        }
     }
     if (placement.framed) {
         tilt = Mat4{};
@@ -2463,7 +2677,7 @@ void ModelRenderer::updateFlyers(const ModelFrame& f, const game::World& w) {
     auto stepOne = [&](std::size_t si, int ui, const game::Unit& u) {
         if (!u.alive || !(u.flags & 0x40) || (u.flags & 0x200000) || !hasUnitModel(u.type)) return;
         if (render::DeathHandLeg leg; render::deathHandLeg(w, u, leg)) return;
-        const int mi = unitModel_[std::size_t(u.type)];
+        const int mi = unitModelFor(u.type, u.side);
         easeInfantryYaw(f, u, u.type, mi, unitPose(u, u.type, mi));  // (this frame's eased facing; addUnit's call then changes nothing)
         float bodyF = float(u.facing & 31), turretF = 0;
         drawnFacing(u, u.type, bodyF, turretF);
@@ -2489,22 +2703,26 @@ void ModelRenderer::updateFlyers(const ModelFrame& f, const game::World& w) {
     };
     // Render-only ghost flyers (FlyerGhosts, index 2000+): first handed the motion state of the craft they were (before a
     // new unit in that pool slot takes it over), then stepped like any flyer after the real ones.
-    if (f.ghosts) {
-        const auto& gu = f.ghosts->units();
+    auto adoptGhosts = [&](const std::vector<game::Unit>& gu, auto&& origIndex) {
         for (std::size_t k = 0; k < gu.size(); ++k) {
             const std::uint32_t nk = std::uint32_t(gu[k].side) << 16 | std::uint32_t(gu[k].index);
-            const std::uint32_t ok = std::uint32_t(gu[k].side) << 16 | std::uint32_t(f.ghosts->origIndex(k));
+            const std::uint32_t ok = std::uint32_t(gu[k].side) << 16 | std::uint32_t(origIndex(k));
             const auto from = flyers_.find(ok);
             if (flyers_.find(nk) == flyers_.end() && from != flyers_.end() && from->second.type == gu[k].type && from->second.frame + 1 == flyFrame_)
                 flyers_[nk] = from->second;
         }
-    }
+    };
+    if (f.ghosts) adoptGhosts(f.ghosts->units(), [&](std::size_t k) { return f.ghosts->origIndex(k); });
+    if (f.flyerFade) adoptGhosts(f.flyerFade->ghosts(), [&](std::size_t k) { return f.flyerFade->origIndex(k); });
     for (std::size_t si = 0; si < w.sides().size(); ++si) {
         const auto& side = w.sides()[si];
         for (int ui = side.firstUnit; ui >= 0; ui = side.nextObject(ui)) stepOne(si, ui, side.units[std::size_t(ui)]);
     }
     if (f.ghosts)
         for (const game::Unit& g : f.ghosts->units())
+            if (g.side >= 0 && g.side < int(w.sides().size())) stepOne(std::size_t(g.side), g.index, g);
+    if (f.flyerFade)
+        for (const game::Unit& g : f.flyerFade->ghosts())
             if (g.side >= 0 && g.side < int(w.sides().size())) stepOne(std::size_t(g.side), g.index, g);
     std::erase_if(flyers_, [&](const auto& kv) { return kv.second.frame != flyFrame_; });
 }
@@ -2657,6 +2875,7 @@ float ModelRenderer::flyerHang(const game::World& w, const game::Unit& u, int ty
 // model, 9999 = always the simplified one).
 bool ModelRenderer::smallOnScreen(const ModelFrame& f, const GpuModel& g, const Vec3& at) const {
     if (!g.hasLod) return false;
+    if (f.mapView.zoom > 0) return 32 * f.mapView.zoom < lodPxPerTile_;
     float x0, y0, x1, y1, x2, y2;
     if (!f.camera->project(at, x0, y0) || !f.camera->project(Vec3{at.x + 32, at.y, at.z}, x1, y1) ||
         !f.camera->project(Vec3{at.x, at.y, at.z + 32}, x2, y2))
@@ -2706,12 +2925,36 @@ void ModelRenderer::poseUnit(Draw& d, int mi, const UnitPose& p, InfantryMotion*
     d.alpha *= p.alpha;
 }
 
+// The existing screen margins keep nearby animations and stereo draws warm.
+// Beyond them, check the actual model extent and the sun's separate view.
+static ModelVisibility modelVisibility(const ModelFrame& f, Vec3 origin, const Mat4& body,
+                                       ModelBounds bounds, float margin, const float* projectedPlane) {
+    if (f.mapView.zoom > 0) {
+        const auto& v = f.mapView;
+        const float reach = std::max(64.f, bounds.radius + bounds.top * 1.5f);
+        return origin.x >= v.left - reach && origin.x <= v.right + reach &&
+               origin.z >= v.top - reach && origin.z <= v.bottom + reach ? ModelVisibility::Camera : ModelVisibility::Outside;
+    }
+    float x, y;
+    const float w = float(f.camera->viewW());
+    if (f.camera->project(origin, x, y) && x >= -margin - f.cullMarginX && y >= -margin &&
+        x <= w + margin + f.cullMarginX && y <= float(f.camera->viewH()) + margin)
+        return ModelVisibility::Camera;
+    const Mat4* sun = f.shadowFormat == SDL_GPU_TEXTUREFORMAT_INVALID ? nullptr : &f.lightViewProj;
+    const float width = 1 + 2 * f.cullMarginX / std::max(1.f, w);
+    const auto visible = bounds.visibility(body, f.viewProj, sun, width);
+    if (!sun && visible == ModelVisibility::Outside && projectedPlane &&
+        bounds.projects(body, f.viewProj, projectedPlane, f.sun, width)) return ModelVisibility::Shadow;
+    return visible;
+}
+
 void ModelRenderer::addUnit(const ModelFrame& f, const game::World& w, int sideIdx, const game::Unit& u, int type,
                             float height, bool flying) {
     if (type < 0 || type >= int(unitModel_.size()) || spriteInfantry(type)) return;
-    const int mi = unitModel_[std::size_t(type)];
+    const int mi = unitModelFor(type, u.side);
     if (mi < 0 || mi >= int(gpu_.size())) return;
     Draw d;
+    if (machineryOnly_) d.tile = render::MachinerySheet::key(sideIdx, u.index);
     d.model = mi;
     d.alpha = 1;
     if (u.flags & 0x4) {
@@ -2733,12 +2976,23 @@ void ModelRenderer::addUnit(const ModelFrame& f, const game::World& w, int sideI
     if (!unitPlacement(*f.terrain, w, u, type, height, flying, d.bodyM, d.turretM, tilt, at, &path)) return;
     const float gx = at.x, gy = at.z;  // (a docking harvester: shifted)
     const float ground = flying ? f.terrain->height(gx, gy) : at.y - height;  // the shadow's ground (a flyer's: the real one)
-    float sx, sy;
-    if (!f.camera->project(at, sx, sy)) return;
-    const float margin = 400;
-    if (sx < -margin - f.cullMarginX || sy < -margin || sx > f.camera->viewW() + margin + f.cullMarginX || sy > f.camera->viewH() + margin) return;
-    d.cullReach = margin;
     const GpuModel& g = gpu_[std::size_t(mi)];
+    {  // projected shadow plane: the ground under the unit (sloped like the unit; flyers: level)
+        Vec3 n{0, 1, 0};
+        if (!flying) n = Vec3{tilt.m[4], tilt.m[5], tilt.m[6]};
+        d.plane[0] = n.x;
+        d.plane[1] = n.y;
+        d.plane[2] = n.z;
+        d.plane[3] = n.x * gx + n.y * ground + n.z * gy;
+    }
+    const auto visibility = modelVisibility(f, at, d.bodyM, {g.radius, g.bottom, g.top}, d.cullReach,
+                                            g.projectShadow ? d.plane : nullptr);
+    if (visibility == ModelVisibility::Outside) return;
+    d.shadowOnly = visibility == ModelVisibility::Shadow;
+    // The mask belongs to the drawn mesh. Keep small lit windows and instruments on
+    // the same night curve as the vehicle lamps, off for cloaked units and wrecks.
+    if (g.emissive && !flying && d.alpha == 1.0f && !(u.flags & 0x1000000u) && u.state != game::UnitState::Dead)
+        d.emit = 0.67f * f.lamps;
     d.turret = g.turret.count > 0;
     if (p.anim >= 0 || p.bodyPose >= 0 || p.framed) {
         InfantryRig::Ground paving;
@@ -2775,14 +3029,6 @@ void ModelRenderer::addUnit(const ModelFrame& f, const game::World& w, int sideI
     float bodyF = 0, turretF = 0;
     drawnFacing(u, type, bodyF, turretF);
     d.shadowM = translate(gx, ground + 0.6f, gy) * tilt * yawM(facingAngle(bodyF));
-    {  // projected shadow plane: the ground under the unit (sloped like the unit; flyers: level)
-        Vec3 n{0, 1, 0};
-        if (!flying) n = Vec3{tilt.m[4], tilt.m[5], tilt.m[6]};
-        d.plane[0] = n.x;
-        d.plane[1] = n.y;
-        d.plane[2] = n.z;
-        d.plane[3] = n.x * gx + n.y * ground + n.z * gy;
-    }
     if (!flying) d.dustBand = std::clamp(0.15f * g.top, 2.5f, 6.0f);  // Realistic grade: sand over the running gear
     const int house = render::sideColour(w, sideIdx);
     const formats::Rgba c = colours_[std::size_t(std::clamp(house, 0, formats::kColourRows - 1))][8];
@@ -2791,8 +3037,13 @@ void ModelRenderer::addUnit(const ModelFrame& f, const game::World& w, int sideI
     d.house[2] = float((c >> 16) & 0xFF) / 255.0f;
     if (models_[std::size_t(d.model)].ps1) ps1Light(models_[std::size_t(d.model)], house, false, false, d.house, d.ps1Amb);
     d.lod = d.bodyPose < 0 && smallOnScreen(f, g, at);
+    if (!flying && !d.shadowOnly && !serviceBays_.empty()) serviceUnit(w, u, d);
+    if (silOn_ && sideIdx == silSide_ && !flying && !d.shadowOnly && d.alpha >= 1 && !silNear_.empty()) {
+        const int cx = u.posX >> 21, cy = u.posY >> 21;
+        d.silhouette = w.inBounds(cx, cy) && silNear_[std::size_t(cy * silNearW_ + cx)] != 0;
+    }
     draws_.push_back(d);
-    if (beat)  // the faint wings at both stroke ends: the beat reads as a blur at 60 fps instead of strobing
+    if (beat && !d.shadowOnly)  // the faint wings at both stroke ends: the beat reads as a blur at 60 fps instead of strobing
         for (int e = 0; e < 2; ++e) {
             Draw gd = d;
             gd.bodyPose = beat->ghostFirst + e;
@@ -2961,8 +3212,9 @@ bool ModelRenderer::buildingPlacement(const Terrain& terr, const game::Building&
         ox = float(b.tileX * 32) + cox;
         oz = float(b.tileY * 32) + coz;
     }
-    groundY = terr.foundationAt(b.tileX + cx0, b.tileY + cy0,
-                                terr.maxHeight(b.tileX, b.tileY, b.tileX + fw - 1, b.tileY + fh - 1));
+    const int cell = foundationCell(t.tilesOccupiedAll);
+    const float fallback = terr.maxHeight(b.tileX, b.tileY, b.tileX + fw - 1, b.tileY + fh - 1);
+    groundY = cell < 0 ? fallback : terr.foundationAt(b.tileX + cell % 4, b.tileY + cell / 4, fallback);
     // (build-up / selling: the whole model stands; the draw cuts it, render/buildup_fx.hpp)
     body = translate(ox, groundY + kFoundationLift, oz);
     // Drop-in (render/building_dropin.hpp): lifted while it falls, squashed on landing, the footprint
@@ -3023,12 +3275,28 @@ float ModelRenderer::walkableBias(const game::World& w, float wx, float wy) cons
 // cell of a repair pad, the exit cell of a light / heavy factory (the cells spawn.cpp marks
 // kExitTile). Foot traffic can also use a marked barracks path. Keep that
 // narrow strip separate from vehicle decks and their broad sampling radius.
-float ModelRenderer::deckAt(const game::World& w, float wx, float wy, int cx, int cy, Walkout* path) const {
+float ModelRenderer::deckAt(const game::World& w, float wx, float wy, int cx, int cy, Walkout* path, float sole,
+                            bool* serviceDeck) const {
+    float edge = 0;
     for (const auto& side : w.sides())
         for (int bi = side.firstBuilding; bi >= 0; bi = side.nextObject(bi)) {
             const game::Building& b = side.buildings[std::size_t(bi)];
             if (!b.alive || b.type < 0 || b.type >= int(buildingModel_.size())) continue;
             const int dx = cx - b.tileX, dy = cy - b.tileY;
+            // The fittings lower into their own pits. Driving height follows
+            // the load-bearing deck even when the folded machinery is higher.
+            if (!serviceRigs_.empty() && factoryWorld_ == &w && dx >= -1 && dy >= -1 && dx <= 3 && dy <= 3 &&
+                t_.bin.buildings[b.type].specialBehavior == game::building_behaviour::kRepairPad) {
+                const auto rig = serviceRigs_.find(modelOf(b));
+                if (rig != serviceRigs_.end()) {
+                    const float x = wx - (b.tileX + 1.5f) * 32, z = wy - (b.tileY + 1.5f) * 32;
+                    const float weight = repair::approach({x, 0, z});
+                    // A sloped edge can share space with a neighbouring
+                    // exit. An occupied deck takes priority in either list order.
+                    edge = std::max(edge, weight * (kFoundationLift + 2.93f * rig->second.arms[0].scale + sole));
+                    continue;
+                }
+            }
             if (dx < 0 || dy < 0 || dx > 3 || dy > 3) continue;
             const auto& bt = t_.bin.buildings[b.type];
             if (!(bt.tilesOccupiedAll & (1u << (dy * 4 + dx)))) continue;
@@ -3065,7 +3333,8 @@ float ModelRenderer::deckAt(const game::World& w, float wx, float wy, int cx, in
                 }
             return best > 0 ? 0.75f + best * grow : 0.0f;
         }
-    return 0;
+    if (serviceDeck) *serviceDeck = edge > 0;
+    return edge;
 }
 
 // A harvester docking / unloading at its refinery (states 14-16: animFrame 1..10 on the dock cell,
@@ -3441,7 +3710,7 @@ float ModelRenderer::rayUnit(const game::World& w, const Terrain& terr, int side
     Mat4 body, turret, tilt;
     Vec3 at;
     if (!unitPlacement(terr, w, u, u.type, height, flying, body, turret, tilt, at)) return -1;
-    const PickBox& pb = pickBox(unitModel_[std::size_t(u.type)]);
+    const PickBox& pb = pickBox(unitModelFor(u.type, u.side));
     float best = -1;
     Vec3 mo, md;
     if (rayToModel(body, o, d, mo, md)) best = rayBox(mo, md, pb.bodyLo, pb.bodyHi);
@@ -3464,6 +3733,7 @@ bool ModelRenderer::buildingAnchors(const game::World& w, const Terrain& terr, i
     if (!buildingPlacement(terr, b, body, turret, groundY)) return false;
     const int mi = modelOf(b);
     const formats::Model3D& m = models_[std::size_t(mi)];
+    if (prefix == "fx_weld" && factoryWorld_ == &w && equipped(w, b)) return false;
     // An anchor under a searchlight (fx_beam) turns with it (Building life: its pose this frame, models_life.cpp).
     const Life* L = std::size_t(mi) < life_.size() && !life_[std::size_t(mi)].spin.empty() ? &life_[std::size_t(mi)] : nullptr;
     const std::size_t slot = std::size_t(side) * std::size_t(kLifePool) + std::size_t(building);
@@ -3474,6 +3744,7 @@ bool ModelRenderer::buildingAnchors(const game::World& w, const Terrain& terr, i
     for (const auto& a : m.anchors)
         if (a.name.compare(0, prefix.size(), prefix) == 0) {
             Vec4 lp{a.pos[0], a.pos[1], a.pos[2], 1}, ld{a.dir[0], a.dir[1], a.dir[2], 0};
+            if (factoryWorld_ == &w && serviceRigs_.contains(mi) && !serviceLamp(b, mi, a.name, lp)) continue;
             if (st && a.node >= 0 && std::size_t(a.node) < L->owner.size())
                 for (int k = L->owner[std::size_t(a.node)]; k >= 0; k = L->spin[std::size_t(k)].outer)
                     if (L->spin[std::size_t(k)].kind == kLifeSearch) {
@@ -3510,15 +3781,40 @@ bool ModelRenderer::unitAnchors(const game::World& w, const Terrain& terr, int s
     Mat4 body, turret, tilt;
     Vec3 at;
     if (!unitPlacement(terr, w, u, u.type, h, flying, body, turret, tilt, at)) return false;
-    const formats::Model3D& m = models_[std::size_t(unitModel_[std::size_t(u.type)])];
+    posedAnchors(unitModelFor(u.type, u.side), body, turret, prefix, out);
+    // Effects update before this frame's draws. The last visible carry
+    // transform includes the stance, both hands and any ongoing blend.
+    // Prefer explicit model anchors and keep the sprite fallback for a
+    // hidden unit, reused slot, rigid pack or first frame.
+    if (out.empty() && prefix == "fx_muzzle" && t_.bin.units[u.type].isInfantry && !spriteInfantry(u.type)) {
+        const auto key = std::uint32_t(side) << 16 | std::uint32_t(unit);
+        const auto it = infantryYaw_.find(key);
+        const auto& rig = anim_[std::size_t(unitModelFor(u.type, u.side))].rig;
+        Vec3 tip;
+        if (rig && it != infantryYaw_.end() && it->second.type == u.type && it->second.motion &&
+            facingFrame_ - it->second.seen <= 1 && rig->effectPoint(*it->second.motion, key ^ u.bornTick, tip)) {
+            const Vec4 p = body * Vec4{tip.x, tip.y, tip.z, 1};
+            out.push_back(AnchorWorld{Vec3{p.x, p.y, p.z}, infantryScale_, {}});
+        }
+    }
+    return !out.empty();
+}
+
+void ModelRenderer::posedAnchors(int model, const Mat4& body, const Mat4& turret, std::string_view prefix,
+                                 std::vector<AnchorWorld>& out) const {
+    const formats::Model3D& m = models_[std::size_t(model)];
     for (const auto& a : m.anchors)
         if (a.name.compare(0, prefix.size(), prefix) == 0) {
             const Mat4& M = a.onTurret ? turret : body;
             const Vec4 p = M * Vec4{a.pos[0], a.pos[1], a.pos[2], 1};
-            const Vec4 f = M * Vec4{0, 0, -1, 0};  // the model faces -z (facing 0 = north)
+            // Only the optional flash markers use a node's own +Y direction.
+            // Keep the existing forward axis for headlights and older models.
+            const bool oriented = prefix == "fx_flash_";
+            if (oriented && a.node < 0) continue;
+            const Vec4 axis = oriented ? Vec4{a.dir[0], a.dir[1], a.dir[2], 0} : Vec4{0, 0, -1, 0};
+            const Vec4 f = M * axis;
             out.push_back(AnchorWorld{Vec3{p.x, p.y, p.z}, a.size, normalize(Vec3{f.x, f.y, f.z})});
         }
-    return !out.empty();
 }
 
 void ModelRenderer::collect(const ModelFrame& f) {
@@ -3547,34 +3843,51 @@ void ModelRenderer::collect(const ModelFrame& f) {
     smoothTickFrac_ = float(std::clamp((tickClock_ - tickStart_) / tickPeriod_, 0.0, 1.0));
     updateSettled(w);
     lifeFrame(f);
+    silNear_.clear();
+    silNearW_ = w.width();
+    if (silOn_ && !sheet_ && !machineryOnly_) {
+        silNear_.assign(std::size_t(w.width() * w.height()), 0);
+        for (const auto& side : w.sides())
+            for (int i = side.firstBuilding; i >= 0; i = side.nextObject(i)) {
+                const auto& b = side.buildings[std::size_t(i)];
+                if (!b.alive) continue;
+                const auto& t = t_.bin.buildings[b.type];
+                if (t.specialBehavior == game::building_behaviour::kConcrete) continue;
+                const int bw = std::max(1, int(t.artWidth) / 32), bh = std::max(1, int(t.artHeight) / 32);
+                for (int y = std::max(0, b.tileY - 2); y < std::min(w.height(), b.tileY + bh + 2); ++y)
+                    for (int x = std::max(0, b.tileX - 2); x < std::min(w.width(), b.tileX + bw + 2); ++x)
+                        silNear_[std::size_t(y * w.width() + x)] = 1;
+            }
+    }
+    beginFactories(f);
     const bool life = f.buildingLife && !lifeOff_;
-    // Buildings.
-    for (std::size_t si = 0; si < w.sides().size(); ++si) {
-        const auto& side = w.sides()[si];
-        for (int bi = side.firstBuilding; bi >= 0; bi = side.nextObject(bi)) {
-            const auto& b = side.buildings[std::size_t(bi)];
-            if (!b.alive || b.type < 0 || b.type >= int(buildingModel_.size())) continue;
+    // Buildings (a lambda: also the fog of war's remembered ghosts, render/fog_view.hpp).
+    {
+        auto addBuilding = [&](std::size_t si, const game::Side& side, int bi, const game::Building& b) {
+            if (!b.alive || b.type < 0 || b.type >= int(buildingModel_.size())) return;
+            if (machineryOnly_ && (b.flags & 0x100000)) return;
             const int mi = modelOf(b);  // (damaged models: below half health)
-            if (mi < 0 || mi >= int(gpu_.size())) continue;
+            if (mi < 0 || mi >= int(gpu_.size())) return;
             const auto& t = t_.bin.buildings[b.type];
             const int fw = std::max(1, int(t.artWidth) / 32), fh = std::max(1, int(t.artHeight) / 32);
             bool vis = false;
             for (int y = 0; y < fh && !vis; ++y)
                 for (int x = 0; x < fw && !vis; ++x) vis = !hidden(b.tileX + x, b.tileY + y);
-            if (!vis) continue;
+            if (!vis) return;
             const GpuModel& g = gpu_[std::size_t(mi)];
             Draw d;
             float groundY = 0;
-            if (!buildingPlacement(*f.terrain, b, d.bodyM, d.turretM, groundY)) continue;
-            float sxp, syp;
-            if (!f.camera->project(Vec3{d.bodyM.m[12], groundY, d.bodyM.m[14]}, sxp, syp)) continue;
-            const float margin = 600;
-            if (sxp < -margin - f.cullMarginX || syp < -margin || sxp > f.camera->viewW() + margin + f.cullMarginX || syp > f.camera->viewH() + margin) continue;
-            d.cullReach = margin;
+            if (!buildingPlacement(*f.terrain, b, d.bodyM, d.turretM, groundY)) return;
+            d.cullReach = 600;
+            const Vec3 at{d.bodyM.m[12], groundY, d.bodyM.m[14]};
+            d.plane[3] = groundY;
+            const auto visibility = modelVisibility(f, at, d.bodyM, {g.radius, g.bottom, g.top}, d.cullReach,
+                                                    g.projectShadow ? d.plane : nullptr);
+            if (visibility == ModelVisibility::Outside) return;
+            d.shadowOnly = visibility == ModelVisibility::Shadow;
             d.model = mi;
             d.flash = (b.flicker & 2) ? 0.43f : 0.0f;
             d.shadowM = translate(d.bodyM.m[12], groundY + 0.6f, d.bodyM.m[14]);
-            d.plane[3] = groundY;
             d.dustBand = std::clamp(0.15f * g.top, 3.0f, 12.0f);  // Realistic grade: sand drifted against the walls
             d.turret = g.turret.count > 0;
             if (g.emissive)  // thin strips: a bit more
@@ -3619,8 +3932,10 @@ void ModelRenderer::collect(const ModelFrame& f) {
             // popping out of the frame. Here it chars, then crumbles and sinks into its footprint over the death
             // timer (the vehicle hulks' shader), so the last drawn frame is already empty. Render only.
             // (deadTimer 0 / 1 are also the sold / removed ones: only a building seen dying from >= 2 goes on.)
-            if (dying_.size() < w.sides().size() * 1000) dying_.assign(w.sides().size() * 1000, 0);
-            std::uint8_t& dyingFlag = dying_[si * 1000 + std::size_t(bi)];
+            // (one row per side as large as the largest pool: "Unit limit: Unlimited" has 10000 slots, not 1000)
+            constexpr std::size_t kDyingRow = game::kMaxObjectsUnlimited;
+            if (dying_.size() < w.sides().size() * kDyingRow) dying_.assign(w.sides().size() * kDyingRow, 0);
+            std::uint8_t& dyingFlag = dying_[si * kDyingRow + std::size_t(bi)];
             if (b.state != 17) dyingFlag = 0;
             else if (b.deadTimer >= 2 && b.deadTimer <= 30) dyingFlag = 1;
             if (life && dyingFlag && b.state == 17 && !deathFadeOff()) {
@@ -3630,7 +3945,7 @@ void ModelRenderer::collect(const ModelFrame& f) {
                     return k * k * (3 - 2 * k);
                 };
                 const float dissolve = sstep(0.4f, 0.95f, prog);
-                if (prog >= 0.95f) continue;  // nothing left of it
+                if (prog >= 0.95f) return;  // nothing left of it
                 d.wreck[0] = sstep(0.0f, 0.4f, prog);
                 d.wreck[1] = dissolve > 0.0f ? -dissolve : 0.7f * (1.0f - prog);
                 const Mat4 sink = squashAbove(groundY, 1.0f - 0.9f * sstep(0.35f, 0.95f, prog));  // sinks into its footprint
@@ -3667,7 +3982,21 @@ void ModelRenderer::collect(const ModelFrame& f) {
             if (models_[std::size_t(mi)].ps1)
                 ps1Light(models_[std::size_t(mi)], colour, true, b.health * 2 < std::int32_t(t.hitPoints), d.house, d.ps1Amb);
             d.lod = d.bodyPose < 0 && smallOnScreen(f, g, Vec3{d.bodyM.m[12], groundY, d.bodyM.m[14]});
-            if (walkPipe_)
+            const auto firstPiece = draws_.size();
+            if (!d.shadowOnly && life && !animOff_ && d.palette >= 0 && b.state != 17 && !(b.flags & 0x6)
+                && d.unfold[0] == 0 && d.unfold[2] == 0 && d.build[1] == 0) {
+                if (workshop_.contains(mi)) factoryDraw(f, b, d);
+                if (serviceRigs_.contains(mi)) servicePad(f, b, d);
+            }
+            if (machineryOnly_) {
+                d.tile = render::MachinerySheet::key(int(si), bi);
+                d.tileCells = 3;
+                for (auto k = firstPiece; k < draws_.size(); ++k) {
+                    draws_[k].tile = d.tile;
+                    draws_[k].tileCells = 3;
+                }
+            }
+            if (walkPipe_ && !d.shadowOnly)
                 if (const std::uint32_t m = walkMask(b.type); m) {
                     d.walk[0] = float(b.tileX * 32);
                     d.walk[1] = float(b.tileY * 32);
@@ -3676,7 +4005,35 @@ void ModelRenderer::collect(const ModelFrame& f) {
                     walkers.push_back({b.tileX, b.tileY, m, draws_.size()});
                 }
             draws_.push_back(d);
+        };
+        // Fog of war fades (render/fog_fade.hpp; not in the 2D machinery sheets: MapRenderer fades those tiles itself).
+        const render::FogFade* fogFade = machineryOnly_ ? nullptr : render::currentFogFade();
+        auto faded = [&](std::size_t from, float a) {
+            if (a < 1.0f)
+                for (std::size_t k = from; k < draws_.size(); ++k) draws_[k].alpha *= std::max(a, 0.001f);
+        };
+        for (std::size_t si = 0; si < w.sides().size(); ++si) {
+            const auto& side = w.sides()[si];
+            for (int bi = side.firstBuilding; bi >= 0; bi = side.nextObject(bi))
+                if (!render::fogHidesBuilding(w, side.buildings[std::size_t(bi)])) {  // (never seen as it is)
+                    const float a = fogFade ? fogFade->buildingAlpha(side.buildings[std::size_t(bi)]) : 1.0f;
+                    if (a <= 0.0f) continue;
+                    const std::size_t n = draws_.size();
+                    addBuilding(si, side, bi, side.buildings[std::size_t(bi)]);
+                    faded(n, a);
+                }
         }
+        if (const game::FogOfWar* fog = render::currentFog())  // remembered as last seen, gone out of sight
+            for (const game::Building& g : fog->ghosts())
+                if (g.side >= 0 && std::size_t(g.side) < w.sides().size() && g.index >= 0)
+                    addBuilding(std::size_t(g.side), w.sides()[std::size_t(g.side)], g.index, g);
+        if (fogFade)  // remembered ones seen gone: dissolving
+            for (const auto& fb : fogFade->fadingBuildings())
+                if (fb.alpha > 0.0f && fb.b.side >= 0 && std::size_t(fb.b.side) < w.sides().size() && fb.b.index >= 0) {
+                    const std::size_t n = draws_.size();
+                    addBuilding(std::size_t(fb.b.side), w.sides()[std::size_t(fb.b.side)], fb.b.index, fb.b);
+                    faded(n, fb.alpha);
+                }
     }
     // A ground unit on (or reaching 8 px into) a walkable cell of a building model gets that
     // building's stencil reference (1..255, given in the order met); the building draws its parts
@@ -3704,7 +4061,7 @@ void ModelRenderer::collect(const ModelFrame& f) {
     // Retire stale slots in batches. Clearing the whole map at a population limit
     // would reset the facing and gait of every visible soldier in a large battle.
     ageFacings();
-    updateFlyers(f, w);  // (flyer motion: before any draw, so a carried unit hangs from this frame's carrier)
+    if (!machineryOnly_) updateFlyers(f, w);  // carryall pose before cargo
     // One flyer (a world unit or a render-only ghost, FlyerGhosts): drawn faded by the shroud / the storm beyond the map.
     auto drawFlyer = [&](std::size_t si, const game::Side& side, const game::Unit& u) {
         const float gx = float(game::fixToPixel(u.posX)), gy = float(game::fixToPixel(u.posY));
@@ -3778,6 +4135,14 @@ void ModelRenderer::collect(const ModelFrame& f) {
                 std::fprintf(fl, "%.4f,%u,%d,%.4f,%.4f,%d\n", double(now), unsigned(key), shrouded ? 1 : 0, double(rawFade), double(fade),
                              st.shadow ? 1 : 0);
         }
+        // Large maps: a flight's start / end fades in / out (render/flyer_fade.hpp, wall time); its shadow with it (on from
+        // 0.6, the shadow map has no per-caster strength).
+        if (const float lf = (f.flyerFade ? f.flyerFade->alpha(u.side, u.index) : 1.0f) *
+                             (machineryOnly_ ? 1.0f : render::fogUnitAlpha(u));  // (and the fog of war's: render/fog_fade.hpp)
+            lf < 1.0f) {
+            fade *= lf;
+            if (lf < 0.6f) shadowOn = false;
+        }
         if (beyondMap && fade <= 0.0f) return;
         if (!beyondMap && fade <= 0.0f) return;  // (shrouded / dark: not drawn at all, so its shadow does not show it)
         flyerFade_ = fade > 0 ? fade : 1.0f;
@@ -3809,12 +4174,17 @@ void ModelRenderer::collect(const ModelFrame& f) {
         }
         flyerFade_ = 1;
     };
+    if (!serviceBays_.empty()) serviceTraffic(f);
     // Ground units, flyers (+ a delivery carryall's cargo) at their height (Renderer3D's rules).
     for (std::size_t si = 0; si < w.sides().size(); ++si) {
         const auto& side = w.sides()[si];
         for (int ui = side.firstUnit; ui >= 0; ui = side.nextObject(ui)) {
             const auto& u = side.units[std::size_t(ui)];
             if (!u.alive) continue;
+            if (machineryOnly_ && ((u.flags & 0x1200140) || (fx_ && u.state == game::UnitState::Dead &&
+                fx_->hulkOwns(u.side, u.index)))) continue;
+            if (fx_ && u.state == game::UnitState::Dead && fx_->breakingUp(u)) continue;
+            if (f.breaches && f.breaches->replaces(u, w.gameTicks())) continue;
             // Vehicle wrecks: a dying vehicle a hulk was made of gives the hulk its drawn pose (once); the hulk
             // is drawn in its place.
             if (wrecks_ && u.state == game::UnitState::Dead)
@@ -3825,19 +4195,193 @@ void ModelRenderer::collect(const ModelFrame& f) {
             const float gx = float(game::fixToPixel(u.posX)), gy = float(game::fixToPixel(u.posY));
             if (!(u.flags & 0x200140)) {
                 if (hidden(int(std::floor(gx / 32)), int(std::floor(gy / 32))) || render::fxHideUnits()) continue;
+                const float fa = machineryOnly_ ? 1.0f : render::fogUnitAlpha(u);  // (fog of war: fading in)
+                if (fa <= 0.0f) continue;
                 const std::size_t n = draws_.size();
                 addUnit(f, w, int(si), u, u.type, float(game::fixToPixel(u.posZ)), false);
-                if (draws_.size() > n) walkOn(n, gx, gy);
+                if (fa < 1.0f)
+                    for (std::size_t k = n; k < draws_.size(); ++k) draws_[k].alpha *= fa;
+                if (draws_.size() > n && !draws_[n].shadowOnly) walkOn(n, gx, gy);
             } else if ((u.flags & 0x140) && !(u.flags & 0x200000)) {
                 drawFlyer(si, side, u);
             }
         }
     }
+    if (!serviceBays_.empty()) finishServices(f);
+    if (machineryOnly_) return;
     if (f.ghosts)
         for (const game::Unit& g : f.ghosts->units())
             if (g.side >= 0 && g.side < int(w.sides().size())) drawFlyer(std::size_t(g.side), w.sides()[std::size_t(g.side)], g);
+    if (f.flyerFade)  // large maps: leaving flyers the simulation removed, flown on while they fade out
+        for (const game::Unit& g : f.flyerFade->ghosts())
+            if (g.side >= 0 && g.side < int(w.sides().size())) drawFlyer(std::size_t(g.side), w.sides()[std::size_t(g.side)], g);
+    // Fog of war: units gone out of sight, frozen where last seen while they fade out (render/fog_fade.hpp; draw only).
+    if (const render::FogFade* fogFade = render::currentFogFade(); fogFade && !render::fxHideUnits())
+        for (const game::Unit& g : fogFade->ghosts()) {
+            if (g.side < 0 || g.side >= int(w.sides().size())) continue;
+            if (g.flags & 0x140) {
+                drawFlyer(std::size_t(g.side), w.sides()[std::size_t(g.side)], g);
+                continue;
+            }
+            const float a = fogFade->unitAlpha(g);
+            const float gx = float(game::fixToPixel(g.posX)), gy = float(game::fixToPixel(g.posY));
+            if (a <= 0.0f || hidden(int(std::floor(gx / 32)), int(std::floor(gy / 32)))) continue;
+            const std::size_t n = draws_.size();
+            addUnit(f, w, g.side, g, g.type, float(game::fixToPixel(g.posZ)), false);
+            for (std::size_t k = n; k < draws_.size(); ++k) draws_[k].alpha *= a;
+        }
+    if (f.breaches && !render::fxHideUnits())
+        for (const auto& a : f.breaches->active()) addSwallowed(f, a);
     if (wrecks_ && wrecks_->any()) addWrecks(f);
+    if (fx_ && !fx_->detonations().empty()) addDevastators(f);
     if (hasCrateModel()) addCrates(f);
+    addDecor(f);
+}
+
+// The swallowed model is no longer a unit. In particular, never ask the motion
+// caches for its slot: by now a completely different unit may occupy it.
+bool ModelRenderer::carriedHull(const Terrain& terrain, const sandworm::Strike& strike, CarriedHull& out,
+                                std::vector<render::LampMount>* lamps) const {
+    const auto& m = strike.meal;
+    const auto& u = m.victim;
+    const auto pose = sandworm::pose(strike, strike.age);
+    if (!pose.caught || !hasUnitModel(u.type)) return false;
+    const int mi = unitModelFor(u.type, u.side);
+    if (mi < 0 || mi >= int(gpu_.size())) return false;
+    const auto& model = models_[std::size_t(mi)];
+    const auto& g = gpu_[std::size_t(mi)];
+    const auto& tp = t_.bin.units[u.type];
+    const auto p = unitPose(u, u.type, mi);
+    const float x = u.posX / 65536.f, z = u.posY / 65536.f;
+    const Vec3 origin{float(m.x), terrain.height(float(m.x), float(m.y)), float(m.y)};
+    const Vec3 start{x + (p.framed ? p.shiftE : 0), terrain.height(x, z), z - (p.framed ? p.shiftN : 0)};
+    const float scale = (tp.isInfantry ? infantryScale_ : 1) * (p.framed ? p.scale : 1);
+    const float mid = std::clamp((g.top + g.bottom) * 0.5f * scale, 2.0f, 16.0f);
+    const float yaw = p.framed ? radians(p.yaw) : facingAngle(u.facing);
+    out.centre = origin + pose.carry(start - origin, mid);
+    out.body = pose.hull(out.centre, mid, yaw, scale, tp.isInfantry);
+    out.ground = origin.y;
+    out.crush = tp.isInfantry ? 0 : pose.crush;
+    Mat4 part;
+    if (g.turret.count > 0) {
+        const auto& pv = model.turretPivot;
+        const float rel = tp.barrelArt >= 0 ? facingAngle(u.facingTurret - u.facing) : 0;
+        const float crush = out.crush;
+        part = translate(pv[0] + crush * 5, pv[1] + crush * 14, pv[2] - crush * 3) *
+               yawM(rel + crush * 1.5f) * rollM(crush * 2.25f) * translate(-pv[0], -pv[1], -pv[2]);
+        out.turret = out.body * part;
+    }
+    if (lamps) {
+        for (const auto& a : model.anchors) {
+            if (!a.name.starts_with("fx_light")) continue;
+            const auto local = a.onTurret ? part : Mat4{};
+            const auto p = local * Vec4{a.pos[0], a.pos[1], a.pos[2], 1};
+            const auto f = local * Vec4{0, 0, -1, 0};
+            lamps->push_back({a.name, {p.x, p.z, p.y, a.size, f.x, f.z, f.y}});
+        }
+    }
+    return true;
+}
+
+void ModelRenderer::addSwallowed(const ModelFrame& f, const sandworm::Strike& strike) {
+    CarriedHull carried;
+    if (!carriedHull(*f.terrain, strike, carried, nullptr)) return;
+    const auto& u = strike.meal.victim;
+    const int mi = unitModelFor(u.type, u.side);
+    const auto& g = gpu_[std::size_t(mi)];
+    const auto& tp = t_.bin.units[u.type];
+    const auto p = unitPose(u, u.type, mi);
+    const auto at = carried.centre;
+    float sx, sy;
+    if (!f.camera->project(at, sx, sy) || sx < -400 - f.cullMarginX || sx > f.camera->viewW() + 400 + f.cullMarginX ||
+        sy < -400 || sy > f.camera->viewH() + 400) return;
+    Draw d;
+    d.model = mi;
+    if ((u.flags & game::unit_flags::kCloaked) || u.stealthTimer != 0) d.alpha = 0.5f;
+    if (p.anim >= 0 || p.bodyPose >= 0 || p.framed) poseUnit(d, mi, p, nullptr, {}, {});
+    if (tp.isInfantry && d.palette >= 0) {
+        const auto& rig = anim_[std::size_t(mi)].rig;
+        if (rig) d.palette = rig->airborne(d.palette, paletteData_, strike.age);
+    }
+    const int house = render::sideColour(*f.world, u.side);
+    const formats::Rgba c = colours_[std::size_t(std::clamp(house, 0, formats::kColourRows - 1))][8];
+    d.house[0] = float(c & 255) / 255, d.house[1] = float((c >> 8) & 255) / 255, d.house[2] = float((c >> 16) & 255) / 255;
+    const auto& model = models_[std::size_t(mi)];
+    if (model.ps1) ps1Light(model, house, false, false, d.house, d.ps1Amb);
+    const float crush = carried.crush;
+    d.bodyM = carried.body;
+    d.turret = g.turret.count > 0;
+    if (d.turret) d.turretM = carried.turret;
+    d.wreck[0] = crush * 0.86f;
+    d.wreck[1] = (1 - crush) * crush * 3.2f;
+    d.plane[3] = carried.ground;
+    d.shadowM = translate(at.x, carried.ground + 0.6f, at.z);
+    draws_.push_back(d);
+}
+
+void ModelRenderer::setDecor(const render::decor::Layer* layer) {
+    decor_ = layer;
+    if (!layer || source_ == Source::Ps1) return;
+    const std::size_t first = models_.size();
+    std::vector<std::pair<std::string, std::string>> want;
+    for (const auto& in : layer->instances()) {
+        const std::string id = in.def().prop;
+        if (decorModel_.count(id)) continue;
+        decorModel_[id] = -2;  // (resolved below)
+        std::error_code ec;
+        if (const std::string f = fileFor("props", id); fs::exists(f, ec)) want.emplace_back(f, id);
+    }
+    readAhead(want);
+    for (auto& [id, mi] : decorModel_)
+        if (mi == -2) {
+            mi = getModel("props", id);
+            SDL_Log("Decoration props: %s %s", id.c_str(), mi >= 0 ? "model loaded" : "has no model");
+        }
+    pre_.clear();
+    if (models_.size() > first) finishModels(first);
+}
+
+// Decoration props: our models where the original tiles paint a wreck / bones / a ruin (render/decor_props.hpp). On
+// the ground at the footprint's centre, turned and scaled as the table says; drawn like the other models (lit,
+// shadowed, shrouded: hidden while every cell under it is black shroud).
+void ModelRenderer::addDecor(const ModelFrame& f) {
+    if (!decor_ || decor_->empty() || !f.world || !f.terrain || !f.camera) return;
+    const game::World& w = *f.world;
+    const render::decor::TileFn tileAt = [&w](int x, int y) { return int(w.cell(x, y).tile & 0x0FFF); };
+    for (const auto& in : decor_->instances()) {
+        const auto it = decorModel_.find(in.def().prop);
+        if (it == decorModel_.end() || it->second < 0 || std::size_t(it->second) >= gpu_.size()) continue;
+        if (!decor_->standing(in, tileAt)) continue;
+        const auto& m = in.def();
+        if (f.shroudOn) {
+            bool seen = false;
+            for (int k = 0; k < m.w * m.h && !seen; ++k) {
+                const int cx = in.x + k % m.w, cy = in.y + k / m.w;
+                seen = (in.cells >> k & 1u) && w.inBounds(cx, cy) && (w.cell(cx, cy).shroud & 0xF) != 1;
+            }
+            if (!seen) continue;
+        }
+        const float x = in.centreX(), z = in.centreY();
+        const float reach = 32.0f * float(std::max(m.w, m.h)) * in.scale() + 64.0f;
+        float sx, sy;
+        if (!f.camera->project(Vec3{x, 0, z}, sx, sy)) continue;
+        if (sx < -reach - f.cullMarginX || sy < -reach || sx > f.camera->viewW() + reach + f.cullMarginX ||
+            sy > f.camera->viewH() + reach)
+            continue;
+        const float gy = f.terrain->height(x, z);
+        const float s = in.scale();
+        Draw d;
+        d.cullReach = reach;
+        d.model = it->second;
+        d.bodyM = translate(x, gy, z) * yawM(in.yawRad()) * scaleXYZ(s, s, s);
+        d.turretM = d.bodyM;
+        d.shadowM = translate(x, gy + 0.6f, z) * yawM(in.yawRad()) * scaleXYZ(s, s, s);
+        d.plane[3] = gy;
+        d.house[0] = 0.55f, d.house[1] = 0.52f, d.house[2] = 0.48f;  // (no house: a weathered neutral)
+        d.dustBand = 0;
+        d.lod = false;
+        draws_.push_back(d);
+    }
 }
 
 void ModelRenderer::addCrates(const ModelFrame& f) {
@@ -3877,7 +4421,7 @@ void ModelRenderer::addCrates(const ModelFrame& f) {
 // simulation's facings on the ground where it died.
 void ModelRenderer::poseWreck(const ModelFrame& f, const game::World& w, Wrecks::Hulk& h, const game::Unit* u) {
     h.posed = true;
-    const int mi = h.type >= 0 && h.type < int(unitModel_.size()) ? unitModel_[std::size_t(h.type)] : -1;
+    const int mi = unitModelFor(h.type, h.side);
     if (mi < 0 || mi >= int(models_.size()) || mi >= int(gpu_.size())) {
         h.life = 0;  // no model: no hulk (its sprite's death stays the effects')
         return;
@@ -3927,12 +4471,67 @@ void ModelRenderer::poseWreck(const ModelFrame& f, const game::World& w, Wrecks:
     h.house[2] = float((c >> 16) & 0xFF) / 255.0f;
 }
 
+// Reuse the hulk material, embers, shadows and dissolve for each airborne piece.
+// The world-space trajectory is shared with the smoke, ground contacts and Enhanced sprites.
+void ModelRenderer::addDevastators(const ModelFrame& f) {
+    namespace dv = render::devastator;
+    for (const auto& b : fx_->detonations()) {
+        const int mi = b.type >= 0 && b.type < int(unitModel_.size()) ? unitModel_[b.type] : -1;
+        if (mi < 0 || mi >= int(gpu_.size())) continue;
+        const auto& g = gpu_[mi];
+        const auto c = colours_[std::clamp(b.colour, 0, formats::kColourRows - 1)][8];
+        for (int i = 0; i < int(g.scrap.size()); ++i) {
+            const auto& shape = g.scrap[i];
+            const float fade = b.vanish[i];
+            if (fade >= 1 || !shape.mesh.count) continue;
+            const auto p = dv::pose(b, i, b.age);
+            const auto& pivot = dv::kSections[i];
+            const float gy = f.terrain->height(p.x, p.y);
+            const float mid = (shape.high + shape.low) / 2;
+            const float settle = render::fx::smooth01(0, 0.6f, b.age);
+            const bool pinned = dv::attached(b, i);
+            const float crush = pinned ? 0.67f : dv::launched(b, i) ?
+                                0.32f + 0.37f * render::fx::hashf(b.seed, 103 + i) : 0.72f;
+            const float scale = 1 - crush * settle;
+            const float y = gy + p.z + (mid - (shape.low + (pinned ? 0.86f : 0.48f)) * settle) * scale;
+            float sx, sy;
+            if (!f.camera->project(Vec3{p.x, y, p.y}, sx, sy)) continue;
+            const float margin = 360;
+            if (sx < -margin - f.cullMarginX || sy < -margin ||
+                sx > f.camera->viewW() + margin + f.cullMarginX || sy > f.camera->viewH() + margin) continue;
+            Draw d;
+            d.model = mi;
+            d.parts = 1;
+            d.piece = shape.mesh;
+            d.cullReach = margin;
+            const float pitch = 0.73f * std::sin(p.roll) + settle * (render::fx::hashf(b.seed, 124 + i) - 0.5f) * 0.48f;
+            // The metal folds inward as it tears, revealing a different profile
+            // on each piece. Ruined sections slump into the sand as they cool.
+            Mat4 buckle = scaleY(scale);
+            buckle.m[4] = settle * (render::fx::hashf(b.seed, 151 + i) - 0.5f) * 0.8f;
+            buckle.m[8] = settle * (render::fx::hashf(b.seed, 115 + i) - 0.5f) * 0.67f;
+            buckle.m[0] = 1 - settle * (0.18f + 0.34f * render::fx::hashf(b.seed, 94 + i));
+            buckle.m[10] = 1 - settle * 0.2f;
+            d.bodyM = translate(p.x, y - 2.8f * fade, p.y) * yawM(facingAngle(b.facing) + p.spin) *
+                      pitchM(pitch) * rollM(p.roll) * buckle * translate(-pivot.x, -mid, -pivot.y);
+            d.shadowM = translate(p.x, gy + 0.6f, p.y);
+            d.plane[3] = gy;
+            for (int channel = 0; channel < 3; ++channel) d.house[channel] = float((c >> (channel * 8)) & 255) / 255;
+            d.wreck[0] = 0.12f + (0.42f + 0.27f * render::fx::hashf(b.seed, 135 + i)) *
+                                        render::fx::smooth01(0.6f, 2.4f, b.age);
+            d.wreck[1] = fade > 0 ? -fade : 0.81f * (1 - render::fx::smooth01(1, 7, b.age));
+            if (fade > 0.35f) d.alpha = 0.999f;
+            draws_.push_back(d);
+        }
+    }
+}
+
 void ModelRenderer::addWrecks(const ModelFrame& f) {
     const game::World& w = *f.world;
     for (Wrecks::Hulk& h : wrecks_->hulks()) {
         if (!h.used) continue;
         if (!h.posed) poseWreck(f, w, h, nullptr);  // (its unit is gone already)
-        const int mi = h.type >= 0 && h.type < int(unitModel_.size()) ? unitModel_[std::size_t(h.type)] : -1;
+        const int mi = unitModelFor(h.type, h.side);
         if (mi < 0 || mi >= int(gpu_.size()) || h.life <= 0) continue;
         if (f.shroudOn && w.inBounds(int(h.x) >> 5, int(h.y) >> 5) && (w.cell(int(h.x) >> 5, int(h.y) >> 5).shroud & 0xF) == 1) continue;
         const Wrecks::Pose p = Wrecks::pose(h);
@@ -4041,7 +4640,10 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
             const Draw& d = draws_[i];
             float sx = 0, sy = 0;
             if (f.camera->project(Vec3{d.bodyM.m[12], d.bodyM.m[13], d.bodyM.m[14]}, sx, sy))
-                viewSkip_[i] = sx < -d.cullReach || sx > float(f.camera->viewW()) + d.cullReach;
+                if (sx < -d.cullReach || sx > float(f.camera->viewW()) + d.cullReach) {
+                    const auto& g = gpu_[std::size_t(d.model)];
+                    viewSkip_[i] = !ModelBounds{g.radius, g.bottom, g.top}.intersects(f.viewProj * d.bodyM);
+                }
         }
     auto skipped = [&](const Draw& d) { return viewSkip_[std::size_t(&d - draws_.data())] != 0; };
     ModelVU vu;
@@ -4053,7 +4655,12 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
     fu.light[0] = f.ambient;
     fu.light[1] = f.diffuse;
     fu.light[2] = 1.0f / (f.ambient + f.diffuse * f.sun.y);
-    fu.light[3] = f.shroudOn ? 1.0f : 0.0f;  // (per draw below: 2 for flyers, Draw::air)
+    // The shader's shroud darkening samples f.shroud (alpha = darkness; a missing mask binds white_ = all dark). The
+    // Enhanced sheets (sheet_: infantry / machinery atlases) have no mask: the 2D map draws its own shroud over them, so
+    // only the CPU culling of f.shroudOn applies there (Enhanced vehicles were drawn black with the shroud on: owner
+    // report 2026-12-18).
+    const bool shroudShade = f.shroudOn && !sheet_;
+    fu.light[3] = shroudShade ? 1.0f : 0.0f;  // (per draw below: 2 for flyers, Draw::air)
     fu.fogColor[0] = f.fogColor[0];
     fu.fogColor[1] = f.fogColor[1];
     fu.fogColor[2] = f.fogColor[2];
@@ -4077,7 +4684,8 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
     auto pbr = [&](const GpuModel& g) { return g.pbrTex && g.nrmTex && f.shadowMap && pbrPipe_ && pbrOpaquePipe_; };
     auto clipTile = [&](const Draw& d, bool shadow) {
         const auto xy = sheet_->source(d.tile, shadow);
-        const SDL_Rect clip{xy.x + 1, xy.y + 1, sheet_->pitch - 2, sheet_->pitch - 2};
+        const int size = sheet_->pitch * d.tileCells;
+        const SDL_Rect clip{xy.x + 1, xy.y + 1, size - 2, size - 2};
         SDL_SetGPUScissor(pass, &clip);  // a clear texel between neighbours, also on unusual poses
     };
     const GpuModel* lastBoundModel = nullptr;
@@ -4111,6 +4719,7 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
     };
     // The parts drawn for a draw: the simplified version when it is small on screen.
     auto bodyOf = [&](const GpuModel& g, const Draw& d) -> const Range& {
+        if (d.piece.count) return d.piece;
         return d.lod ? g.lodBody : d.bodyPose >= 0 ? g.bodyPoses[std::size_t(d.bodyPose)] : g.body;
     };
     auto drawRange = [&](const Range& r, const Mat4& m, int palette, const float* unfold = nullptr, const float* drive = nullptr) {
@@ -4145,9 +4754,10 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
         drawRange(g.shadow, d.shadowM, -1);
     }
     // glTF models: the body + turret flattened onto the ground plane along the sun.
+    // An eye can see the shadow without seeing the body. The shared list
+    // already covers both eyes, including their projected shadows.
     bool projBound = false;
     for (const Draw& d : draws_) {
-        if (skipped(d)) continue;
         const GpuModel& g = gpu_[std::size_t(d.model)];
         if (!g.projectShadow || d.alpha < 1 || shadowMap) continue;
         if (!projBound) {
@@ -4169,10 +4779,10 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
             clipTile(d, true);
             // The same posed joints project onto the right half of the sheet.
             // Ignore the 3D ground separation bias and centre the shadow on its tile.
-            const float edge = sheet_->grid * render::InfantrySheet::span;
+            const float edge = sheet_->grid * sheet_->cellSpan;
             su.viewProj[5] = 0;
-            su.viewProj[12] += 1 - sheet_->offsetX() / edge;
-            su.viewProj[13] += 2 * ((render::InfantrySheet::foot - .5f) / sheet_->grid + sheet_->offsetY() / edge);
+            su.viewProj[12] += 1 - sheet_->offsetX(d.tileCells) / edge;
+            su.viewProj[13] += 2 * ((sheet_->pivot - .5f) / sheet_->grid + sheet_->offsetY(d.tileCells) / edge);
             su.sun[0] = -sheet_->castX;
             su.sun[1] = 1;
             su.sun[2] = -sheet_->groundZ(sheet_->castY);
@@ -4223,17 +4833,30 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
         fu.walkMode[0] = walkMode;
         std::memcpy(fu.walkMode + 1, d.build, sizeof d.build);
         std::memcpy(fu.gplane, d.plane, sizeof fu.gplane);
-        fu.light[3] = !f.shroudOn ? 0.0f : d.air ? 2.0f : 1.0f;
+        fu.light[3] = !shroudShade ? 0.0f : d.air ? 2.0f : 1.0f;
         fu.dust[0] = d.dustBand > 0 ? 1.0f / d.dustBand : 0.0f;
         fu.dust[1] = d.wreck[0] > 0 ? 0.25f : 1.0f;  // (a hulk: soot, hardly any sand yet)
         fu.dust[2] = d.wreck[0];  // vehicle wrecks: a hulk's char / embers (0, 0 = a live model)
         fu.dust[3] = d.wreck[1];
-        SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof fu);
         bind(g);
+        if (d.piece.count && d.build[2] < 0.f) {
+            // Same mesh, camera and lighting. Store the depths below the
+            // opening between the shaft bed and the lip, then restore the
+            // regular depth projection for the part above it.
+            if (auto below = factory::wellView(f.viewProj, f.eye.y, d.build[0])) {
+                std::memcpy(vu.viewProj, below->m, sizeof vu.viewProj);
+                SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof fu);
+                drawRange(d.piece, d.bodyM, d.palette);
+                std::memcpy(vu.viewProj, f.viewProj.m, sizeof vu.viewProj);
+            }
+            fu.walkMode[2] = -.01f;
+            fu.walkMode[3] = 0;
+        }
+        SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof fu);
         const bool houseOnTurret = g.houseOnTurret && d.turret;
         if (d.parts & 1) drawRange(bodyOf(g, d), d.bodyM, d.palette, d.unfold, d.drive);
         if (d.ghost) return;  // (flyer motion's faint wing: the wing triangles only)
-        if (d.parts & (houseOnTurret ? 2 : 1))
+        if (!d.piece.count && (d.parts & (houseOnTurret ? 2 : 1)))
             drawRange(d.lod ? g.lodHouse : g.house, houseOnTurret ? d.turretM : d.bodyM, houseOnTurret ? -1 : d.palette, d.unfold,
                       houseOnTurret ? nullptr : d.drive);
         if (d.turret && (d.parts & 2)) drawRange(d.lod ? g.lodTurret : g.turret, d.turretM, -1, d.unfold);
@@ -4271,27 +4894,74 @@ int ModelRenderer::draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, cons
         lastBoundModel = nullptr;
     };
     bool blendBound = !meshOpaquePipe_;
-    for (const Draw& d : draws_) {
-        if (skipped(d)) continue;
-        if (d.shadowOnly) continue;
-        const int group = drawGroup(d);
-        if (group > 0 && !blendBound) {
-            SDL_BindGPUGraphicsPipeline(pass, meshPipe_);
-            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-            SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-            bindPalette();
-            blendBound = true;
-            bound = meshPipe_;
-            lastBoundModel = nullptr;
+    // setSilhouettes: the own ground units (Draw::silhouette) wait until everything else is drawn (when the silhouette
+    // pipeline exists), then their hidden parts are painted flat (silPipe_), then they are drawn as usual over that.
+    const bool silPass = silPipe_ && std::any_of(draws_.begin(), draws_.end(), [](const Draw& d) { return d.silhouette; });
+    auto meshes = [&](bool silhouettes) {
+        for (const Draw& d : draws_) {
+            if (skipped(d)) continue;
+            if (d.shadowOnly) continue;
+            if (silPass && d.silhouette != silhouettes) continue;
+            const int group = drawGroup(d);
+            if (group > 0 && !blendBound) {
+                SDL_BindGPUGraphicsPipeline(pass, meshPipe_);
+                SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+                SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                bindPalette();
+                blendBound = true;
+                bound = meshPipe_;
+                lastBoundModel = nullptr;
+            }
+            if (anyPbr) {  // (Reimagined) switch between the plain and the PBR pipeline of the group
+                const bool p = pbr(gpu_[std::size_t(d.model)]);
+                use(group == 0 ? (p ? pbrOpaquePipe_ : meshOpaquePipe_) : (p ? pbrPipe_ : meshPipe_));
+            }
+            const bool walkBuilding = d.walkRef > 0 && d.walk[2] > 0;
+            walking |= walkBuilding;
+            stencilRef(d.walkRef > 0 && !walkBuilding ? d.walkRef : 0);
+            drawMesh(d, walkBuilding ? 1.0f : 0.0f);
         }
-        if (anyPbr) {  // (Reimagined) switch between the plain and the PBR pipeline of the group
-            const bool p = pbr(gpu_[std::size_t(d.model)]);
-            use(group == 0 ? (p ? pbrOpaquePipe_ : meshOpaquePipe_) : (p ? pbrPipe_ : meshPipe_));
+    };
+    meshes(false);
+    if (silPass) {
+        // The outline pass (silhouette_fs; owner 2026-12-18: a thin outline, not a flat shape): the model moved 12 px
+        // towards the eye (a hull sunk a little into the relief or behind a low ledge: no rim there), house colour
+        // brightened towards white so a dark colour still reads over a dark roof; outline ~1.5 px at 800 lines (grows
+        // with the render height) 90 % opaque, a faint fill inside.
+        const float outlinePx = std::clamp(1.5f * float(f.camera->viewH()) / 800.0f, 1.0f, 4.0f);
+        SDL_BindGPUGraphicsPipeline(pass, silPipe_);
+        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+        SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        bindPalette();
+        lastBoundModel = nullptr;
+        for (const Draw& d : draws_) {
+            if (!d.silhouette || skipped(d) || d.shadowOnly) continue;
+            const float px = d.bodyM.m[12], py = d.bodyM.m[13], pz = d.bodyM.m[14];
+            const float ex = f.eye.x - px, ey = f.eye.y - py, ez = f.eye.z - pz, el = std::sqrt(ex * ex + ey * ey + ez * ez);
+            const float k = el > 1e-3f ? 12.0f / el : 0.0f;
+            const Mat4 lift = translate(ex * k, ey * k + 1.0f, ez * k);
+            const GpuModel& g = gpu_[std::size_t(d.model)];
+            ModelFU su = fu;
+            for (int k = 0; k < 3; ++k) su.house[k] = 0.3f + 0.7f * d.house[k];
+            su.house[3] = outlinePx;
+            su.sunDir[3] = 0.12f;  // (front layers of body, turret and house parts overlap: ~15-20 % in all)
+            su.map[3] = 0.9f;
+            bind(g);
+            SDL_PushGPUFragmentUniformData(cmd, 0, &su, sizeof su);
+            if (d.parts & 1) drawRange(bodyOf(g, d), lift * d.bodyM, d.palette, d.unfold, d.drive);
+            if (d.parts & 1) drawRange(d.lod ? g.lodHouse : g.house, lift * d.bodyM, d.palette, d.unfold, d.drive);
+            if (d.turret && (d.parts & 2)) drawRange(d.lod ? g.lodTurret : g.turret, lift * d.turretM, -1, d.unfold);
         }
-        const bool walkBuilding = d.walkRef > 0 && d.walk[2] > 0;
-        walking |= walkBuilding;
-        stencilRef(d.walkRef > 0 && !walkBuilding ? d.walkRef : 0);
-        drawMesh(d, walkBuilding ? 1.0f : 0.0f);
+        // Back to the mesh pipelines for the units themselves (opaque first, as above; their groups are in order).
+        SDL_GPUGraphicsPipeline* p = meshOpaquePipe_ ? meshOpaquePipe_ : meshPipe_;
+        SDL_BindGPUGraphicsPipeline(pass, p);
+        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+        SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        bindPalette();
+        bound = p;
+        lastBoundModel = nullptr;
+        blendBound = !meshOpaquePipe_;
+        meshes(true);
     }
     // Then those parts, depth-tested as usual, except over the pixels where one of the building's
     // own units is the front-most surface: the unit stays drawn over them, from any camera angle,
@@ -4390,7 +5060,7 @@ int ModelRenderer::drawShadowDepth(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer
     };
     const bool cull = f.depthCull[0] <= f.depthCull[2];
     for (const Draw& d : draws_) {
-        if (d.alpha < 1 || (d.shadowOnly && !f.depthBias)) continue;  // (the camera's depth: no hidden flyers)
+        if (d.alpha < 1 || (d.shadowOnly && !f.depthBias)) continue;  // camera depth excludes shadow-only draws
         if (cull && (d.bodyM.m[12] < f.depthCull[0] || d.bodyM.m[12] > f.depthCull[2] || d.bodyM.m[14] < f.depthCull[1] ||
                      d.bodyM.m[14] > f.depthCull[3]))
             continue;
@@ -4399,9 +5069,9 @@ int ModelRenderer::drawShadowDepth(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer
         const Mat4 sq = squashAbove(d.plane[3], d.buildK) * translate(0, d.riseSink, 0), body = sq * d.bodyM, turret = sq * d.turretM;
         const bool houseOnTurret = g.houseOnTurret && d.turret;
         if (d.parts & 1)
-            drawRange(d.lod ? g.lodBody : d.bodyPose >= 0 ? g.bodyPoses[std::size_t(d.bodyPose)] : g.body, body, d.palette, d.unfold,
+            drawRange(d.piece.count ? d.piece : d.lod ? g.lodBody : d.bodyPose >= 0 ? g.bodyPoses[std::size_t(d.bodyPose)] : g.body, body, d.palette, d.unfold,
                       d.drive);
-        if (d.parts & (houseOnTurret ? 2 : 1))
+        if (!d.piece.count && (d.parts & (houseOnTurret ? 2 : 1)))
             drawRange(d.lod ? g.lodHouse : g.house, houseOnTurret ? turret : body, houseOnTurret ? -1 : d.palette, d.unfold,
                       houseOnTurret ? nullptr : d.drive);
         if (d.turret && (d.parts & 2)) drawRange(d.lod ? g.lodTurret : g.turret, turret, -1, d.unfold);

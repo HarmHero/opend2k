@@ -158,6 +158,13 @@ int World::addBullet(int side, int w, int delay, int firer, int srcX, int srcY, 
     b.index = idx;
     b.side = side & 7;
     b.firerIndex = firer & 0xffff;
+    if (veterancy_) {
+        if (const Unit* source = unit(b.side, b.firerIndex)) {
+            const auto bonus = veteranBonuses(*source);
+            b.damageBonus = static_cast<std::uint8_t>(bonus.damage);
+            b.rangeBonus = static_cast<std::uint8_t>(bonus.range);
+        }
+    }
     b.posX = (srcX & 0xffff) << 16;
     b.posY = (srcY & 0xffff) << 16;
     b.targetX = static_cast<std::uint16_t>(dstX);
@@ -183,7 +190,7 @@ int World::addBullet(int side, int w, int delay, int firer, int srcX, int srcY, 
         return d == 0 ? std::int32_t{0} : static_cast<std::int32_t>(static_cast<std::uint32_t>(n / d));
     };
     std::int32_t steps = wrapDiv(static_cast<std::uint32_t>(dist) << 16, speed);
-    if (wt.flags & kRangeLimited) steps = static_cast<std::int32_t>((wt.range << 16) / speed);
+    if (wt.flags & kRangeLimited) steps = static_cast<std::int32_t>((veterancy::reach(wt.range, b.rangeBonus) << 16) / speed);
     b.speed = speed;
     b.moveSteps = steps;
     if (dist == 0) {
@@ -251,15 +258,15 @@ bool World::updateBullet(Bullet& b) {
     {
         const int bx = px16(b.posX), by = px16(b.posY);
         if ((b.flags & kStopsAtWalls) && (cell(div32(bx), div32(by)).flags & kWall)) {
-            damageTiles(bx, by, b.posZ, b.type, b.side, firer, deviate);
+            damageTiles(bx, by, b.posZ, b.type, b.side, firer, deviate, b.damageBonus);
             impact(bx, by, b.posZ);
             return false;
         }
         if (b.flags & kRangeLimited) {
             // Second half of the flight: damage every tick along the way (flamethrower).
-            const std::uint32_t total = wt.projectileSpeed ? (wt.range << 16) / wt.projectileSpeed : 0;
+            const std::uint32_t total = wt.projectileSpeed ? (veterancy::reach(wt.range, b.rangeBonus) << 16) / wt.projectileSpeed : 0;
             if (static_cast<std::uint32_t>(b.moveSteps) << 1 < total)
-                damageTiles(bx, by, b.posZ, b.type, b.side, firer, false);
+                damageTiles(bx, by, b.posZ, b.type, b.side, firer, false, b.damageBonus);
         }
         if (b.flags & kTrail) addExplosion(b.side, static_cast<std::uint8_t>(wt.trailExplosion), bx, px16(b.posY), b.posZ);
     }
@@ -320,7 +327,7 @@ bool World::updateBullet(Bullet& b) {
             if (block(txFix) != block(b.posX)) return true;
             if (block(tyFix) != block(b.posY)) return true;
         }
-        damageTiles(px16(b.posX), px16(b.posY), b.posZ, b.type, b.side, firer, deviate);
+        damageTiles(px16(b.posX), px16(b.posY), b.posZ, b.type, b.side, firer, deviate, b.damageBonus);
         impact(px16(b.posX), px16(b.posY), b.posZ);
         return false;
     }
@@ -373,7 +380,7 @@ bool World::updateBullet(Bullet& b) {
             updateSpiceInRegion(cx - 1, cy - 1, cx + 2, cy + 2);
         }
     }
-    if ((tx >> 5) < width_ && (ty >> 5) < height_) damageTiles(tx, ty, b.posZ, b.type, b.side, firer, deviate);
+    if ((tx >> 5) < width_ && (ty >> 5) < height_) damageTiles(tx, ty, b.posZ, b.type, b.side, firer, deviate, b.damageBonus);
     // Quirk: the impact explosion's height argument is PosZ >> 16 stored as 16.16 (~0 px).
     impact(tx, ty, px16(b.posZ));
     return false;

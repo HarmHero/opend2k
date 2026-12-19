@@ -46,6 +46,9 @@ public:
     static std::unique_ptr<TtfFont> makeRegular(SDL_Renderer* r);
 
 private:
+    // decode() plus readable stand-ins for typographic symbols neither the font nor the Chinese fallback has (the
+    // release notes' "→" read "?" in the launcher on Windows): → "->", — "-", “ ” '"', … "...", • "*", ...
+    std::vector<std::uint32_t> codepoints(std::string_view s) const;
     struct Glyph {
         int x = 0, y = 0, w = 0, h = 0;  // atlas rectangle
         float xoff = 0, yoff = 0;        // offset from the pen on the baseline

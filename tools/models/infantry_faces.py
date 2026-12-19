@@ -553,9 +553,22 @@ def cap(suit):
     if suit.stealth:
         suit.loft(.41, [(-.42, 0, -.517, 1.362, 1.053), (.67, 0, -.471, 1.364, 1.029),
                         (1.96, 0, -.45, 1.297, 1.106)], n=16)
-    suit.loft(color, [(1.759, 0, -.055, 1.275, 1.55), (2.061, 0, -.046, 1.326, 1.623),
-                      (2.598, .047, -.065, 1.061, 1.334), (2.93, .108, -.132, .784, .918),
-                      (3.054, .081, -.084, .473, .571)], n=16)
+    crown = [(1.759, 0, -.055, 1.275, 1.55), (2.061, 0, -.046, 1.326, 1.623),
+             (2.598, .047, -.065, 1.061, 1.334), (2.93, .108, -.132, .784, .918),
+             (3.054, .081, -.084, .473, .571)]
+    if suit.tech:
+        # Use the panels of the cap itself for the stripe, so it follows
+        # the crown exactly even in profile. Two gores meet at the button.
+        from infantry_kit import loft_mesh
+        pts, faces = loft_mesh("z", crown, 24)
+        stripe = [len(f) == 4 and f[0] % 12 in (5, 6) for f in faces]
+        for team, mat in ((True, .89), (False, "canvas")):
+            panels = [f for f, coloured in zip(faces, stripe) if coloured == team]
+            used = sorted({i for f in panels for i in f})
+            remap = {i: k for k, i in enumerate(used)}
+            suit.put(mat, mesh=(pts[used], [tuple(remap[i] for i in f) for f in panels]))
+    else:
+        suit.loft(color, crown, n=16)
     suit.loft("leather" if suit.key == "GRENADIER" else "weave",
               [(1.75, 0, -.015, 1.313, 1.592), (1.921, 0, -.015, 1.339, 1.645)], n=16)
     if scout or suit.stealth:
@@ -566,15 +579,16 @@ def cap(suit):
         suit.faceplate("chalk" if suit.tech else "ochre", (0, 1.536, 2.187), (.39, .142, .25), rx=24)
         suit.box(color, (.025, 1.621, 2.185), (.058, .042, .242), rx=24)
         if suit.tech:
-            suit.box("chalk", (0, -1.584, 2.11), (.591, .094, .231), rx=-11)
-        # Pressed cloth panel seams run into the covered crown button.
-        seam = .79 if suit.tech else "leather"
-        for s in (-1, 1):
-            curve = [(.864*s, 1.143, 1.939), (.916*s, 1.116, 2.075), (.768*s, .907, 2.593),
-                     (.582*s, .61, 2.912), (.086, -.036, 3.062)]
-            for a, b in zip(curve, curve[1:]):
-                suit.tube(seam, a, b, .036)
-        suit.loft(seam, [(3.013, .081, -.084, .205, .192), (3.119, .081, -.084, .159, .156)], n=10)
+            suit.box("chalk", (0, -1.669, 2.08), (.39, .094, .145), rx=-11)
+        else:
+            # Pressed cloth panel seams run into the covered crown button.
+            for s in (-1, 1):
+                curve = [(.864*s, 1.143, 1.939), (.916*s, 1.116, 2.075), (.768*s, .907, 2.593),
+                         (.582*s, .61, 2.912), (.086, -.036, 3.062)]
+                for a, b in zip(curve, curve[1:]):
+                    suit.tube("leather", a, b, .036)
+        suit.loft(.79 if suit.tech else "leather", [(3.013, .081, -.084, .205, .192),
+                                                   (3.119, .081, -.084, .159, .156)], n=10)
     comms(suit, "leather" if scout else "ceramic")
 
 
@@ -649,7 +663,7 @@ def collar(suit):
     else:
         bright = suit.key in ("LIGHT_INF", "GRENADIER", "THUMPER")
         cloth = ("drill" if suit.key == "LIGHT_INF" else "webbing" if bright else
-                 .53 if suit.stealth else "weave")
+                 "canvas" if suit.tech else .53 if suit.stealth else "weave")
         drape(suit, [
             ("binding" if bright else "seal",
              [(5.057, 1.672, 1.672, -.071), (5.224, 1.84, 1.923, -.104),

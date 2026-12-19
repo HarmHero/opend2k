@@ -21,6 +21,9 @@ namespace d2k::platform::http {
 struct Request {
     std::string url;
     std::int64_t resumeFrom = 0;  // > 0: "Range: bytes=N-" (the response says whether it was honoured)
+    // >= 0: "Range: bytes=resumeFrom-rangeEnd" (inclusive; incremental updates fetch parts of a zip).
+    // A backend that cannot send it (Android) asks for "N-": the caller stops reading once it has its bytes.
+    std::int64_t rangeEnd = -1;
     int connectTimeoutSec = 20;
     int stallTimeoutSec = 60;     // abort when no byte arrives for this long
 };

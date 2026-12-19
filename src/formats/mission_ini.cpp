@@ -92,6 +92,7 @@ MissionIni parseMissionIni(const IniFile& ini) {
     m.textUib = iniGet(ini, "Basic", "TextUib");
     m.textUibBriefingKey = iniGet(ini, "Basic", "TextUibBriefingKey");
     m.briefing = iniGet(ini, "Basic", "Briefing");
+    m.coopBriefing = iniGet(ini, "Basic", "CoopBriefing");
     m.baseMap = iniGet(ini, "Basic", "BaseMap");
     m.campaignFolder = iniGet(ini, "Data", "CampaignFolder");
     m.modsFolder = iniGet(ini, "Data", "ModsFolder");
@@ -154,7 +155,7 @@ IniFile mergeLocalizedIni(const IniFile& baseIn, const IniFile& overlayIn) {
         for (const auto& [k, v] : it->second) {
             if (v.empty()) continue;
             const auto key = lower(k);
-            if (std::string_view(name) == "basic" && key != "name" && key != "briefing") continue;
+            if (std::string_view(name) == "basic" && key != "name" && key != "briefing" && key != "coopbriefing") continue;
             bool done = false;
             for (auto& [bk, bv] : dst)
                 if (lower(bk) == key) {
@@ -201,6 +202,12 @@ std::string missionBriefingText(const std::string& raw) {
 
 std::string missionBriefingUtf8(const MissionIni& mission) {
     const auto text = missionBriefingText(lang::expandUibBreaks(mission.briefing, mission.codepage));
+    return lang::sourceToUtf8(text, mission.codepage);
+}
+
+std::string missionCoopBriefingUtf8(const MissionIni& mission) {
+    if (mission.coopBriefing.empty()) return {};
+    const auto text = missionBriefingText(lang::expandUibBreaks(mission.coopBriefing, mission.codepage));
     return lang::sourceToUtf8(text, mission.codepage);
 }
 

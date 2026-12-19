@@ -7,6 +7,7 @@
 #include "formats/zip_reader.hpp"
 #include "platform/app_update.hpp"
 #include "platform/http_client.hpp"
+#include "platform/pack_update.hpp"
 #include "platform/language.hpp"
 #include "formats/language.hpp"
 #include "render/art_pack.hpp"
@@ -335,17 +336,160 @@ bool ArtPackDownloader::installItem(const formats::ArtPackManifest& m) {
         fail(State::Failed, "not enough free disk space (needs about " + formatBytes(m.size * 2) + ")");
         return false;
     }
+    // 0.0.7+: the per-file list, for an incremental update (and saved with any install, so the next update need not
+    // hash every file). Optional: without it (an older manifest, a network hiccup) the whole zip is used.
+    formats::FileList list;
+    const bool haveList = !m.fileListUrl.empty() && fetchFileList(m, list);
+    if (haveList) {
+        const Delta d = tryDelta(m, &list);
+        if (d == Delta::Failed) return false;
+        if (d == Delta::Done) {
+            fs::remove(dl, ec);  // only when empty
+            render::ArtPack::invalidate();
+            if (formats::aiVoicesSet(m.install)) noteAiVoicesChanged();
+            SDL_Log("Art pack %s %s updated in %s (changed files only)", m.name.c_str(), m.version.c_str(), installDir(m).c_str());
+            return true;
+        }
+    }
     // Same name for the same file: an interrupted download of this very zip resumes.
     const std::string part = (dl / (m.name + "-" + m.sha256.substr(0, 16) + ".zip.part")).string();
     if (!downloadZip(m, part)) return false;
     if (!verify(m, part)) return false;
     if (!install(m, part)) return false;
+    if (haveList) packupdate::writeInstalledList(installDir(m), list);
     fs::remove(part, ec);
     fs::remove(dl, ec);  // only when empty
     render::ArtPack::invalidate();
     if (formats::aiVoicesSet(m.install)) noteAiVoicesChanged();
     SDL_Log("Art pack %s %s installed in %s", m.name.c_str(), m.version.c_str(), installDir(m).c_str());
     return true;
+}
+
+bool ArtPackDownloader::fetchFileList(const formats::ArtPackManifest& m, formats::FileList& out) {
+    std::string body;
+    const http::Response r = http::getText(m.fileListUrl, body, 64u << 20, cancel_);
+    std::string err;
+    if (!r.ok) err = r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error;
+    else if (!m.fileListSha256.empty() && formats::Sha256::hex(body.data(), body.size()) != m.fileListSha256) err = "checksum mismatch";
+    else if (!formats::parseFileList(body, out, err)) err = "bad list: " + err;
+    else if (out.archiveSha256 != m.sha256 || (out.archiveSize && out.archiveSize != m.size)) err = "the list belongs to another zip";
+    if (!err.empty()) {
+        SDL_Log("Art pack %s: file list %s not used (%s): the whole zip is downloaded", m.name.c_str(), m.fileListUrl.c_str(), err.c_str());
+        return false;
+    }
+    return true;
+}
+
+ArtPackDownloader::Delta ArtPackDownloader::tryDelta(const formats::ArtPackManifest& m, const formats::FileList* list) {
+    if (!list || m.urls.empty()) return Delta::Fallback;
+    const std::string dest = installDir(m);
+    std::error_code ec;
+    if (dest.empty() || !fs::is_directory(fs::path(dest), ec)) return Delta::Fallback;  // nothing installed: the whole zip
+    // The copy the game uses must be this one (not a development checkout's artpacks/ found first).
+    const InstalledArtPack inst = installed(m);
+    if (!inst.installed || fs::weakly_canonical(fs::path(inst.root), ec) != fs::weakly_canonical(fs::path(dest), ec)) return Delta::Fallback;
+    if (!m.isExtra && !fs::exists(fs::path(dest) / "pack.ini", ec)) return Delta::Fallback;
+    const std::vector<std::string> keepNames{"installed.ini", "artpack-manifest.json", packupdate::kInstalledList};
+    {
+        std::lock_guard l(m_);
+        st_.state = State::Verifying;  // ("Checking the download...": the installed files are compared)
+        st_.error.clear();
+        st_.done = 0;
+        st_.total = 0;
+    }
+    formats::FileList cached;
+    const bool haveCached = packupdate::readInstalledList(dest, cached);
+    formats::LocalFiles have;
+    std::string err;
+    auto progress = [this](std::uint64_t done, std::uint64_t total) {
+        std::lock_guard l(m_);
+        st_.done = done;
+        st_.total = total;
+        return !cancel_.load();
+    };
+    if (!packupdate::scanTree(dest, haveCached ? &cached : nullptr, keepNames, have, progress, err)) {
+        if (cancel_.load()) {
+            fail(State::Cancelled, "cancelled");
+            return Delta::Failed;
+        }
+        SDL_Log("Art pack %s: cannot compare the installed files (%s): the whole zip is downloaded", m.name.c_str(), err.c_str());
+        return Delta::Fallback;
+    }
+    const formats::UpdatePlan plan = formats::planUpdate(*list, have, keepNames);
+    const auto ranges = formats::coalesceRanges(*list, plan.fetch);
+    if (!plan.upToDate() && !formats::deltaWorthwhile(plan, ranges, m.size)) {
+        SDL_Log("Art pack %s: %zu changed files (%s of %s): the whole zip is downloaded", m.name.c_str(), plan.fetch.size(),
+                formatBytes(formats::rangeBytes(ranges)).c_str(), formatBytes(m.size).c_str());
+        return Delta::Fallback;
+    }
+    SDL_Log("Art pack %s: %zu new / changed files (%s in %zu requests), %zu unchanged, %zu to remove", m.name.c_str(), plan.fetch.size(),
+            formatBytes(formats::rangeBytes(ranges)).c_str(), ranges.size(), plan.keep.size(), plan.remove.size());
+    if (const fs::space_info sp = fs::space(fs::path(dest), ec); !ec && sp.available < formats::rangeBytes(ranges) * 2 + (64ull << 20)) {
+        fail(State::Failed, "not enough free disk space (needs about " + formatBytes(formats::rangeBytes(ranges) * 2) + ")");
+        return Delta::Failed;
+    }
+    // Staged by content (sha256): an interrupted update keeps what it fetched.
+    const fs::path staging = fs::path(render::ArtPack::userDir()) / ".download" / (m.name + "-delta-" + m.sha256.substr(0, 16));
+    if (!plan.fetch.empty()) {
+        const std::uint64_t pending = packupdate::pendingBytes(*list, plan.fetch, staging.string());
+        {
+            std::lock_guard l(m_);
+            st_.state = State::Downloading;
+            st_.done = 0;
+            st_.total = pending;
+            st_.bytesPerSec = 0;
+        }
+        speedT0_ = nowSec();
+        auto dlProgress = [this](std::uint64_t done, std::uint64_t total) {
+            const double t = nowSec();
+            std::lock_guard l(m_);
+            st_.done = done;
+            st_.total = total;
+            if (t - speedT0_ > 0.5) st_.bytesPerSec = double(done) / (t - speedT0_);
+            return !cancel_.load();
+        };
+        packupdate::FetchStatus fs_ = packupdate::FetchStatus::Failed;
+        for (const std::string& url : m.urls) {
+            fs_ = packupdate::fetchFiles(*list, plan.fetch, packupdate::httpFetcher(url, cancel_), staging.string(), dlProgress, err);
+            if (fs_ == packupdate::FetchStatus::Ok || fs_ == packupdate::FetchStatus::Cancelled) break;
+            SDL_Log("Art pack %s: changed files from %s: %s", m.name.c_str(), url.c_str(), err.c_str());
+            if (fs_ == packupdate::FetchStatus::NoRanges) break;
+        }
+        if (fs_ == packupdate::FetchStatus::Cancelled || cancel_.load()) {
+            fail(State::Cancelled, "cancelled");
+            return Delta::Failed;
+        }
+        if (fs_ == packupdate::FetchStatus::NoRanges) return Delta::Fallback;
+        if (fs_ != packupdate::FetchStatus::Ok) {
+            fail(State::Failed, err.empty() ? std::string("download failed") : err);
+            return Delta::Failed;
+        }
+    }
+    std::string raw;
+    {
+        std::lock_guard l(m_);
+        raw = rawManifest_;
+        st_.state = State::Installing;
+        st_.done = 0;
+        st_.total = 0;
+    }
+    if (foreignVoiceSet(m, dest)) {
+        fail(State::Failed, kForeignVoiceSet + dest + " - move it away first");
+        return Delta::Failed;
+    }
+    if (!packupdate::applyInPlace(dest, *list, plan, staging.string(), err)) {
+        fail(State::Failed, "cannot update the installed pack (a file in use? antivirus?): " + err);
+        return Delta::Failed;
+    }
+    {
+        std::ofstream o(fs::path(dest) / "installed.ini");
+        o << "; written by the OpenD2K art pack download (platform/artpack_download.cpp)\n"
+          << "name=" << m.name << "\nversion=" << m.version << "\nsha256=" << m.sha256 << "\nlicence=" << m.licence << "\n";
+    }
+    if (!raw.empty()) std::ofstream(fs::path(dest) / "artpack-manifest.json", std::ios::binary) << raw;
+    packupdate::writeInstalledList(dest, *list);
+    fs::remove_all(staging, ec);
+    return Delta::Done;
 }
 
 bool ArtPackDownloader::downloadZip(const formats::ArtPackManifest& m, const std::string& part) {

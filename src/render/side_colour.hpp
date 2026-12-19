@@ -17,7 +17,7 @@ inline int sideColour(const game::World& w, int side) {
     if (side < 0 || side >= int(w.sides().size())) return 0;
     // A free colour (multiplayer lobby picker): its own table row, filled by fillCustomColours at the game start.
     if (w.customColour(side) >= 0) return formats::kCustomColourRow + side;
-    const int c = w.playerColor(side);  // -1 outside a skirmish (and for its sides 6, 7)
+    const int c = w.playerColor(side);  // -1 outside a skirmish
     return c >= 0 && c < 8 ? c : int(w.sides()[std::size_t(side)].house);
 }
 

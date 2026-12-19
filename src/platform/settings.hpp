@@ -9,7 +9,9 @@
 #include <array>
 #include <cstdint>
 #include <iosfwd>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace d2k::platform {
@@ -26,6 +28,14 @@ struct Settings {
     // iPad (platform_info.hpp kTouchPlatform): Enhanced by default, the UI scaled up for touch.
     Graphics graphics = kDevicePlatform ? Graphics::Enhanced : Graphics::Original;
     bool enhanced() const { return graphics != Graphics::Original; }
+    // Menu style is a personal preference. Presets only change its effective
+    // value when the player chose to follow the battlefield.
+    enum class MenuStyle { Auto, Enhanced, Original };
+    MenuStyle menuStyle = MenuStyle::Auto;
+    bool enhancedMenus() const { return menuStyle == MenuStyle::Auto ? enhanced() : menuStyle == MenuStyle::Enhanced; }
+    static MenuStyle parseMenuStyle(const std::string& v) {
+        return v == "original" ? MenuStyle::Original : v == "enhanced" ? MenuStyle::Enhanced : MenuStyle::Auto;
+    }
     bool threeD() const { return graphics == Graphics::ThreeD; }
     static const char* graphicsName(Graphics g) {
         return g == Graphics::ThreeD ? "3d" : g == Graphics::Enhanced ? "enhanced" : "original";
@@ -175,6 +185,9 @@ struct Settings {
     // stays as a charred hulk for the same few seconds, then fades (render/effects_hulks.cpp).
     // Off = the vehicle vanishes in its explosion as before. settings.ini "vehicleWrecks" on|off.
     bool vehicleWrecks = true;
+    // 3D with Modern effects. The breach, lift and dive are local to the renderer
+    // and independent of the "Worms eat thumpers" game rule and graphics presets.
+    bool epicSandworm = true;
     // Headlights (not original; Enhanced 2D with Modern effects and Reimagined 3D; docs/3d-mode.md "Headlight beams"):
     // Warm = the warm cones on the ground in front of the vehicles (the look before 2026-11-27, owner's choice:
     // the default), Natural = soft cool-white beams with light shafts in the air and white-hot lamps. Both start at
@@ -247,6 +260,41 @@ struct Settings {
     // most one every 8 s, of limited brightness; never a flicker. Off for anyone who would rather have no flashes at
     // all. Render only. settings.ini "stormLightning" on|off.
     bool stormLightning = true;
+    // 0.0.7 map drawing (not original; Enhanced 2D and 3D, render only, not part of a preset; docs/enhanced-graphics.md
+    // "Map readability"). Graphics: Original never draws any of them.
+    // Own units hidden behind a building (2D: a building drawn over them; 3D: any nearer surface) show through it as a
+    // thin outline in the house colour with a faint fill (Random Bystander, TAK02, Discord; the flat shape before it looked
+    // like a blob, owner 2026-12-18). settings.ini "unitSilhouettes" on|off.
+    bool unitSilhouettes = false;  // off by default (owner 2026-12-18)
+    // Decoration props (docs/decoration-props.md; owner 2026-11-30, TAK02): Enhanced / 3D draw our own props (wrecks,
+    // bones, ruins) where the original tiles paint them, over a clean ground; off = the painted tiles. Original
+    // graphics always keeps the tiles. Render only. settings.ini "decorProps" on|off.
+    bool decorProps = true;
+    // Bold selection marks: thicker corner brackets with a dark outline and an outlined health bar (CTLN7, Discord:
+    // the thin marks blended into the ground). Off = the thin marks of 0.0.6. settings.ini "boldSelection" on|off.
+    bool boldSelection = true;
+    // A soft ring on the ground under every visible soldier, in the house colour, so small infantry stand out against
+    // dark ground (Module, Discord). settings.ini "infantryHalo" on|off.
+    bool infantryHalo = true;
+    // A health bar over a sandworm on a visible cell (MrChaser, strategyfun; ROADMAP 0.0.7). settings.ini "wormHealthBar".
+    bool wormHealthBar = false;
+    // The name of the unit under the pointer as a tooltip, as buildings already have (DaveKing12345, GitHub #96).
+    // settings.ini "unitNames" on|off.
+    bool unitNames = true;
+    // Which version of the OpenD2K models (owner 2026-12-18; TAK02, Nixon, Discord asked for the lighter soldiers):
+    // Latest = the art packs' current models; Previous = the optional pack models-previous over them (the factories,
+    // repair pad and vehicles of 0.0.6 and the soldiers of 0.0.5: lighter), in both 3D presets and the Enhanced 2D
+    // live models (docs/3d-models.md "Previous models"). Without that pack Previous changes nothing.
+    // settings.ini "modelVersion" latest|previous; the 0.0.7 test key "lowPolySoldiers=on" reads as Previous.
+    enum class ModelVersion { Latest, Previous };
+    ModelVersion modelVersion = ModelVersion::Latest;
+    static const char* modelVersionName(ModelVersion v) { return v == ModelVersion::Previous ? "previous" : "latest"; }
+    static ModelVersion modelVersionFrom(const std::string& v) {
+        return v == "previous" || v == "on" || v == "1" ? ModelVersion::Previous : ModelVersion::Latest;
+    }
+    // A soft dark fade over the outermost cells of the map instead of a hard cut (Nixon, Discord; the PS1 version's
+    // vignette). settings.ini "softMapEdge" on|off.
+    bool softMapEdge = true;
     // Enhanced only: when health bars are drawn (settings.ini "healthBars"). Buildings follow the
     // setting; units show theirs when selected, or always with Always.
     // Enhanced only (not original): the right-hand panel's background drawn translucent over the
@@ -254,6 +302,72 @@ struct Settings {
     // buttons stay opaque). --panel-transparency off|light|medium.
     enum class PanelTransparency { Off, Light, Medium };
     PanelTransparency panelTransparency = PanelTransparency::Off;
+    // Shared queues already have a sidebar. Auto keeps the ground beside the
+    // producer clear for rally and movement unless queues are independent.
+    enum class ProductionPopup { Auto, Off, On };
+    // Default On for a new player (owner and Astra, 0.0.7); an existing settings.ini without the key keeps Auto
+    // (Settings::read).
+    ProductionPopup productionMenu = ProductionPopup::On;
+    bool showProductionMenu(bool independent) const {
+        return fieldOrders() || productionMenu == ProductionPopup::On ||
+               (productionMenu == ProductionPopup::Auto && independent);
+    }
+    void setProductionMenu(std::string_view value) {
+        if (value == "on" || value == "1" || value == "true") productionMenu = ProductionPopup::On;
+        else if (value == "off" || value == "0" || value == "false") productionMenu = ProductionPopup::Off;
+        else if (value == "auto") productionMenu = ProductionPopup::Auto;
+    }
+    // Personal, preserved across presets. Field keeps the radar and shortcuts
+    // and moves the order grid to the selected building.
+    enum class SidebarLayout { Full, Compact, Field, Columns };
+    // Field orders is a new player's layout (owner and Astra, 0.0.7: Enhanced / 3D; Original never shows it, as
+    // fieldOrders() needs enhanced()). An existing settings.ini without the key keeps Full (Settings::read).
+    SidebarLayout sidebarLayout = SidebarLayout::Field;
+    bool compactSidebar() const { return sidebarLayout != SidebarLayout::Full; }
+    bool fieldOrders() const { return sidebarLayout == SidebarLayout::Field && enhanced() && desktopSidebar(); }
+    bool productionColumns() const { return sidebarLayout == SidebarLayout::Columns && enhanced() && desktopSidebar(); }
+    const char* sidebarLayoutName() const {
+        if (sidebarLayout == SidebarLayout::Columns) return "columns";
+        return sidebarLayout == SidebarLayout::Field ? "field" : sidebarLayout == SidebarLayout::Compact ? "compact" : "full";
+    }
+    void setSidebarLayout(const std::string& v) {
+        if (v == "columns") sidebarLayout = SidebarLayout::Columns;
+        else if (v == "field") sidebarLayout = SidebarLayout::Field;
+        else if (v == "compact") sidebarLayout = SidebarLayout::Compact;
+        else if (v == "full") sidebarLayout = SidebarLayout::Full;
+    }
+    // Field orders only. The development preview can override the saved
+    // location until the player explicitly chooses one in the options.
+    enum class ProducerDock { Off, Services, Credits };
+    // Quick orders: Below radar for a new player (0.0.7); an existing settings.ini without the key keeps Off.
+    ProducerDock producerDock = ProducerDock::Services;
+    // The one-time hint of the first game with Field orders (settings.ini "fieldOrdersHintShown").
+    bool fieldOrdersHintShown = false;
+    std::optional<ProducerDock> previewProducerDock;
+    static std::optional<ProducerDock> parseProducerDock(const std::string& value) {
+        if (value == "off") return ProducerDock::Off;
+        if (value == "services") return ProducerDock::Services;
+        if (value == "credits") return ProducerDock::Credits;
+        return std::nullopt;
+    }
+    void setProducerDock(const std::string& value) {
+        if (auto dock = parseProducerDock(value)) {
+            producerDock = *dock;
+            previewProducerDock.reset();
+        }
+    }
+    const char* producerDockName() const {
+        if (producerDock == ProducerDock::Services) return "services";
+        return producerDock == ProducerDock::Credits ? "credits" : "off";
+    }
+    ProducerDock selectedProducerDock() const { return previewProducerDock.value_or(producerDock); }
+    ProducerDock activeProducerDock() const { return fieldOrders() ? selectedProducerDock() : ProducerDock::Off; }
+    // The compact layout starts translucent. Remember each layout's own setting
+    // so choosing the narrow panel never changes the desktop or touch sidebar.
+    PanelTransparency compactTransparency = PanelTransparency::Medium;
+    PanelTransparency& activePanel() { return compactSidebar() && desktopSidebar() ? compactTransparency : panelTransparency; }
+    PanelTransparency activePanel() const { return compactSidebar() && desktopSidebar() ? compactTransparency : panelTransparency; }
+    bool detailedMinimap = true;  // Personal rendering choice, Enhanced and 3D only.
     static const char* panelTransparencyName(PanelTransparency v) {
         return v == PanelTransparency::Medium ? "medium" : v == PanelTransparency::Light ? "light" : "off";
     }
@@ -553,9 +667,8 @@ struct Settings {
     // Modern = left click selects, right click orders.
     enum class Controls { Original, Modern };
     Controls controls = Controls::Original;
-    // The one-time "Choose your controls" question (Menu::drawControlsPrompt; Slon, Discord, 2026-12-10) was answered, or
-    // the player set Mouse controls in Options - "controlsChosen". false only for a new player (no settings.ini); the
-    // struct default (one-frame runs) and any existing settings.ini (they all carry "controls=") count as chosen.
+    // A new installation follows the chosen preset until the player chooses
+    // controls or leaves Setup. Existing settings keep the player's choice.
     bool controlsChosen = true;
     bool smoothMotion = true;
     // Frame-time overlay (fps, frame / CPU ms; App::drawPerfOverlay). iPad: four-finger tap;
@@ -585,8 +698,8 @@ struct Settings {
     // built-in upscaled art (not a pack), panel transparency off (docs/ios.md "Performance").
     void applyLiteProfile();
     // Unit production clicks (not original; re/notes/economy.md §10): Original = the original's
-    // pick / hold / cancel; Extended = counted queues (left +1, Shift+left +10, right = infinite /
-    // cancel, Ctrl+right = one fewer). settings.ini "productionQueue" (original|extended).
+    // pick / hold / cancel. Extended adds counts and repeating turns (Alt+left),
+    // right cancels the type, Ctrl+right removes one. settings.ini "productionQueue" (original|extended).
     enum class ProductionQueue { Original, Extended };
     ProductionQueue productionQueue = ProductionQueue::Extended;
     bool extendedQueue() const { return productionQueue == ProductionQueue::Extended; }
@@ -602,6 +715,9 @@ struct Settings {
     // controls Alt+left click / Modern controls right click on the ground sets its rally point.
     // settings.ini "rallyPoints".
     bool rallyPoints = true;
+    // settings.ini "editorAiAssistant": the map editor's live link for AI assistants (docs/editor-mcp.md): while the
+    // editor is open the game listens on 127.0.0.1 and shows a pairing code. Off by default (owner 2026-12-19).
+    bool editorAiAssistant = false;
     // Attack-move (not original; game/attack_move.cpp): hold A and click the ground (Original
     // controls: left click; Modern: right click, or A then a click) - the selected units walk there
     // and fight what they meet. On in the Enhanced / 3D presets, off in Original (not part of the
@@ -671,6 +787,11 @@ struct Settings {
     // Independent opt-in. Graphics changes never change the rule of a running game.
     bool infantryTurns = false;
     bool newGameInfantryTurns() const { return graphics != Graphics::Original && infantryTurns; }
+    // Optional game rule. Retain the preference across graphics changes,
+    // suppress it for a new Original game and respect saves and the host.
+    bool factoryQueues = false;  // new games, independent of graphics and Extended queue
+    bool veterancy = false;
+    bool newGameVeterancy() const { return graphics != Graphics::Original && veterancy; }
     // "Starport: retry blocked deliveries" (PR #44) and "Build on the top row of the map" (issue #28): per-game rules
     // like modernMovement (GameStart / SaveMeta / mp_rules). On in the Enhanced / 3D presets, off in Original.
     // settings.ini "starportRetry" / "buildTopRow" (0|1).
@@ -712,6 +833,31 @@ struct Settings {
     // per-game rule (GameStart / SaveMeta / mp_rules::kFreeHarvester); on in the Enhanced / 3D presets, off in
     // Original. settings.ini "freeHarvester".
     bool freeHarvester = false;
+    // "Concrete" (Slon, Discord, ROADMAP 0.0.7; first "Building decay", completed by the owner 2026-12-19; game
+    // World::noBuildingDecay): Original / Not needed - buildings start at full health without concrete, never decay, and
+    // concrete is neither offered nor laid automatically. "Firing on the move" (Slon; World::fireOnTheMove): Original / On -
+    // turreted vehicles fire while driving. Per-game rules (GameStart / SaveMeta / mp_rules::kNoBuildingDecay /
+    // kFireOnTheMove); Original in every preset (no preset turns them on). settings.ini "noBuildingDecay",
+    // "fireOnTheMove".
+    bool noBuildingDecay = false;
+    bool fireOnTheMove = false;
+    // 0.0.7 per-game rules (GameStart / SaveMeta / mp_rules), Original in every preset (no preset changes them):
+    // "Build speed" (DaveKing12345, GitHub #86; World::buildSpeedPercent): 100 Original / 150 / 200 / 300 percent.
+    // "Multiplayer-only units" (DaveKing12345, GitHub #88; World::noMpOnlyUnits): On (Original) / Off.
+    // "Idle harvesters" (MrChaser and strategyfun, YouTube; World::idleHarvesters): Original / Back to work.
+    // "Start positions" (Pirate667, Discord; SkirmishSetup::sharedStarts): Original / Shared (skirmish setup).
+    // settings.ini "buildSpeed", "noMpOnlyUnits", "idleHarvesters", "sharedStarts".
+    int buildSpeed = 100;
+    bool noMpOnlyUnits = false;
+    bool idleHarvesters = false;
+    bool sharedStarts = false;
+    // "Building placement" (disorderforever-cmd, GitHub #90; World::pushInfantry): Original / Push infantry (own soldiers
+    // walk off a building placed over them). New games; multiplayer: the lobby's rule (mp_rules2::kPushInfantry).
+    // Original in every preset. settings.ini "pushInfantry".
+    bool pushInfantry = false;
+    // "Fog of war" (Mihail, Discord; snowgoos and strategyfun, YouTube; game/fog.hpp): single player and skirmish
+    // (multiplayer: the lobby's rule mp_rules::kFogOfWar). Off in every preset. settings.ini "fogOfWar".
+    bool fogOfWar = false;
     // "Co-op enemy strength" (the owner 2026-12-09, after strategyfun and MrChaser's co-op stream; game
     // World::coopScaleEnemies): the default of the co-op lobbies' "Enemy strength" rule (mp_rules::enemyStrengthOf):
     // 0 Normal, 1 Co-op (scaled), 2 Hard co-op. Only co-op games use it (versus and single player never). Co-op in
@@ -722,6 +868,11 @@ struct Settings {
     // since 2026-12-09 (the owner, after strategyfun and MrChaser's co-op stream saw few attacks), off in Original;
     // Custom keeps the player's choice. settings.ini "modernAi" (0|1), "modernAiRev" (the default migration marker).
     bool modernAi = false;
+    // "AI strength: Scale to player" (not original; GitHub #90, disorderforever-cmd; World::setModernAiScaling, needs
+    // "AI: Modern"): the computer players' waves follow the enemy's army, buildings and money instead of the fixed wave
+    // size per difficulty. Single-player games only (no lobby rule yet); off in every preset. settings.ini
+    // "aiScaleToPlayer" (0|1).
+    bool aiScaleToPlayer = false;
     // "Game rules (1998 CD data)" (docs/cd-vs-106.md; formats/rules106.hpp): only with the CD's 1.00 data. Auto = 1.06 in
     // skirmish and multiplayer (so CD players can play online with 1.06 / Gruntmods players), the data's own 1.00 in the
     // campaign; Installed = 1.00 everywhere (the original CD experience); V106 = 1.06 everywhere. Saves keep what they
@@ -751,6 +902,27 @@ struct Settings {
     // Shift + a control group key adds that group to the selection (not original; GitHub #21, C&C style). Modern controls
     // only. settings.ini "shiftAddsGroup".
     bool shiftAddsGroup = true;
+    // Shift-queued orders (not original; game/order_queue.cpp; LongJohnNova / CTLN7, Discord; DaveKing12345, GitHub #97):
+    // with Modern controls, Shift + an order (right click, A + click, the minimap) appends it to each selected unit's
+    // order list; a plain order clears the list. Original controls stay as in 1998. settings.ini "shiftQueue".
+    bool shiftQueue = true;
+    // "Attack-move confirm" (not original; Slon, Discord 2026-12-18): with Modern mouse controls, which button gives the
+    // armed attack-move (A, then a click). Right click (the default) works like every other Modern order: the right
+    // click (Shift + right click: queued) sends the units, a left click cancels the mode. Left click keeps the old
+    // behaviour (A, then a left click; a right click drops the mode and gives a plain order). Holding A while clicking
+    // follows the same button. Original controls, touch and gamepad are not affected. settings.ini
+    // "attackMoveConfirm" right|left.
+    enum class AttackMoveConfirm { RightClick, LeftClick };
+    AttackMoveConfirm attackMoveConfirm = AttackMoveConfirm::RightClick;
+    // Target lines (not original; render/target_lines.hpp): in Enhanced / 3D, lines from the selected units to their
+    // targets and queued waypoints (green move, red attack, orange attack-move), shown while Shift is held or a unit has
+    // a list, and for a moment after an order. Presentation only; Graphics: Original never draws them.
+    // settings.ini "targetLines".
+    // Three-way (owner 2026-12-18): Off / Brief (the default: a flash on each order, persistent for queued routes and
+    // while Shift is held) / Always (every selected unit's line to its target and queued steps). The file also accepts
+    // the old 1 / 0 (= Brief / Off); written as off / brief / always.
+    enum class TargetLines { Off, Brief, Always };
+    TargetLines targetLines = TargetLines::Brief;
     // "Double-click selects" (not original; TAK02, Discord - World in Conflict style): what a double-click / double tap
     // on an own unit selects besides it - every own unit of its type on the screen (0, the default and the behaviour
     // since PR #42) or only those within 5 / 10 / 15 cells of the clicked unit (render/selection.hpp
@@ -762,11 +934,12 @@ struct Settings {
     // "Double-click selects" range applies). Off by default so the Original controls stay exact. settings.ini
     // "doubleClickOriginal".
     bool doubleClickOriginal = false;
+    bool repairButtons = false;  // two group actions next to the wrench on the Enhanced sidebar
     static int doubleClickRadiusFrom(const std::string& v) { return v == "5" ? 5 : v == "10" ? 10 : v == "15" ? 15 : 0; }
     // "Box select harvesters" (not original; l0cal, Discord; Deimos_Fresh, YouTube): Yes = a selection box takes every
     // own unit in it (as before); No = a box that also holds other units leaves the harvesters and MCVs out (a box with
-    // only harvesters / MCVs still takes them; render/selection.hpp skipEconomyUnits). Modern controls' box (2D and 3D,
-    // also the gamepad / touch box); the Original controls' box stays the 1998 one. settings.ini "boxSelectHarvesters".
+    // only harvesters / MCVs still takes them; render/selection.hpp skipEconomyUnits). Every selection box, Original controls
+    // included since 0.0.7 (GitHub #92); the default Yes keeps the 1998 box. settings.ini "boxSelectHarvesters".
     bool boxSelectHarvesters = true;
     // "Drag scrolling" (not original; a ModDB guest 2026-12-07; older wishes "Reverse mouse scrolling" / "right-mouse
     // scrolling like C&C"): how a right-button drag moves the view. Grab = the map follows the pointer (as before);
@@ -785,6 +958,10 @@ struct Settings {
     // cursor and larger button hints. settings.ini "tvMode" (auto|off|on).
     enum class TvMode { Auto, Off, On };
     TvMode tvMode = TvMode::Auto;
+    // Runtime only. A fullscreen desktop gamepad can select the TV panel
+    // even with the screen layout on Auto. Options must edit that panel.
+    bool autoTvActive = false;
+    bool tvControls() const { return tvMode == TvMode::On || (tvMode == TvMode::Auto && autoTvActive); }
     // Auto save (not original; GitHub #16): minutes between automatic saves, 0 = off (0 / 5 / 10 / 15); 10 in the
     // Enhanced / 3D presets, off in Original. Three rotating autosave slots beside the ten manual ones, plus one after a
     // won mission; never in multiplayer or during the game-end sequence. settings.ini "autoSave".
@@ -886,6 +1063,7 @@ struct Settings {
     }
     // The TV layout is in use: chosen, or Auto on a TV (Android TV / Apple TV).
     bool tvLayout() const;
+    bool desktopSidebar() const { return !kTouchPlatform && touchLayout == TouchLayout::Auto && !tvLayout() && !tvControls(); }
     // Phone layout UI size: the top bar icons ~22 / 26 / 30 points (touch areas stay >= 44).
     // settings.ini "phoneUiSize" (tiny|small|normal).
     enum class PhoneUiSize { Tiny, Small, Normal };
@@ -907,6 +1085,7 @@ struct Settings {
     // The original skirmish page's other values (Skirmish.uil): gNetUnitCount 0..10, gNetWorms
     // 0..3, gNetCrates, gNetPlayerColour 0..7, gNetPlayerName. skirmishDifficulty doubles as the
     // campaign's gDifficultyLevel (one global in the original, set by skill.uil too).
+    int skirmishKit = 0;  // 0 MCV + army, then Outpost, Base, Full base. Army size stays independent.
     int skirmishUnits = 10, skirmishWorms = 0, skirmishColour = 0;  // worms Off, crates Off: the original's first-run gNetWorms / gNetCrates (both 0 until its saved options load)
     // The player's free colour (the multiplayer lobby's colour picker, docs/multiplayer.md "Free colours"):
     // 0x00RRGGBB; 0 = the preset skirmishColour above.
@@ -914,9 +1093,9 @@ struct Settings {
     bool skirmishCrates = false;
     // Team skirmish (not original; the Enhanced skirmish lobby's Players table): the player's team (0 none, 1..4)
     // and per computer player (up to 7) house (-1 random), colour (-1 automatic), team and AI difficulty
-    // (-1 = skirmishDifficulty). Saved as "skirmishAiSlots=h,c,t,d;h,c,t,d;...".
+    // (-1 = skirmishDifficulty). Optional fifth value for starting credits (-1 = difficulty).
     struct SkirmishAiSlot {
-        int house = -1, color = -1, team = 0, difficulty = -1;
+        int house = -1, color = -1, team = 0, difficulty = -1, credits = -1;
     };
     int skirmishTeam = 0;
     std::array<SkirmishAiSlot, 7> skirmishAiSlots{};
@@ -943,8 +1122,13 @@ struct Settings {
     std::string mpRoomCode;
     bool mpRelayOnly = false;
 
-    static constexpr int kMinGameSpeed = 0, kMaxGameSpeed = 100, kMinScrollRate = 4, kMaxScrollRate = 40;
+    // ScrollRate was 4..40. Both menu styles now offer up to 150 (Slon and CTLN7 on Discord).
+    static constexpr int kMinGameSpeed = 0, kMaxGameSpeed = 100, kMinScrollRate = 4, kMaxScrollRate = 150;
     // Model ticks per second for GameSpeed (RecalcModelRate 0x45b610).
+    // Representative legacy slider positions, one per distinct tick rate.
+    static constexpr std::array<int, 7> speedValues{0, 15, 30, 40, 75, 80, 100};
+    static int speedStep(int gameSpeed);
+    static const std::vector<std::string>& speedLabels();
     static int gameTicksPerSecond(int gameSpeed);
     int ticksPerSecond() const { return gameTicksPerSecond(gameSpeed); }
     // Scroll speed in screen pixels per second: ScrollRate pixels per frame of the original's
@@ -959,16 +1143,19 @@ struct Settings {
     // the GitHub API, kAppReleaseInfoUrl).
     bool artPackUpdateCheck = true;
     std::string artPackManifestUrl;
-    // The first-run welcome page (Menu::pageWelcome: what OpenD2K is, choose the look, offer the
-    // art pack) was shown - "firstRunArtPackAsked". false only for a new player (no settings.ini);
-    // the struct default (one-frame runs) and an older settings.ini without the key: already asked.
+    // The original welcome flag distinguishes fresh installs from upgrades.
+    // load() clears it for new players. Legacy profiles count as welcomed.
     bool firstRunArtPackAsked = true;
+    // Last release for which Setup guide was completed or skipped. Empty on upgrades from 0.0.6.
+    std::string setupGuideVersion;
     std::string appUpdateUrl;
 
     static std::string path();  // empty if SDL has no pref path
     static Settings load();
     // The settings.ini text as load() reads it (the new-player defaults are load()'s; this is a file that exists).
-    static Settings read(std::istream& in);
+    // newPlayer: the file is a first start's template (the portable settings-default.ini): a missing key takes the
+    // new player's default instead of the behaviour an existing settings.ini had before that key.
+    static Settings read(std::istream& in, bool newPlayer = false);
     bool save() const;
     void write(std::ostream& out) const;  // the settings.ini text (save(); the safe start mode compares it)
 };

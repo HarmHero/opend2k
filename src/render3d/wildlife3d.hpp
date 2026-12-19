@@ -14,6 +14,7 @@
 #include "render/wildlife_raster.hpp"
 #include "render3d/light_buffer.hpp"
 #include "render3d/math3d.hpp"
+#include "render3d/sandworm_mesh.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -51,12 +52,14 @@ public:
     // height (world y) a flyer is drawn at; albedo: a factor on the animals' colours (the Realistic grade's shader
     // darkens every model: they get it back); groundShadows: also silhouettes for the ground animals (no sun
     // shadow map this frame).
-    void collect(const game::World& w, const render::Wildlife& wl, const Terrain& terrain, const Camera3D& cam, const Vec3& sun,
+    void collect(const game::World& w, const render::Wildlife* wl, const sandworm::Mesh& worm, const Terrain& terrain, const Camera3D& cam, const Vec3& sun,
                  float ceiling, float albedo, bool groundShadows);
     const std::vector<ShadowDecal>& shadowDecals() const { return decals_; }
     SDL_GPUTexture* shadowTexture() const { return shadowTex_; }  // alpha = coverage (nullptr until the first shadow)
     // Uploads what collect() made (its own copy pass on `cmd`; call outside a render pass).
     void prepare(SDL_GPUCommandBuffer* cmd);
+    // Warm the tiled hide once when the first worm enters the world.
+    void prepareHide(SDL_GPUCommandBuffer* cmd);
     // In the scene pass, after the terrain and the models: lit, depth-tested and depth-writing.
     int draw(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, const ModelFrame& f, SDL_GPUTexture* white);
     // In a depth-only pass: the sun shadow map (shadowCasters = true: the ground animals, with the depth bias) or a
@@ -105,6 +108,9 @@ private:
     SDL_GPUBuffer* ib_ = nullptr;
     SDL_GPUTransferBuffer* tb_ = nullptr;
     std::uint32_t vbCap_ = 0, ibCap_ = 0, tbCap_ = 0;  // bytes
+    SDL_GPUTexture* hide_ = nullptr;
+    SDL_GPUSampler* hideSampler_ = nullptr;
+    bool needHide_ = false, triedHide_ = false;
     bool uploaded_ = false;
     SDL_GPUBuffer* palette_ = nullptr;  // the model shaders' joint palette: one identity matrix (nothing is skinned)
     bool paletteReady_ = false;

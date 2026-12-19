@@ -15,6 +15,7 @@ namespace d2k::net {
 // A remembered computer player row (house -1 random, 0..2, 3 the Emperor; colour -1 automatic, team 0..4, difficulty -1 = the lobby's).
 struct LobbyMemoryAi {
     int house = -1, color = -1, team = 0, difficulty = -1;
+    int credits = -1;  // Auto, or the host’s starting budget for this computer
     bool operator==(const LobbyMemoryAi&) const = default;
 };
 

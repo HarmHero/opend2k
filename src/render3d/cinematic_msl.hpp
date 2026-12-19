@@ -136,7 +136,8 @@ float3 fxFireRamp(float T) {
     c = mix(c, float3(1.0, 0.93, 0.78), smoothstep(0.74, 1.0, T));
     return c * (0.5 + T * T * 9.0);
 }
-fragment float4 fx_fs(FxOut in [[stage_in]], constant FxFU& u [[buffer(0)]], texture3d<float> noise [[texture(0)]],
+)MSL"
+R"MSL(fragment float4 fx_fs(FxOut in [[stage_in]], constant FxFU& u [[buffer(0)]], texture3d<float> noise [[texture(0)]],
                       sampler ns [[sampler(0)]]) {
     const float mode = in.emit.w;
     const float2 q = in.q;
@@ -152,6 +153,29 @@ fragment float4 fx_fs(FxOut in [[stage_in]], constant FxFU& u [[buffer(0)]], tex
             k = exp(-q.y * q.y * 6.0) * along * along * smoothstep(1.0, 0.85, q.x);
         } else {
             const float r = sqrt(r2);
+            if (in.aux.w > 0.5 && in.aux.w < 1.5) {
+                // Model-mounted flash. q = 0 is the animated tip, +x follows its projected axis.
+                const float along = q.x / max(0.24, in.aux.y);
+                const float run = saturate(along);
+                const float4 n = noise.sample(ns, float3(along * 0.58 - t * 0.26, q.y * 1.85, seed * 5.2 + t * 0.1));
+                const float breakup = n.r + 0.45 * n.g - 0.725;
+                const float y = q.y + (breakup * 0.17 + (seed - 0.5) * 0.085) * run;
+                const float w = y / (0.034 + run * (0.163 - 0.12 * run));
+                const float lengthK = 0.77 + breakup * 0.52 - t * 0.31;
+                const float start = smoothstep(-0.02, 0.066, along);
+                const float jet = exp(-w * w * 1.8) * start * (1.0 - smoothstep(0.08, max(0.2, lengthK), along));
+                const float wing = abs(y) - run * (0.63 + seed * 0.2);
+                const float fork = exp(-wing * wing * 890.0) * smoothstep(0.015, 0.13, along)
+                                 * (1.0 - smoothstep(0.14, 0.42, along - breakup * 0.24)) * (1.0 - t);
+                const float root = exp(-r2 * 245.0);
+                const float halo = exp(-r2 * 10.0) * 0.032;
+                const float mist = exp(-y * y * 31.0 - (along - 0.25) * (along - 0.25) * 8.0)
+                                * saturate(0.21 + breakup * 1.22) * start;
+                const float3 rgb = in.emit.rgb * (jet * 0.92 + fork * 0.29 + root + halo)
+                                 + float3(0.91, 1.55, 2.45) * (root + jet * jet)
+                                 + float3(1.45, 0.51, 0.064) * mist;
+                return float4(rgb * in.albedo.a * (1.0 - f) * saturate(1.0 - r2), 0.0);
+            }
             if (in.aux.w < -0.5) {
                 // glint (rays < 0: a gem catching the light): a tight white-hot core, a faint halo, -rays thin
                 // straight rays (no muzzle tongue)
@@ -181,8 +205,9 @@ fragment float4 fx_fs(FxOut in [[stage_in]], constant FxFU& u [[buffer(0)]], tex
         const float4 n2 = noise.sample(ns, P * 2.7 + float3(0.31, 0.17, 0.0));
         const float n = n1.r * 0.6 + n2.r * 0.4;
         if (mode > 5.5) {
-            // ground dust shadow: a soft, ragged dark blob under a dust puff (premultiplied black: darkens the ground)
-            const float d = exp(-r2 * 2.6) * saturate(0.6 + (n - 0.5) * 1.6) * smoothstep(1.0, 0.6, r);
+            // ground dust shadow: a soft dark blob under a dust puff, the noise only a gentle unevenness (stormedge:
+            // was a ragged blot) (premultiplied black: darkens the ground)
+            const float d = exp(-r2 * 3.0) * saturate(0.8 + (n - 0.5) * 0.6) * smoothstep(1.0, 0.5, r);
             const float a = d * in.albedo.a * (1.0 - f);
             if (a < 0.002) discard_fragment();
             return float4(0.0, 0.0, 0.0, a);

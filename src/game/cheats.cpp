@@ -314,7 +314,7 @@ void World::updateCheats() {
                 int nx = std::clamp(dx + 3, 1, width_ - 2), ny = dy;
                 if (nearestFreeTile(nx, ny, 6)) dx = nx, dy = ny;
             }
-            const int slot = startReinforcement(r.side, dx & 0xff, dy & 0xff, carried.data() + done, n, 0, 1);
+            const int slot = startReinforcement(r.side, coords().t8(dx), coords().t8(dy), carried.data() + done, n, 0, 1);
             if (slot < 0) break;
             sides_[r.side].deliveries[slot].entryEdge = static_cast<std::int8_t>(r.edge);
             done += static_cast<std::size_t>(n);
@@ -354,8 +354,8 @@ void World::updateCheats() {
                     if (nearestFreeTile(nx, ny, 6)) x = nx, y = ny;
                 }
                 d.type = 1;
-                d.x = x & 0xff;
-                d.y = y & 0xff;
+                d.x = coords().t8(x);
+                d.y = coords().t8(y);
             }
             const int n = std::min<int>(kTripSize, static_cast<int>(backlog.size()));
             d.units.fill(0xff);

@@ -14,8 +14,11 @@
 #include "render/building_dropin.hpp"
 #include "render/building_rise.hpp"
 #include "render3d/model_assembly.hpp"
+#include "render3d/factory_floor.hpp"
+#include "render3d/repair_service.hpp"
 #include "render3d/flyer_motion.hpp"
 #include "render3d/infantry_motion.hpp"
+#include "render3d/house_unit_model.hpp"
 #include "render3d/model_drive.hpp"
 #include "render3d/model_gltf.hpp"
 #include "render3d/renderer3d.hpp"
@@ -27,13 +30,14 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace d2k::render {
-struct InfantrySheet;
+struct ModelSheet;
 }
 
 namespace d2k::render3d {
@@ -72,6 +76,15 @@ public:
     // block-compressed for it on the loader threads. Default: RGBA8. Call before load().
     void setTextureCaps(const TexCaps& c) { texCaps_ = c; }
     static constexpr const char* kReimaginedPack = "models-reimagined";
+    // Settings::modelVersion = Previous (owner 2026-12-18; docs/3d-models.md "Previous models"): the optional pack
+    // models-previous holds the models of 0.0.6 that 0.0.7 replaced, lighter ones: <dir>/models/<kind>/KEY.glb
+    // stand for the main pack's (the soldiers of 0.0.5), <dir>/reimagined/models/<kind>/KEY.glb (+ _lod1) for the
+    // Reimagined overlay's (used only while an overlay is: the factories, the repair pad, the Atreides vehicles), and
+    // <dir>/reimagined/base-only.txt names the keys the overlay had no model of then (drawn with the main pack's).
+    // Each part has its own models.ini (its sections win, else the main pack's). Empty = none. Call before load().
+    static constexpr const char* kPreviousPack = "models-previous";
+    void setPreviousPack(std::string dir) { previousDir_ = std::move(dir); }
+    int previousModels() const { return previousModels_; }
     int overlayModels() const { return overlayModels_; }
     Source source() const { return source_; }
     int unitModels() const;
@@ -130,14 +143,21 @@ public:
     // as having no model (hasUnitModel / unitPlacement say no), so Renderer3D draws, shadows and picks them as
     // billboards of the original sprites, like the PS1 models' soldiers.
     void setInfantrySprites(bool on) { infantrySprites_ = on; }
+    // Settings::unitSilhouettes (Random Bystander, TAK02, Discord; docs/enhanced-graphics.md "Map readability"): the
+    // ground units of `side` are drawn after everything else, after a pass that paints them flat in their house colour
+    // where something nearer (a building, a hill) hides them (silPipe_: depth GREATER, no depth write).
+    void setSilhouettes(bool on, int side) { silOn_ = on, silSide_ = side; }
     bool infantrySprites() const { return infantrySprites_; }
     void setWrecks(Wrecks* w) override { wrecks_ = w; }
+    void setDecor(const render::decor::Layer* layer) override;
     float unitModelHeight(int unitType) const override;
     float buildingModelHeight(int buildingType) const override;
     float groundOffset(const game::World& w, float wx, float wy) const override;
     float walkableBias(const game::World& w, float wx, float wy) const override;
     bool buildingAnchors(const game::World& w, const Terrain& terr, int side, int building, std::string_view prefix,
                          std::vector<AnchorWorld>& out) const override;
+    bool carriedHull(const Terrain& terrain, const sandworm::Strike& strike, CarriedHull& out,
+                     std::vector<render::LampMount>* lamps) const override;
     bool unitAnchors(const game::World& w, const Terrain& terr, int side, int unit, std::string_view prefix,
                      std::vector<AnchorWorld>& out) const override;
     bool buildingSurface(const game::World& w, const Terrain& terr, int side, int building, float& gx, float& gy,
@@ -179,11 +199,18 @@ public:
 private:
     // The 2D capture owns a separate renderer with just the compatible infantry rigs.
     friend class InfantryAtlas;
-    const render::InfantrySheet* sheet_ = nullptr;
+    friend class ModelAtlas;
+    friend class MachineryAtlas;
+    const render::ModelSheet* sheet_ = nullptr;
+    bool machineryOnly_ = false;
+    void posedAnchors(int model, const Mat4& body, const Mat4& turret, std::string_view prefix,
+                       std::vector<AnchorWorld>& out) const;
     struct Range { std::uint32_t first = 0, count = 0; };  // indices into ib_ (first index, index count)
     struct GpuModel {
         formats::Model3D::Anchor anchor = formats::Model3D::Anchor::Centre;
         Range body, turret, shadow, house;
+        struct Chunk { Range mesh; float low = 1e5f, high = -1e5f; };
+        std::vector<Chunk> scrap;  // Devastator only, indices into the same vertex buffer
         std::vector<Range> bodyPoses;  // Model3D::bodyPoses
         float pivot[3] = {};
         bool point = false;
@@ -191,6 +218,7 @@ private:
         bool projectShadow = false;  // no shadow polygons (glTF): the mesh is flattened along the sun
         bool emissive = false;       // the texture alpha carries emission (Model3D::emissiveInAlpha)
         float top = 0;               // the highest vertex (model space y, px above the origin)
+        float radius = 0;            // horizontal reach about the model origin, for view and sunlight culling
         float bottom = 0;            // the lowest vertex (model space y; a flyer's belly)
         // Height profile (unit models; carried cargo, hangExtra): per kProfileRes px column of the model seen from
         // above (model space x, z from profX0 / profZ0), the lowest (under) and the highest (over) surface point of
@@ -212,6 +240,7 @@ private:
     struct Draw {
         int model = -1;
         int tile = -1;  // 2D capture only
+        int tileCells = 1;
         Mat4 bodyM, turretM, shadowM;
         float plane[4] = {0, 1, 0, 0};  // ground plane for projected shadows (normal, dot(normal, point))
         float house[3] = {1, 1, 1};
@@ -247,14 +276,79 @@ private:
         // (a hulk's blown-off turret is a draw of its own).
         float wreck[2] = {0, 0};
         std::uint8_t parts = 3;
+        Range piece;       // a fragment or workshop module in place of the whole body
         bool ghost = false;  // flyer motion's faint wing (body pose only: no house, no turret, no shadow)
         // A flyer or its cargo: model_fs reads the shroud where the view ray through each pixel meets the
         // flight ground (FU light.w 2), not straight below - the ground it is seen against, as in 2D.
         bool air = false;
-        // A flyer over a shrouded cell (and its cargo): only its shadow, which falls where the sun puts it and shows
-        // or not by the shroud there (the terrain under it); the mesh itself is not drawn (owner 2026-11-27).
+        // A caster outside the camera, or a flyer over a shrouded cell (and its cargo).
+        // The shroud on the receiving surface still decides where its shadow shows.
         bool shadowOnly = false;
+        // setSilhouettes: an own ground unit - drawn last, its hidden parts painted flat first.
+        bool silhouette = false;
     };
+    // Only the Reimagined workshops with a complete named rig opt in.
+    // The animation belongs to this renderer. No visual unit goes into the world.
+    struct BayRig {
+        struct Joint { int node = -1; Vec3 pivot; };
+        std::array<Joint, 29> joints{};
+        bool heavy = false;
+    };
+    struct Bay {
+        factory::Line line;
+        factory::WorkLight lamp;
+        std::uint32_t added = 0, last = 0;
+        int building = -1;
+        bool staged = false;
+        float offset = 0;
+    };
+    struct Departure {
+        int type = -1;
+        Vec3 origin, forward;
+        float offset = 0, length = 0, wide = 0;
+        std::uint32_t born = 0;
+    };
+    struct ServiceRig {
+        std::array<int, 12> nodes{};
+        std::array<repair::Mount, 2> arms;
+        std::array<BayRig::Joint, 8> fixtures;  // lamps W N E S, rails L R, anemometer and vane
+    };
+    struct ServiceBay {
+        std::uint32_t added = 0, last = 0;
+        int model = -1, palette = -1;
+        Vec3 origin;
+        std::array<float, 6> lower{}, request{};
+        repair::Cycle cycle;
+        repair::Visit visit;
+        std::vector<repair::Traffic> traffic;
+        std::array<repair::Points, 2> targets{};
+    };
+    struct ServiceOffset {
+        std::uint32_t born;
+        Vec3 offset;
+    };
+    std::unordered_map<int, ServiceOffset> serviceOffsets_;
+    std::unordered_map<int, ServiceRig> serviceRigs_;
+    std::unordered_map<int, std::array<repair::Surface, 2>> surfaces_;
+    std::unordered_map<int, ServiceBay> serviceBays_;
+    void sampleServices(std::size_t firstModel);
+    void servicePad(const ModelFrame& f, const game::Building& b, const Draw& d);
+    void serviceTraffic(const ModelFrame& f);
+    void serviceUnit(const game::World& w, const game::Unit& u, const Draw& d);
+    void finishServices(const ModelFrame& f);
+    bool serviceLamp(const game::Building& b, int model, std::string_view name, Vec4& point) const;
+    std::unordered_map<int, BayRig> workshop_;            // model -> glTF nodes
+    std::unordered_map<int, std::array<factory::Layouts, 2>> modules_;  // model -> full/distant
+    std::unordered_map<int, Bay> bays_;                     // building -> live order
+    std::unordered_map<int, Departure> departures_;         // unit -> position on the launch ramp
+    std::unordered_map<int, factory::Order> orders_;
+    const game::World* factoryWorld_ = nullptr;
+    std::uint32_t factoryTick_ = 0, factoryFrame_ = 0;
+    void uploadFactory(int model, const GpuModel& g, bool unit, std::vector<std::uint32_t>& indices);
+    bool equipped(const game::World& w, const game::Building& b) const;
+    void beginFactories(const ModelFrame& f);
+    void factoryDraw(const ModelFrame& f, const game::Building& b, Draw& d);
+    bool leaveBay(const game::Unit& u, float& x, float& z, float& ground) const;
     // Animation (docs/3d-models.md "Animation"): per model, how the simulation's animation state
     // picks a pose.
     struct AnimInfo {
@@ -388,7 +482,7 @@ private:
     void resolveBuilding(int type);
     void finishModels(std::size_t first);
     // Reads the pending types the world shows now; true when models were added (uploaded next).
-    bool loadPending(const game::World& w);
+    bool loadPending(const game::World& w, const sandworm::Sequence* breaches);
     bool wantedUnit(int i) const { return !wantSet_ || (std::size_t(i) < wantUnit_.size() && wantUnit_[std::size_t(i)]); }
     bool wantedBuilding(int i) const { return !wantSet_ || (std::size_t(i) < wantBld_.size() && wantBld_[std::size_t(i)]); }
     struct PreRead {
@@ -400,6 +494,11 @@ private:
     std::map<std::string, int> loadedFiles_;  // file -> model index (-1 = failed)
     std::string packDir_, root_, overlayRoot_;
     std::map<std::string, GltfAdjust> baseAdjust_, overlayAdjust_;
+    // setPreviousPack: its main-pack part (prevRoot_) and Reimagined part (prevOverlayRoot_, only with an overlay).
+    std::string prevRoot_, prevOverlayRoot_;
+    std::map<std::string, GltfAdjust> prevAdjust_, prevOverlayAdjust_;
+    std::set<std::string> prevBaseOnly_;
+    bool underDir(const std::string& file, const std::string& root) const;
     std::vector<std::string> rUnitName_, rUnitKey_, rBldName_, rBldGroup_;  // the keys types are looked up by
     std::vector<std::uint8_t> unitPending_, bldPending_;  // in the pack, not read yet
     bool anyPending_ = false;
@@ -421,11 +520,14 @@ private:
     std::int64_t gpuTexBytes_ = 0, gpuBufBytes_ = 0;
     bool ensurePipelines(SDL_GPUDevice* dev, const ModelFrame& f);
     void collect(const ModelFrame& f);
-    // The scene pass's draw groups: 0 opaque, 1 blended (build-up holograms; everything without the opaque pipeline),
+    // The scene pass's draw groups: 0 opaque, 1 blended (holograms, lift wells, or no opaque pipeline),
     // 2 translucent (stealth). sortDraws (once per frame, after collect) puts the draws in group order - draw() relies
     // on it - with the opaque ones grouped by (PBR maps, model) for fewer pipeline and buffer binds; the blended ones
     // keep their collect order.
-    int drawGroup(const Draw& d) const { return d.alpha < 1 ? 2 : d.build[1] > 0 || !meshOpaquePipe_ ? 1 : 0; }
+    int drawGroup(const Draw& d) const {
+        if (d.alpha < 1) return 2;
+        return d.build[1] > 0 || (d.piece.count && d.build[2] < 0) || !meshOpaquePipe_ ? 1 : 0;
+    }
     void sortDraws();
     // The walkable cells of a building (tilesOccupiedAll but not tilesOccupiedSolid: units drive
     // over them), bit y * 4 + x; 0 for a building without a model.
@@ -434,10 +536,16 @@ private:
                  bool flying);
     // Vehicle wrecks: the hulks' draws (collect), and the pose a dying unit hands its hulk.
     void addWrecks(const ModelFrame& f);
+    void addDevastators(const ModelFrame& f);
+    void addSwallowed(const ModelFrame& f, const sandworm::Strike& strike);
     // Pick-up crates (docs/3d-models.md "Crates"): the model "prop/CRATE" (built-in pack, an art pack may override
     // it), a little above the ground with a slow bob, a yaw per cell and the crate colour of its art image.
     void addCrates(const ModelFrame& f);
     int crateModel_ = -1;
+    // Decoration props (render/decor_props.hpp; docs/decoration-props.md): the map's layer and the model per prop id.
+    void addDecor(const ModelFrame& f);
+    const render::decor::Layer* decor_ = nullptr;
+    std::map<std::string, int> decorModel_;
     void poseWreck(const ModelFrame& f, const game::World& w, Wrecks::Hulk& h, const game::Unit* u);
     bool smallOnScreen(const ModelFrame& f, const GpuModel& g, const Vec3& at) const;
     // Placement of an object's model this frame (also for the anchors): body / turret matrices.
@@ -509,7 +617,8 @@ private:
     void buildDeck(int model);
     // The deck under (wx, wy) of the building on cell (cx, cy), only on the cells where the original
     // puts units on a building: a refinery's dock, a repair pad, a factory's exit cell (0 elsewhere).
-    float deckAt(const game::World& w, float wx, float wy, int cx, int cy, Walkout* path = nullptr) const;
+    float deckAt(const game::World& w, float wx, float wy, int cx, int cy, Walkout* path = nullptr, float sole = 0,
+                 bool* serviceDeck = nullptr) const;
     // Docking harvester (docs/3d-models.md "Docking"): the plan shift (px) that brings its unloading
     // pipe's nozzle (unit model anchor fx_nozzle, else the rear-most point of its last pose) onto the
     // refinery model's inlet (anchor fx_inlet*), eased in over the docking frames. False = none.
@@ -546,6 +655,12 @@ private:
     std::array<int, 16> ps1Wall_{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     const game::World* frameWorld_ = nullptr;
     bool empTried_ = false;
+    static constexpr int kEmperorHouse = 3;
+    HouseUnitModel empTank_{kEmperorHouse};  // EMPEROR_COMBAT_TANK uses the Harkonnen rig and attachments
+    int unitModelFor(int type, int side) const {
+        if (type < 0 || type >= int(unitModel_.size())) return -1;
+        return empTank_.select(type, side, houseOf_, unitModel_[type]);
+    }
     std::array<int, 8> houseOf_{-1, -1, -1, -1, -1, -1, -1, -1};
     bool isBarracksType(int type) const;
     bool usesEmperorBarracks(const game::Building& b) const;
@@ -568,6 +683,13 @@ private:
     SDL_GPUGraphicsPipeline* meshOpaquePipe_ = nullptr;
     SDL_GPUGraphicsPipeline* shadowPipe_ = nullptr;
     SDL_GPUGraphicsPipeline* projShadowPipe_ = nullptr;
+    SDL_GPUGraphicsPipeline* silPipe_ = nullptr;  // setSilhouettes (null: the shader or pipeline failed - none drawn)
+    bool silOn_ = false;
+    int silSide_ = -1;
+    // The cells within two of a building's art box (collect, with silOn_): only units there get a silhouette - the
+    // pass is meant for what buildings hide, not for a hull sunk into rocks or clutter.
+    std::vector<std::uint8_t> silNear_;
+    int silNearW_ = 0;
     SDL_GPUGraphicsPipeline* depthPipe_ = nullptr;  // sun shadow map casters (created on first use)
     SDL_GPUGraphicsPipeline* viewDepthPipe_ = nullptr;  // the same without the depth bias (camera depth)
     SDL_GPUGraphicsPipeline* walkPipe_ = nullptr;   // walkable cells' parts, stencil != the unit's (null: no stencil)
@@ -577,6 +699,8 @@ private:
     SDL_GPUGraphicsPipeline* pbrWalkPipe_ = nullptr;
     bool pbrBuilt_ = false;   // the pipelines were made for models with PBR maps
     std::string overlayDir_;  // setOverlayPack
+    std::string previousDir_;  // setPreviousPack
+    int previousModels_ = 0;   // models taken from the previous pack by the last load()
     TexCaps texCaps_;         // setTextureCaps
     int overlayModels_ = 0;   // models taken from the overlay pack by the last load()
     float lodPxPerTile_ = 44.0f;  // a model with a simplified version uses it below this many screen px per tile
@@ -628,7 +752,7 @@ private:
     float assembleProgress(int side, int index, const game::Building& b) const;
     // Animation.
     std::vector<AnimInfo> anim_;  // per model
-    std::vector<std::uint8_t> dying_;  // per side x 1000 slots: a building seen in its death (state 17, timer >= 2)
+    std::vector<std::uint8_t> dying_;  // per side x kMaxObjectsUnlimited slots: a building seen in its death (state 17, timer >= 2)
     std::vector<std::uint8_t> glowBlink_;  // per model: models.ini glow = blink (1) | pulse (2)
     // Infantry frame-map poses blend towards the next frame of their strip by the 3-tick frame counter and the
     // tick phase (setTickPhase): the walk cycle runs continuously at any GameSpeed. D2K_MODERN_ANIM=0: the

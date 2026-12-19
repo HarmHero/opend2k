@@ -5,6 +5,7 @@
 
 #include "formats/font.hpp"
 #include "game/replay.hpp"
+#include "platform/frame_pacing.hpp"
 #include "platform/game_data.hpp"
 #include "platform/music.hpp"
 #include "platform/options.hpp"
@@ -37,6 +38,7 @@ class TouchControls;
 class Gamepad;
 class GraphicsPreviews;
 class StereoOutput;
+class EditorScreen;
 
 class App {
 public:
@@ -158,11 +160,15 @@ private:
     std::unique_ptr<StereoOutput> stereo_;
     bool stereoFrame_ = false, stereoComposed_ = false;
     void beginStereo();
+    Settings::Stereo stereoLayoutWanted() const;
+    // Horizon OS stereo composition (platform/horizon_stereo.hpp): Stereo Off / On.
+    bool horizonWanted() const;
+    void syncHorizonStereo();
     void composeStereo();
     bool frameResolved_ = false;  // canvas_ already drawn into the backbuffer (resolveFrame)
     render::DisplayAdjust displayAdjust() const;
     bool renderFull_ = false;  // window created with SDL_WINDOW_HIGH_PIXEL_DENSITY (Settings::fullPixelDensity)
-    Uint64 nextFrameNs_ = 0;   // manual pacing deadline (no vsync)
+    FrameClock frameClock_;    // the frame cap's clock (frame_pacing.hpp paceStep)
     std::unique_ptr<Ui> ui_;
     formats::Font font_;
     std::unique_ptr<render::TextRenderer> text_;
@@ -177,6 +183,12 @@ private:
     game::SoundSystem menuSpeech_;  // QueueAudioToPlay in the front end (campaign pages)
     std::unique_ptr<Menu> menu_;
     std::unique_ptr<Session> session_;
+    // The map editor (docs/map-editor.md): the third state next to the menu and a game; it stays alive (with its
+    // document and history) while one of its Test games runs.
+    std::unique_ptr<EditorScreen> editor_;
+    bool openEditor(const std::string& map);
+    void editorFrame();
+    std::string editorTestEnd_;  // how the last Test game ended (shown back in the editor)
     // Networked multiplayer (docs/multiplayer.md Phase B): --host / --join connection phase.
     std::unique_ptr<NetConnect> netConnect_;
     std::shared_ptr<game::Replay> pendingReplay_;  // startGame: the replay viewer for this game

@@ -1,4 +1,5 @@
 #include "formats/artpack_manifest.hpp"
+#include "formats/file_list.hpp"
 
 #include "formats/json.hpp"
 
@@ -97,6 +98,20 @@ bool parseItem(const Json& root, const std::string& manifestUrl, ArtPackManifest
     if (const Json* c = field(root, "contains"); c && c->kind == Json::Array)
         for (const Json& e : c->arr)
             if (e.kind == Json::String) out.contains.push_back(e.str);
+    // The per-file list (0.0.7+, incremental updates): resolved like "file"; dropped when its checksum is bad.
+    if (const std::string fl = str(root, "file_list"); !fl.empty()) {
+        out.fileListUrl = resolveUrl(manifestUrl, fl);
+        out.fileListSha256 = str(root, "file_list_sha256");
+        std::transform(out.fileListSha256.begin(), out.fileListSha256.end(), out.fileListSha256.begin(),
+                       [](char c) { return char(std::tolower(static_cast<unsigned char>(c))); });
+        if (const Json* s = field(root, "file_list_size"); s && s->kind == Json::Number && s->num > 0 && s->num < 1e12)
+            out.fileListSize = std::uint64_t(s->num);
+        if (!isAbsoluteHttp(out.fileListUrl) || (!out.fileListSha256.empty() && !isSha256Hex(out.fileListSha256))) {
+            out.fileListUrl.clear();
+            out.fileListSha256.clear();
+            out.fileListSize = 0;
+        }
+    }
     if (out.title.empty()) out.title = out.name;
     if (!isSafePackName(out.name)) error = "bad or missing pack name";
     else if (out.version.empty()) error = "missing version";

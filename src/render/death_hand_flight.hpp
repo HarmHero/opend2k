@@ -49,7 +49,7 @@ inline bool deathHandLeg(const game::World& w, const game::Unit& u, DeathHandLeg
             y0 += float(w.buildingTemplate(S.buildings[std::size_t(pi)]).exitPoint2Y);
         leg = {true, y0};
     } else {
-        leg = {false, float(u.targetY & 0xff) * 32};
+        leg = {false, float(w.coords().t8(u.targetY)) * 32};  // (byte on maps up to 255)
     }
     return true;
 }

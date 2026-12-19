@@ -1,5 +1,6 @@
 #include "render/muzzle_tips.hpp"
 
+#include "render/art_pack.hpp"
 #include "render/sprites.hpp"
 
 #include <cmath>
@@ -66,6 +67,21 @@ MuzzleTips::Tip MuzzleTips::measure(int frame, int facing32) const {
 bool MuzzleTips::tip(const game::Unit& u, float facing, float& dx, float& dy, float& z) const {
     if (u.type < 0 || u.type >= formats::kMaxUnitTypes) return false;
     const auto& ut = t_.bin.units[u.type];
+    if (ut.isInfantry) {
+        const auto* pack = sprites_.artPack();
+        const int art = ut.unitArt;
+        if (!pack || art < 0 || art >= formats::kMaxUnitArt || std::size_t(art) >= t_.unitArtFirstFrame.size() ||
+            u.animType > 8) return false;
+        const int dirs = t_.bin.unitArtDirectionFrames[art];
+        if (dirs < 1 || dirs > 32) return false;
+        const int frame = t_.unitArtFirstFrame[std::size_t(art)] + u.animFrame * dirs + ut.directionFrames[u.facing & 31];
+        const auto* p = pack->frameTip(frame);
+        if (!p) return false;
+        dx = p->x;
+        dy = p->y;
+        z = p->z;
+        return true;
+    }
     const bool tur = turreted(u.type);
     const int art = tur ? ut.barrelArt : ut.unitArt;
     if (art < 0 || art >= formats::kMaxUnitArt || std::size_t(art) >= t_.unitArtFirstFrame.size()) return false;

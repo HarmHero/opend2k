@@ -15,22 +15,24 @@ quality-of-life features, each behind a setting.
 > **You need your own copy of Dune 2000.** OpenD2K contains no game data. It reads the original CD, an installed
 > game or the *Gruntmods Edition* installer directly, on every platform — no Windows or Wine needed to unpack it.
 
-Current release: **0.0.6**: [download the latest release](https://github.com/OpenD2K/opend2k/releases/latest) · what changed: [CHANGELOG.md](CHANGELOG.md).
+Current release: **0.0.7**: [download the latest release](https://github.com/OpenD2K/opend2k/releases/latest) · what changed: [CHANGELOG.md](CHANGELOG.md).
 Downloads: [Releases](https://github.com/OpenD2K/opend2k/releases) · Bugs: [Issues](https://github.com/OpenD2K/opend2k/issues) ·
 Ideas and questions: [Discussions](https://github.com/OpenD2K/opend2k/discussions) · Chat: [Discord](https://discord.opend2k.com)
 
-## What's new in 0.0.6
+## What's new in 0.0.7
 
-- **Play as the Emperor** in skirmish and multiplayer: the Palace's Sardaukar drop and imperial tribute, and the
-  Emperor's own **gate lion barracks** in 3D and Enhanced 2D, with soldiers walking out through its mouth.
-- **All eight infantry types rebuilt** in 3D with faces that breathe and blink, new gear and a real crawl; in
-  Enhanced 2D the same soldiers are drawn live from the 3D models with Smooth unit motion.
-- **Much better co-op**: see where your ally builds, pings, give units and credits, Back to lobby, shared saves, and
-  offline team skirmish with computer allies.
-- **New optional rules** (worms eat thumpers, free harvester, starport limit, wall repair, Show last enemies),
-  **key bindings**, **gamepad and TV controls**, **stereo 3D**, a new **sandworm**, and **Ukrainian, Simplified
-  Chinese and Dutch**. iPhone, iPad and Apple TV: a public beta on TestFlight (see below). Full list with every credit:
-  [CHANGELOG.md](CHANGELOG.md).
+- **Map editor**: open any map (originals open as your own copy), paint terrain with automatic borders, spice, starts
+  and worm spots, symmetric painting for fair maps, copy and paste, decorations, **mission events** as readable rules,
+  Check map, Test and Share.
+- **AI assistant support**: any AI app that speaks MCP (Claude, ChatGPT and others) can build a map and a mission in
+  the open editor while you watch; every step can be undone. Off by default ([docs/editor-mcp.md](docs/editor-mcp.md)).
+- **Map generator** with shareable map codes and start kits, and **huge maps**: up to 255 x 255 with the original
+  game logic, up to 1024 x 1024 as Experimental.
+- **Fog of war** (optional), **new Atreides, Ordos and Harkonnen barracks**, decoration props, **Field orders** as the
+  new default sidebar for new players, independent factory queues, group repairs, new optional rules and a smarter
+  Modern AI.
+- **OpenD2K Launcher**: installs the game and updates it and your art packs, downloading only what changed. macOS
+  builds are now signed and notarised by Apple. Full list with every credit: [CHANGELOG.md](CHANGELOG.md).
 
 ## Trailer
 
@@ -214,9 +216,10 @@ asks only when it finds nothing. The art pack is downloaded again only when a ne
 ### The redesigned art pack
 
 `OpenD2K-redesign-pack-<version>.zip` holds the redesigned 3D models and the sprites rendered from them (~580 MB).
-The 0.0.6 pack brings the eight new infantry models and the Emperor's lion barracks in Enhanced 2D.
+The 0.0.7 pack brings the new Atreides, Ordos and Harkonnen barracks and the decoration props.
 Optional extras for the 3D (Reimagined) look: `OpenD2K-reimagined-models-pack-<version>.zip`,
-`OpenD2K-photo-terrain-pack-<version>.zip` and `OpenD2K-ground-clutter-pack-<version>.zip`; and the Russian AI
+`OpenD2K-photo-terrain-pack-<version>.zip` and `OpenD2K-ground-clutter-pack-<version>.zip`; the lighter
+*Previous models* `OpenD2K-previous-models-pack-<version>.zip`; and the Russian AI
 voices `OpenD2K-ru-ai-voices-pack-<version>.zip` (also Ukrainian `uk`, Chinese `zh` and Dutch `nl`).
 **Easiest: Options → Art pack → Download** in the game (**Get all for 3D** takes the extras too; also offered on the
 Graphics page's 3D tab). The game
@@ -307,8 +310,8 @@ The original single-player game is complete and playable: campaigns, skirmish, A
 screens. What works, every option and the controls: [docs/STATUS.md](docs/STATUS.md).
 
 Next:
-- **0.0.7**: new barracks for the Atreides, Ordos and Harkonnen (the community vote on Discord), a rally point for the
-  repair pad, the new models in 3D Classic, an Apple TV package, and fixes from your reports.
+- **0.0.8**: a community workshop for maps and missions, a campaign editor, a minigun for the light infantry, more
+  Emperor details, checks against the PlayStation version, and fixes from your reports.
 - **Later**: high-detail redesigned models for every unit and building, weathered units, ranked play, incremental
   art pack updates.
 
